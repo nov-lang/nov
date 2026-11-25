@@ -249,6 +249,9 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     const range_type_tests = b.step("test-cli-range-types", "Run source range type, printing and standard-library conversion CLI tests");
     addArrayValueHelperCliTests(b, exe, range_type_tests, "range-types.nov", @embedFile("tests/range-types.nov"), "..u8\n0..10\n-10..=20\n1..5\nValues: [1, 2, 3, 4]\n", "PASS range_types_aliases_fields_and_callbacks\nPASS range_printing_and_nested_values\nPASS empty_descending_and_inclusive_ranges\nPASS integer_widths_and_extreme_bounds\nPASS evaluation_snapshots_queries_and_independent_outputs\n5 passed; 0 failed; 5 total\n");
     test_step.dependOn(range_type_tests);
+    const capability_tests = b.step("test-cli-array-capabilities", "Run incremental array capability and top-level weakening CLI tests");
+    addArrayCapabilityCliTests(b, exe, capability_tests);
+    test_step.dependOn(capability_tests);
     const clone_tests = b.step("test-cli-clone", "Run recursive clone builtin CLI tests");
     addCloneCliTests(b, exe, clone_tests);
     test_step.dependOn(clone_tests);
@@ -1492,6 +1495,54 @@ fn addClosureCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *s
         run.expectStdOutEqual("");
         run.expectStdErrMatch(case.diagnostic);
         test_step.dependOn(&run.step);
+    }
+}
+
+fn addArrayCapabilityCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    addArrayValueHelperCliTests(b, exe, test_step, "array-capabilities.nov", @embedFile("tests/array-capabilities.nov"), "[]mut u8 []u8\n[]mut u8 []u8\n", "PASS readonly_parameters_accept_explicit_writable_handles\nPASS returns_and_explicit_as_weaken_top_level\nPASS exact_generic_preserves_type_while_array_pattern_weakens\nPASS callback_signatures_remain_exact\nPASS type_queries_are_effect_free_and_preserve_capabilities\nPASS direct_readonly_bindings_and_expressions\nPASS nested_constructor_fields_convert_values_not_child_types\n7 passed; 0 failed; 7 total\n");
+    const emit = b.addRunArtifact(exe);
+    emit.setCwd(b.path("."));
+    emit.addArgs(&.{ "emit-c", "tests/array-capabilities.nov", "--lib-dir", "lib" });
+    emit.expectExitCode(0);
+    emit.expectStdErrEqual("");
+    _ = emit.captureStdOut(.{});
+    test_step.dependOn(&emit.step);
+
+    const fixtures = b.addWriteFiles();
+    const mismatch = "expression does not match the expected type";
+    const generic_mismatch = "generic function and inferred closure constraints require exactly identical types";
+    for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
+        .{ .name = "reverse-binding", .source = "let main:()={let a:[]int=[1]\nlet b:[]mut int=a\n}", .diagnostic = mismatch },
+        .{ .name = "reverse-as", .source = "let main:()={let a:[]int=[1]\nlet b=@as([]mut int,a)\n}", .diagnostic = mismatch },
+        .{ .name = "reverse-parameter", .source = "let f:(a:[]mut int)= {}\nlet main:()={let a:[]int=[1]\nf(a)}", .diagnostic = mismatch },
+        .{ .name = "reverse-return", .source = "let f:(a:[]int)->[]mut int=a\nlet main:()={}", .diagnostic = mismatch },
+        .{ .name = "nested-weakening", .source = "let main:()={let a:[][]mut int=@clone([@clone([1])])\nlet b:[][]int=a\n}", .diagnostic = mismatch },
+        .{ .name = "nested-upgrade", .source = "let main:()={let a:[][]int=[[1]]\nlet b:[][]mut int=a\n}", .diagnostic = mismatch },
+        .{ .name = "nested-constructor", .source = "let I=struct{a:[][]int}\nlet O=struct{i:I}\nlet main:()={let a:[][]mut int=@clone([@clone([1])])\nlet b=O.[i=I.[a=a]]\n}", .diagnostic = mismatch },
+        .{ .name = "callback-parameter", .source = "let f:(a:[]mut int)->int=a[0]\nlet main:()={let g:([]int)->int=f\n}", .diagnostic = mismatch },
+        .{ .name = "callback-parameter-reverse", .source = "let f:(a:[]int)->int=a[0]\nlet main:()={let g:([]mut int)->int=f\n}", .diagnostic = mismatch },
+        .{ .name = "callback-result", .source = "let f:()->[]mut int=@clone([1])\nlet main:()={let g:()->[]int=f\n}", .diagnostic = mismatch },
+        .{ .name = "callback-result-reverse", .source = "let f:()->[]int=[1]\nlet main:()={let g:()->[]mut int=f\n}", .diagnostic = mismatch },
+        .{ .name = "exact-generic-writable-first", .source = "let same:(a:`T,b:`T)->`T=a\nlet main:()={let a:[]mut int=@clone([1])\nlet b:[]int=a\nlet c=same(a,b)\n}", .diagnostic = generic_mismatch },
+        .{ .name = "exact-generic-readonly-first", .source = "let same:(a:`T,b:`T)->`T=a\nlet main:()={let a:[]mut int=@clone([1])\nlet b:[]int=a\nlet c=same(b,a)\n}", .diagnostic = generic_mismatch },
+        .{ .name = "generic-reverse", .source = "let f:(a:[]mut `T)->[]mut `T=a\nlet main:()={let a:[]int=[1]\nlet b=f(a)\n}", .diagnostic = generic_mismatch },
+        .{ .name = "generic-nested", .source = "let f:(a:[][]`T)->[][]`T=a\nlet main:()={let a:[][]mut int=@clone([@clone([1])])\nlet b=f(a)\n}", .diagnostic = generic_mismatch },
+        .{ .name = "generic-callback", .source = "let apply:(f:([]`T)->[]`T,a:[]`T)->[]`T=f(a)\nlet f:(a:[]mut int)->[]mut int=a\nlet main:()={let a:[]mut int=@clone([1])\nlet b=apply(f,a)\n}", .diagnostic = generic_mismatch },
+        .{ .name = "query-reverse", .source = "let main:()={let a:[]int=[1]\nlet b:@TypeOf(@as([]mut int,a))=[1]\n}", .diagnostic = generic_mismatch },
+        .{ .name = "query-exact-generic", .source = "let same:(a:`T,b:`T)->`T=a\nlet main:()={let a:[]mut int=@clone([1])\nlet b:[]int=a\nlet c:@TypeOf(same(b,a))=[1]\n}", .diagnostic = generic_mismatch },
+    }) |case| {
+        const path = b.fmt("bad-array-capability-{s}.nov", .{case.name});
+        _ = fixtures.add(path, case.source);
+        for ([_]bool{ false, true }) |emit_c| {
+            const reject = b.addRunArtifact(exe);
+            reject.step.name = b.fmt("CLI array capabilities: reject {s} ({s})", .{ case.name, if (emit_c) "emit-c" else "semantic" });
+            reject.setCwd(fixtures.getDirectory());
+            reject.addArgs(if (emit_c) &.{ "emit-c", path } else &.{ "check", "--semantic", path });
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch(case.diagnostic);
+            test_step.dependOn(&reject.step);
+        }
     }
 }
 

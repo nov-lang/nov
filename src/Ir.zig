@@ -98,6 +98,9 @@ pub const Operation = union(enum) {
     /// Eager recursive array backing copy, including record fields/elements.
     /// Immutable strings and closure environments remain shared.
     array_clone: ValueId,
+    /// Zero-copy top-level writable-to-readonly handle conversion. Exact child.
+    /// Preserves backing storage and provenance; never recursively converts.
+    array_readonly: ValueId,
     /// Explicit clone: recursively detach arrays, sharing strings and closures.
     /// Unlike implicit array_clone, this copy must never be elided.
     value_clone: ValueId,
@@ -1413,6 +1416,12 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     !(source_ty == .array and ty == .array and source_ty.array.child == ty.array.child))
                     return error.OperandTypeMismatch;
             },
+            .array_readonly => |value| {
+                const source = self.getType(try operandType(body, value, i)).?;
+                if (ty != .array or source != .array) return error.OperandTypeMismatch;
+                if (ty.array.mutable or !source.array.mutable or ty.array.child != source.array.child)
+                    return error.OperandTypeMismatch;
+            },
             .array_clone => |value| {
                 if (!try self.needsArrayCopy(instruction.ty)) return error.InvalidOperation;
                 if (try operandType(body, value, i) != instruction.ty) return error.OperandTypeMismatch;
@@ -2015,6 +2024,49 @@ fn typeEql(a: Type, b: Type) bool {
         .function => |function| function.result == b.function.result and
             std.mem.eql(TypeId, function.params, b.function.params),
     };
+}
+
+test "array_readonly owning IR permits only exact top level capability removal" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const integer = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .signed } });
+    const boolean = try ir.internType(.boolean);
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const other = try ir.internType(.{ .array = .{ .child = boolean } });
+    const nested = try ir.internType(.{ .array = .{ .child = writable, .mutable = true } });
+    const nested_readonly = try ir.internType(.{ .array = .{ .child = writable } });
+    const nested_changed = try ir.internType(.{ .array = .{ .child = readonly } });
+    const ins = TestFunctions.instruction;
+    for ([_][2]TypeId{ .{ writable, readonly }, .{ nested, nested_readonly } }, [_][]const u8{ "readonly", "nested" }) |pair, name| {
+        const signature = try ir.internType(.{ .function = .{ .params = &.{pair[0]}, .result = pair[1] } });
+        const function = try ir.addFunction(name, signature, .{ .start = 0, .end = 0 });
+        try ir.setFunctionBody(function, &.{
+            ins(pair[0], .{ .parameter = 0 }),
+            ins(pair[1], .{ .array_readonly = @fromBackingInt(0) }),
+        }, @fromBackingInt(1));
+    }
+    try ir.verify();
+    const body = @constCast(ir.functions.items[0].body.?.instructions);
+    body[1].op.array_readonly = @fromBackingInt(1);
+    try std.testing.expectError(error.InvalidValueId, ir.verify());
+    body[1].op.array_readonly = @fromBackingInt(0);
+    try ir.verify();
+    for ([_][2]TypeId{
+        .{ readonly, writable }, .{ writable, writable },     .{ readonly, readonly },
+        .{ writable, other },    .{ nested, nested_changed }, .{ integer, readonly },
+        .{ writable, integer },
+    }) |pair| {
+        const signature = try ir.internType(.{ .function = .{ .params = &.{pair[0]}, .result = pair[1] } });
+        const name = try std.fmt.allocPrint(std.testing.allocator, "forged_{d}", .{ir.functions.items.len});
+        defer std.testing.allocator.free(name);
+        const function = try ir.addFunction(name, signature, .{ .start = 0, .end = 0 });
+        try std.testing.expectError(error.OperandTypeMismatch, ir.setFunctionBody(function, &.{
+            ins(pair[0], .{ .parameter = 0 }),
+            ins(pair[1], .{ .array_readonly = @fromBackingInt(0) }),
+        }, @fromBackingInt(1)));
+    }
 }
 
 test "array capability metadata interning and recursive validation" {

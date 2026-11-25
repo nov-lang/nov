@@ -128,6 +128,7 @@ pub const Argument = struct {
 };
 const Term = struct {
     span: Module.Span,
+    exact: bool = false,
     value: union(enum) {
         unknown,
         never,
@@ -1161,7 +1162,7 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
         .{ .name = "mutableArray", .argument = mutable, .result = mutable },
         .{ .name = "mutableArray", .argument = readonly, .result = null },
         .{ .name = "readonlyArray", .argument = readonly, .result = readonly },
-        .{ .name = "readonlyArray", .argument = mutable, .result = null },
+        .{ .name = "readonlyArray", .argument = mutable, .result = readonly },
         .{ .name = "nested", .argument = nested, .result = nested },
         .{ .name = "same", .argument = mutable, .second = mutable, .result = mutable },
         .{ .name = "same", .argument = mutable, .second = readonly, .result = null },
@@ -1194,6 +1195,9 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
         defer allocator.free(bindings);
         try std.testing.expectEqual(@as(usize, 1), bindings.len);
         try std.testing.expectEqual(ty, bindings[0].ty);
+        const converted = (try infer(&module, &ir, id_ref, &exact_arguments, .{ .ty = readonly, .span = id_ref.span() }, id_ref.span())).?;
+        defer allocator.free(converted);
+        try std.testing.expectEqual(ty, converted[0].ty);
         const expected = try ir.internType(.{ .function = .{ .params = &.{ty}, .result = ty } });
         try std.testing.expectEqual(@as(?Ir.TypeId, expected), try inferClosure(&module, &ir, id_ref, expected, id_ref.span()));
         const arguments = [_]Argument{.{ .ty = null, .span = id_ref.span(), .default_type = ty }};
@@ -2871,6 +2875,61 @@ test "array slicing readonly query purity under OOM" {
     }) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testDefaultTypeQuery, .{ case.source, case.valid });
 }
 
+fn testArrayWeakening(allocator: std.mem.Allocator) !void {
+    for ([_]struct { body: [:0]const u8, writable_result: bool = false, valid: bool = true }{
+        .{ .body = "let query:(xs:[]mut `T)->[]`T=xs" },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T={return xs}" },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T=@as([]`T,xs)" },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T=if true {xs} else {@as([]`T,xs)}" },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T=if true {@as([]`T,xs)} else {xs}" },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T={let mut ys:[]`T=xs\nys=xs\nys}" },
+        .{ .body = "let query:(xs:[]mut `T)->[]mut `T={let ys:[]`T=xs\nxs}", .writable_result = true },
+        .{ .body = "let read:(xs:[]`T)->[]`T=xs\nlet query:(xs:[]mut `T)->[]mut `T={let ys=read(xs)\nxs}", .writable_result = true },
+        .{ .body = "let id:(x:`T)->`T=x\nlet query:(xs:[]mut `T)->@TypeOf(id(xs))=id(xs)", .writable_result = true },
+        .{ .body = "let query:(xs:[]mut `T)->@TypeOf(@as([]`T,xs))=@as([]`T,xs)" },
+        .{ .body = "let query:(xs:[]mut `T)->[]mut `T=@as([]mut `T,@as([]`T,xs))", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[]mut `T={let ys:[]`T=xs\nys}", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[][]`T=@as([][]`T,[xs])", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T={let f:([]`T)->[]`T=(ys:[]mut `T)->[]mut `T{ys}\nf(xs)}", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[]`T={let f:()->[]`T=()->[]mut `T{xs}\nf()}", .valid = false },
+        .{ .body = "let write:(xs:[]mut `T)->[]mut `T=xs\nlet query:(xs:[]mut `T)->[]mut `T=write(@as([]`T,xs))", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[]mut `T={xs=@as([]`T,xs)\nxs}", .valid = false },
+        .{ .body = "let query:(xs:[]mut `T)->[]mut `T=if true {xs} else {@as([]`T,xs)}", .valid = false },
+        .{ .body = "let same:(x:`T,y:`T)->`T=x\nlet query:(xs:[]mut `T)->[]`T=same(@as([]`T,xs),xs)", .valid = false },
+    }) |case| {
+        var module = try Module.init(allocator, "array-weakening.nov", case.body);
+        defer module.deinit();
+        var ir = Ir.init(allocator);
+        defer ir.deinit();
+        const integer = try BodyChecker.defaultIntegerType(&ir);
+        const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+        const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+        const ref: Ref = .{ .module = &module, .id = module.lookup("query") orelse {
+            std.debug.print("invalid weakening test syntax: {s}\n", .{case.body});
+            return error.TestUnexpectedResult;
+        } };
+        const args = [_]Argument{.{ .ty = writable, .span = ref.span() }};
+        const expected: ?Ir.TypeId = if (!case.valid) null else if (case.writable_result) writable else readonly;
+        try std.testing.expectEqual(expected, try probeResult(&module, &ir, ref, &args, ref.span()));
+        try std.testing.expectEqual(expected, try probeDefaultResult(&module, &ir, ref, &args, ref.span()));
+        const bindings = try infer(&module, &ir, ref, &args, null, ref.span());
+        if (bindings) |values| {
+            defer allocator.free(values);
+            try std.testing.expect(case.valid);
+            try std.testing.expectEqual(@as(usize, 1), values.len);
+            try std.testing.expectEqual(integer, values[0].ty);
+        } else try std.testing.expect(!case.valid);
+        try std.testing.expectEqual(@as(usize, if (case.valid) 0 else 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+    }
+}
+
+test "array weakening top-level values preserve source and invariant substitutions under OOM" {
+    try testArrayWeakening(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayWeakening, .{});
+}
+
 const Solver = struct {
     allocator: std.mem.Allocator,
     caller: *Module,
@@ -3524,7 +3583,7 @@ const Solver = struct {
             }
         }
         if (!ref.isNoreturn()) {
-            if (expected) |arg| if (arg.ty) |ty| try self.unify(signature_type.result, try self.fromType(ty, arg.span, 0), arg.span, 0);
+            if (expected) |arg| if (arg.ty) |ty| try self.unifyValue(try self.fromType(ty, arg.span, 0), signature_type.result, arg.span);
         }
         try self.body(&frame, 0);
         try self.finishBodies();
@@ -3645,14 +3704,25 @@ const Solver = struct {
         };
     }
 
-    // Qualifier weakening is local to an argument position, never a general
-    // unification rule (function types and substitutions remain invariant).
+    // Value conversion never recurses covariantly: children and callback
+    // signatures still use exact unification, and the source keeps its capability.
+    fn unifyValue(self: *Solver, expected: *Term, actual: *Term, span: Module.Span) Ir.BuildError!void {
+        const formal = root(expected);
+        const source = root(actual);
+        if (formal.value == .array and source.value == .array and !formal.value.array.mutable and source.value.array.mutable)
+            return self.unify(formal.value.array.child, source.value.array.child, span, 0);
+        return self.unify(expected, actual, span, 0);
+    }
+
+    // Bare generic substitutions capture the full type, even after being bound.
+    // Reference weakening remains restricted to its existing argument sites.
     fn unifyArgument(self: *Solver, param: *Term, argument: *Term, span: Module.Span) Ir.BuildError!void {
         const formal = root(param);
         const actual = root(argument);
         if (formal.value == .reference and actual.value == .reference and !formal.value.reference.mutable and actual.value.reference.mutable)
             return self.unify(formal.value.reference.child, actual.value.reference.child, span, 0);
-        return self.unify(param, argument, span, 0);
+        if (param.exact) return self.unify(param, argument, span, 0);
+        return self.unifyValue(param, argument, span);
     }
 
     fn unifyField(self: *Solver, expected: *Term, actual: *Term, span: Module.Span) Ir.BuildError!void {
@@ -3807,7 +3877,10 @@ const Solver = struct {
             },
             .type_variable => {
                 const name = ast.tokenSlice(ast.firstToken(node));
-                for (frame.variables) |v| if (std.mem.eql(u8, v.name, name)) return v.term;
+                for (frame.variables) |v| if (std.mem.eql(u8, v.name, name)) {
+                    v.term.exact = true;
+                    return v.term;
+                };
                 try self.fail(.unbound_type_variable, span, null);
                 return self.term(.unknown, span);
             },
@@ -3986,7 +4059,7 @@ const Solver = struct {
         const function = frame.ref.function();
         if (function.body != 0) {
             const value = try self.expressionExpected(frame, function.body, frame.result, depth + 1);
-            try self.unify(frame.result, value, frame.ref.module.tokenSpan(ast.firstToken(function.body)), 0);
+            try self.unifyValue(frame.result, value, frame.ref.module.tokenSpan(ast.firstToken(function.body)));
             const proto = ast.fullFnProto(function.proto_node).?;
             if (proto.ast.infer_result and root(value).value == .never and !frame.returns_value and root(frame.result).value == .unknown)
                 try self.unify(frame.result, try self.fromType(try self.ir.internType(.void), frame.ref.span(), 0), frame.ref.span(), 0);
@@ -4770,7 +4843,10 @@ const Solver = struct {
                 const rhs = try self.expression(frame, data.rhs, depth + 1);
                 if (root(rhs).value == .never) return rhs;
                 if (ast.nodes.items(.tag)[node] == .assign) {
-                    try self.unifyArgument(lhs, rhs, span);
+                    if (root(lhs).value == .array)
+                        try self.unifyValue(lhs, rhs, span)
+                    else
+                        try self.unifyArgument(lhs, rhs, span);
                 } else {
                     try self.operations.append(self.allocator, .{ .tag = ast.nodes.items(.tag)[node], .lhs = lhs, .rhs = rhs, .result = lhs, .span = span, .module = module, .node = node });
                 }
@@ -5040,7 +5116,7 @@ const Solver = struct {
                         const payload = try self.fieldType(subjects[0], ast.tokenSlice(ast.nodes.items(.main_token)[prong.values[0]]), span, depth + 1);
                         try frame.locals.append(self.allocator, .{ .name = name, .term = payload });
                     }
-                    try self.unify(result, try self.expressionExpected(frame, prong.target_expr, result, depth + 1), span, 0);
+                    try self.unifyValue(result, try self.expressionExpected(frame, prong.target_expr, result, depth + 1), span);
                 }
                 return result;
             },
@@ -5112,7 +5188,7 @@ const Solver = struct {
                             continue;
                         }
                         const context = if (decl.ast.type_node != 0 and signatureVariablesBound(frame, decl.ast.type_node)) try self.typeNode(frame, decl.ast.type_node, depth + 1) else null;
-                        const value = if (decl.ast.init_node == 0)
+                        var value = if (decl.ast.init_node == 0)
                             try self.term(.unknown, span)
                         else if (named_function)
                             try self.closure(frame, decl.ast.type_node, decl.ast.init_node, depth + 1)
@@ -5132,7 +5208,10 @@ const Solver = struct {
                                 if (ast.nodes.items(.tag)[decl.ast.init_node] == .ref_of and inferred.value == .reference and annotated.value == .reference and inferred.value.reference.mutable and !annotated.value.reference.mutable) {
                                     try self.unify(inferred.value.reference.child, annotated.value.reference.child, span, 0);
                                     inferred.value = annotated.value;
-                                } else try self.unify(value, annotation, module.tokenSpan(ast.firstToken(statement)), 0);
+                                } else {
+                                    try self.unifyValue(annotation, value, module.tokenSpan(ast.firstToken(statement)));
+                                    value = annotation;
+                                }
                             }
                         }
                         if (self.querying) try self.query_locals.append(self.allocator, .{ .operand = value, .module = module, .node = statement });
@@ -5156,13 +5235,17 @@ const Solver = struct {
                 try self.unify(condition, try self.fromType(try self.ir.internType(.boolean), span, 0), span, 0);
                 const then = try self.expressionExpected(frame, branch.then_expr, expected, depth + 1);
                 const otherwise = if (branch.else_expr == 0) try self.fromType(try self.ir.internType(.void), span, 0) else try self.expressionExpected(frame, branch.else_expr, expected, depth + 1);
-                try self.unify(then, otherwise, span, 0);
+                if (expected) |context| {
+                    try self.unifyValue(context, then, span);
+                    try self.unifyValue(context, otherwise, span);
+                    if (root(then).value != .never or root(otherwise).value != .never) return context;
+                } else try self.unify(then, otherwise, span, 0);
                 return if (root(then).value == .never) otherwise else then;
             },
             .@"return" => {
                 const value = if (data.rhs == 0) try self.fromType(try self.ir.internType(.void), span, 0) else try self.expressionExpected(frame, data.rhs, frame.result, depth + 1);
                 if (data.rhs != 0 and root(value).value != .never) frame.returns_value = true;
-                try self.unify(frame.result, value, span, 0);
+                try self.unifyValue(frame.result, value, span);
                 return self.term(.never, span);
             },
             .@"break", .@"continue" => {
@@ -5205,7 +5288,7 @@ const Solver = struct {
                     const ty = try self.typeNode(frame, call.ast.args[0], depth + 1);
                     const value = try self.expressionExpected(frame, call.ast.args[1], ty, depth + 1);
                     if (root(value).value == .never) return value;
-                    try self.unify(ty, value, span, 0);
+                    try self.unifyValue(ty, value, span);
                     return ty;
                 }
                 const callee_name = ast.tokenSlice(ast.firstToken(call.ast.fn_expr));
@@ -5317,7 +5400,7 @@ const Solver = struct {
                     const operand = try self.fromType(if (to_bytes) string else bytes, span, 0);
                     const value = try self.expressionExpected(frame, call.ast.args[0], operand, depth + 1);
                     if (root(value).value == .never) return value;
-                    try self.unify(operand, value, span, 0);
+                    try self.unifyValue(operand, value, span);
                     return self.fromType(if (to_bytes) bytes else string, span, 0);
                 }
                 if (self.querying and ((std.mem.eql(u8, callee_name, "@panic") and call.ast.args.len != 1) or (std.mem.eql(u8, callee_name, "@assert") and (call.ast.args.len == 0 or call.ast.args.len > 2)))) {
@@ -5365,7 +5448,7 @@ const Solver = struct {
                                         }
                                     } else if (formal.value.reference.mutable) try self.writablePlace(frame, place, depth + 1);
                                     try self.unify(formal.value.reference.child, receiver, span, 0);
-                                } else try self.unify(f.params[0], receiver, span, 0);
+                                } else try self.unifyArgument(f.params[0], receiver, span);
                             }
                             for (f.params[offset..], call.ast.args) |param, arg| {
                                 const value = try self.expressionExpected(frame, arg, param, depth + 1);

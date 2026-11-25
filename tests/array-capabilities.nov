@@ -1,0 +1,121 @@
+; nov test tests/array-capabilities.nov
+; Incremental metadata/weakening coverage, not shared-array alias semantics.
+; Literal inference and binding-based mutation enforcement are unchanged.
+
+let read: (items: []int) -> int = items[0]
+let weaken: (items: []mut int) -> []int = items
+let returnReadonly: (items: []mut int) -> []int = { return items }
+let castReadonly: (items: []mut int) -> []int = @as([]int, items)
+let exact: (value: `T) -> `T = value
+let pattern: (items: []`T) -> []`T = items
+let genericWeaken: (items: []mut `T) -> []`T = items
+let genericReturn: (items: []mut `T) -> []`T = { return items }
+let genericCast: (items: []mut `T) -> []`T = @as([]`T, items)
+let invoke: (callback: (`T) -> `U, value: `T) -> `U = callback(value)
+let Inner = struct { items: []int }
+let Outer = struct { inner: Inner }
+let Box: (T: type) -> type = struct { value: T }
+
+let main: () = {
+    let writable: []mut u8 = @clone(@as([]u8, [1, 2]))
+    let readonly: []u8 = writable
+    @println(@TypeOf(writable), @TypeOf(readonly))
+    @println(@TypeOf(exact(writable)), @TypeOf(pattern(writable)))
+}
+
+@[test]
+let readonly_parameters_accept_explicit_writable_handles: () = {
+    let writable: []mut int = @clone([7, 8])
+    @assert(read(writable) == 7)
+    @assert(read(@clone(writable)) == 7)
+    let readonly: []int = writable
+    @assert(read(readonly) == 7 and @len(writable) == 2)
+}
+
+@[test]
+let returns_and_explicit_as_weaken_top_level: () = {
+    let writable: []mut int = @clone([3, 4])
+    let a: []int = weaken(writable)
+    let b: []int = returnReadonly(writable)
+    let c: []int = castReadonly(writable)
+    let d: []int = @as([]int, writable)
+    @assert(a == [3, 4] and b == a and c == a and d == a)
+    @assert(genericWeaken(writable) == a)
+    @assert(genericReturn(writable) == a and genericCast(writable) == a)
+}
+
+@[test]
+let exact_generic_preserves_type_while_array_pattern_weakens: () = {
+    let writable: []mut int = @clone([5])
+    let preserved: []mut int = exact(writable)
+    let readonly: []int = pattern(writable)
+    let expectedReadonly: []int = exact(writable)
+    let stillWritable: []mut int = exact(writable)
+    @assert(preserved[0] == 5 and stillWritable[0] == 5)
+    @assert(readonly == [5] and expectedReadonly == readonly)
+    let narrow: []mut u8 = @clone(@as([]u8, [9]))
+    let narrowExact: []mut u8 = exact(narrow)
+    let narrowPattern: []u8 = pattern(narrow)
+    @assert(narrowExact[0] == @as(u8, 9) and narrowPattern == @as([]u8, [9]))
+}
+
+@[test]
+let callback_signatures_remain_exact: () = {
+    let writable: []mut int = @clone([6])
+    let writableIdentity: ([]mut int) -> []mut int = exact
+    let readonlyIdentity: ([]int) -> []int = exact
+    let preserved: []mut int = invoke(writableIdentity, writable)
+    let readonly: []int = invoke(readonlyIdentity, @as([]int, writable))
+    let resultWeakens: []int = invoke(writableIdentity, writable)
+    @assert(preserved[0] == 6 and readonly == [6] and resultWeakens == readonly)
+}
+
+@[test]
+let type_queries_are_effect_free_and_preserve_capabilities: () = {
+    let mut calls = 0
+    let produce = () -> []mut int {
+        calls += 1
+        @clone([calls])
+    }
+    let exactQuery: @TypeOf(exact(produce())) = @clone([8])
+    let writable: []mut int = exactQuery
+    let patternQuery: @TypeOf(pattern(produce())) = [8]
+    let castQuery: @TypeOf(@as([]int, produce())) = [8]
+    let returnQuery: @TypeOf(genericReturn(produce())) = [8]
+    let callbackQuery: @TypeOf(invoke(exact, produce())) = @clone([8])
+    let callbackWritable: []mut int = callbackQuery
+    @assert(calls == 0)
+    @assert(writable[0] == 8 and callbackWritable[0] == 8)
+    @assert(patternQuery == castQuery and returnQuery == castQuery)
+    let evaluated = pattern(produce())
+    @assert(calls == 1 and evaluated == [1])
+}
+
+@[test]
+let direct_readonly_bindings_and_expressions: () = {
+    let writable: []mut int = @clone([2])
+    let readonly: []int = writable
+    let mut rebound: []int = writable
+    rebound = writable
+    let selected: []int = if true { writable } else { readonly }
+    let reversed: []int = if false { readonly } else { writable }
+    let block: []int = { writable }
+    @assert(read([2]) == 2 and read(@as([]int, writable)) == 2)
+    @assert(read(@default([]int) + [2]) == 2)
+    @assert(rebound == readonly and selected == readonly)
+    @assert(reversed == readonly and block == readonly)
+}
+
+@[test]
+let nested_constructor_fields_convert_values_not_child_types: () = {
+    let writable: []mut int = @clone([4])
+    let outer = Outer.[ inner = Inner.[ items = writable ] ]
+    let shorthand: Outer = .[ inner = .[ items = writable ] ]
+    let generic = Box(Outer).[ value = .[ inner = .[ items = writable ] ] ]
+    let direct = Box([]int).[ value = writable ]
+    let nested: []mut []mut int = @clone([writable])
+    let outerOnly: [][]mut int = nested
+    @assert(outer.inner.items == [4] and shorthand.inner.items == [4])
+    @assert(generic.value.inner.items == [4] and direct.value == [4])
+    @assert(outerOnly[0][0] == 4)
+}

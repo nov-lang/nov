@@ -368,6 +368,26 @@ test "extremum dependencies scan every runtime argument including malformed call
     }
 }
 
+test "array_readonly conversion ascriptions preserve eager dependencies and cycles" {
+    const source = "let frozen=@as([]int,later)\nlet later:[]mut int=[1]";
+    var module = try Module.init(std.testing.allocator, "readonly-dependencies.nov", source);
+    defer module.deinit();
+    var result = try analyze(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    const edges = result.getEdges(@fromBackingInt(0)).?;
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(edges[0].target));
+    try std.testing.expectEqual(State.resolved, result.entries[0].state);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testAllocationFailures, .{source});
+    var cyclic = try Module.init(std.testing.allocator, "readonly-cycle.nov", "let frozen=@as([]int,later)\nlet later=@as([]mut int,frozen)");
+    defer cyclic.deinit();
+    var rejected = try analyze(&cyclic);
+    defer rejected.deinit();
+    try std.testing.expect(cyclic.hasErrors());
+    try std.testing.expectEqual(State.failed, rejected.entries[0].state);
+}
+
 test "global ascriptions skip types but never hide runtime dependencies" {
     var module = try Module.init(std.testing.allocator, "as-globals.nov", "let n = @as(Count, @as(int, 1))\nlet yes = true\nlet text = @as(str, \"hé\")\nlet Count = int");
     defer module.deinit();

@@ -429,6 +429,104 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
     }
 }
 
+test "array_readonly source free assignment no allocation managed children roots O0 O3" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const string = try ir.internType(.string);
+    const writable = try ir.internType(.{ .array = .{ .child = string, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = string } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{writable}, .result = readonly } });
+    const function = try ir.addFunction("readonly", signature, span);
+    try ir.setFunctionBody(function, &.{
+        .{ .ty = writable, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = readonly, .span = span, .op = .{ .array_readonly = @fromBackingInt(0) } },
+    }, @fromBackingInt(1));
+    try ir.verify();
+    const library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "v1 = v0;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library, " = nov_copy_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, library, " = nov_array_clone(") == null);
+    try std.testing.expect(std.mem.indexOf(u8, library, "&v1.data") != null);
+    const prelude =
+        \\#include <stdlib.h>
+        \\static unsigned readonly_allocations;
+        \\static void *readonly_malloc(size_t n) { ++readonly_allocations; return malloc(n); }
+        \\#define NOV_GC_MALLOC readonly_malloc
+        \\#define NOV_GC_FREE free
+    ;
+    const driver = try std.fmt.allocPrint(test_gpa,
+        \\int main(void) {{
+        \\ nov_array a={{0}}, b={{0}};void **slots[]={{&a.data,&b.data}};nov_gc_roots frame={{0}};
+        \\ nov_gc_push(&nov_rt_heap,&frame,slots,2);nov_rt_heap.collect_every_allocation=1;
+        \\ const size_t offsets[]={{offsetof(nov_string,owner)}};
+        \\ const nov_gc_descriptor strings={{sizeof(nov_string),_Alignof(nov_string),{d},offsets}};
+        \\ a=nov_array_new(1,4,&strings);
+        \\ const nov_gc_descriptor bytes={{3,1,0,NULL}};
+        \\ nov_string *value=a.data;value->owner=nov_gc_alloc(&nov_rt_heap,&bytes);
+        \\ value->data=value->owner;value->len=3;memcpy(value->owner,"abc",3);
+        \\ unsigned before=readonly_allocations;b=nov_readonly(a);
+        \\ if(readonly_allocations!=before || b.data!=a.data || b.len!=1 || b.cap!=4) return 1;
+        \\ a=(nov_array){{0}};nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects!=2 || memcmp(((nov_string *)b.data)->data,"abc",3)) return 2;
+        \\ b=nov_readonly((nov_array){{0}});if(b.data || b.len || b.cap || readonly_allocations!=before) return 3;
+        \\ nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects) return 4;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}}
+    , .{@as(usize, 1)});
+    defer test_gpa.free(driver);
+    const program = try std.mem.concat(test_gpa, u8, &.{ prelude, "\n", library, "\n", driver });
+    defer test_gpa.free(program);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
+}
+
+test "array_readonly copy optimizer preserves alias provenance" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    var code = [_]Ir.Instruction{
+        .{ .ty = writable, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = readonly, .span = span, .op = .{ .array_readonly = @fromBackingInt(0) } },
+        .{ .ty = readonly, .span = span, .op = .{ .array_clone = @fromBackingInt(1) } },
+    };
+    var body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(2) };
+    {
+        const transfers = try ArrayTransfers.init(test_gpa, &ir, body);
+        defer transfers.deinit(test_gpa);
+        try std.testing.expect(transfers.canElideClone(body, @fromBackingInt(1), 2));
+    }
+    // Keeping the original handle alive defeats transfer through its alias.
+    body.result = @fromBackingInt(0);
+    {
+        const transfers = try ArrayTransfers.init(test_gpa, &ir, body);
+        defer transfers.deinit(test_gpa);
+        try std.testing.expect(!transfers.canElideClone(body, @fromBackingInt(1), 2));
+    }
+    // A clone of the writable source cannot consume backing returned readonly.
+    code[2].ty = writable;
+    code[2].op.array_clone = @fromBackingInt(0);
+    body.result = @fromBackingInt(1);
+    {
+        const transfers = try ArrayTransfers.init(test_gpa, &ir, body);
+        defer transfers.deinit(test_gpa);
+        try std.testing.expect(!transfers.canElideClone(body, @fromBackingInt(0), 2));
+    }
+    code[0].op = .{ .parameter = 0 };
+    code[2].ty = readonly;
+    code[2].op.array_clone = @fromBackingInt(1);
+    body.result = @fromBackingInt(2);
+    {
+        const transfers = try ArrayTransfers.init(test_gpa, &ir, body);
+        defer transfers.deinit(test_gpa);
+        try std.testing.expect(!transfers.canElideClone(body, @fromBackingInt(1), 2));
+    }
+}
+
 test "array capability metadata preserves C representation and structural helpers" {
     var ir = Ir.init(test_gpa);
     defer ir.deinit();
@@ -2149,7 +2247,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             value_used[@backingInt(r.start)] = true;
             value_used[@backingInt(r.end)] = true;
         },
-        .range_start, .range_end, .range_inclusive, .array_clone, .value_clone, .array_len, .iteration_len, .to_string, .string_to_bytes, .bytes_to_string => |value| value_used[@backingInt(value)] = true,
+        .range_start, .range_end, .range_inclusive, .array_clone, .array_readonly, .value_clone, .array_len, .iteration_len, .to_string, .string_to_bytes, .bytes_to_string => |value| value_used[@backingInt(value)] = true,
         inline .string_slice, .array_slice => |r| {
             value_used[@backingInt(r.base)] = true;
             if (r.start) |value| value_used[@backingInt(value)] = true;
@@ -2748,7 +2846,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             .array_literal, .array_clone, .value_clone, .array_slice, .array_set, .array_append, .array_clear, .to_string, .string_to_bytes, .bytes_to_string, .field_store => unreachable,
             .constant => |id| try writeConstant(w, ir.constants.items[@backingInt(id)], ty),
             .parameter => |index| try w.print("p{d}", .{index}),
-            .local_slot, .local_load => |value| try w.print("v{d}", .{@backingInt(value)}),
+            .local_slot, .local_load, .array_readonly => |value| try w.print("v{d}", .{@backingInt(value)}),
             .function_ref => |id| {
                 if (usesClosures(ir)) {
                     try w.print("(nov_fn_{d}){{nov_adapter_{d}, NULL}}", .{ @backingInt(instruction.ty), @backingInt(id) });
@@ -3204,6 +3302,8 @@ const ArrayTransfers = struct {
                 // These operations either copy or use this same proof for inputs.
                 .array_clone, .value_clone, .array_literal, .array_slice, .array_set, .array_append, .string_to_bytes => true,
                 .local_load => |slot| self.ownsLastLoad(body, slot, i),
+                // A capability change is an alias, not fresh backing storage.
+                .array_readonly => |value| self.canTake(body, value, i),
                 .record_init => |fields| blk: {
                     for (fields) |field| {
                         if (try ir.needsArrayCopy(body.instructions[@backingInt(field)].ty) and !self.canTake(body, field, i)) break :blk false;
@@ -3260,6 +3360,7 @@ const ArrayTransfers = struct {
                 !sameConditionalRegion(body, producer, index)) return false;
             switch (instruction.op) {
                 .array_clone, .value_clone, .array_len, .iteration_len => {},
+                .array_readonly => if (!self.observedBefore(body, @fromBackingInt(@intCast(index)), stop, null)) return false,
                 .array_index, .field_read, .union_payload => switch (self.ir.getType(instruction.ty).?) {
                     .integer, .float, .boolean, .rune, .enumeration, .string => {},
                     else => return false,
@@ -3407,6 +3508,7 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
             }
             return;
         },
+        .array_readonly => |value| try w.print("v{d}", .{@backingInt(value)}),
         .string_to_bytes => |value| try w.print("nov_string_to_bytes(v{d})", .{@backingInt(value)}),
         .array_clone => |value| {
             if (transfers.canElideClone(body, value, i))

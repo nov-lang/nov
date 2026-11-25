@@ -2149,6 +2149,41 @@ let prod = a.! * b.! ; will return .none to the calling function since b is .non
 
 ### Executable array subset
 
+**Incremental capability step:** explicit `[]mut T` (writable) and `[]T`
+(readonly) annotations have distinct type metadata. `BodyChecker` and
+`GenericFunctions` accept writable-to-readonly conversion of a top-level array
+value with the **same exact element type**, including parameters, returns,
+local bindings, constructor field values and `@as([]T, value)`. The conversion
+lowers through `Ir.array_readonly` without copying or allocating by itself;
+ordinary surrounding value transfers still retain their existing copies.
+Readonly-to-writable conversion is rejected. Nested element types and function
+parameter/result signatures remain invariant: this is not recursive covariance
+or callback variance. A bare generic `T` captures the whole exact type, including
+its capability, while a `[]T` pattern can accept a writable outer handle and
+produce a readonly result. `@TypeOf` checks these rules without running effects.
+
+```nov
+let first: (items: []int) -> int = items[0]
+let writable: []mut int = @clone([1, 2])
+let readonly: []int = writable
+; first(writable) and @as([]int, writable) are valid top-level weakening.
+```
+
+This step does **not** change literal inference or existing binding-mutability
+checks: `let mut` does not yet infer `[]mut T`, and explicit capability metadata
+does not replace the existing mutable-local requirement for writes. It also does
+**not** introduce runtime shared array objects, alias visibility or alias-aware
+borrowing. Existing recursive-copy semantics below remain in force; readonly
+metadata is not yet the complete capability-enforcement model in
+[`MEMORY.md`](MEMORY.md).
+
+[`tests/array-capabilities.nov`](tests/array-capabilities.nov) and
+`zig build test-cli-array-capabilities` cover formatting, semantic analysis,
+C emission, actual Nov tests in default/debug/release (including relocated
+installs), reverse/nested conversions, exact generics and callback invariance.
+The gate intentionally retains mixed-capability conditional coverage even where
+current compiler analysis fails; it does not assert future alias visibility.
+
 Growable `[]T` arrays support every existing storable runtime type: `bool`,
 `rune`, integers, immutable `str`, nominal enums, finite acyclic records and
 existing tagged unions, function values (including closures), nested arrays, and
@@ -4119,8 +4154,9 @@ value explicitly; cloning does not extend a borrow or duplicate exclusive access
 
 This is an incremental builtin step, **not** the shared-array migration:
 ordinary runtime assignment and argument passing still use existing implicit
-recursive-copy semantics. Array capability syntax/metadata and explicit cloning
-do not imply shared-array objects or alias-aware borrowing have been delivered.
+recursive-copy semantics. Array capability metadata, top-level writable-to-readonly
+weakening and explicit cloning do not imply shared-array objects or alias-aware
+borrowing have been delivered.
 See [`tests/clone.nov`](tests/clone.nov) and `zig build test-cli-clone`.
 
 ### Minimum and maximum

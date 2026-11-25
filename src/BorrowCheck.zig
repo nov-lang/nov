@@ -184,6 +184,10 @@ fn testArraySliceLoans(allocator: std.mem.Allocator) !void {
             try std.testing.expect(!mayCall(body, code[5], &ir));
             try std.testing.expect(try check(allocator, body) == null);
             try std.testing.expect(try checkWithIr(allocator, body, &ir) == null);
+            code[5].op = .{ .array_readonly = @fromBackingInt(0) };
+            try std.testing.expect(!mayCall(body, code[5], &ir));
+            try std.testing.expect(try check(allocator, body) == null);
+            try std.testing.expect(try checkWithIr(allocator, body, &ir) == null);
             code[5].op = .{ .local_load = @fromBackingInt(1) };
             const conflict = (try checkWithIr(allocator, body, &ir)).?;
             try std.testing.expectEqual(code[5].span, conflict.access);

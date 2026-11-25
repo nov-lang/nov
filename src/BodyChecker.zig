@@ -5472,16 +5472,40 @@ const Context = struct {
             else => {},
         }
         defer self.region = parent_region;
+        var source_expected = expected;
+        var readonly_result: ?Ir.TypeId = null;
+        if (expected) |want| {
+            const target = self.ir.getType(want.ty).?;
+            const contextual = switch (self.module.source.ast.nodes.items(.tag)[node]) {
+                .block, .block_two, .block_newline, .block_two_newline, .@"if", .if_else, .match, .loop_range, .loop_condition, .loop_cont, .loop_else => true,
+                else => false,
+            };
+            if (target == .array and !target.array.mutable and !contextual) {
+                if (try self.probe(node, depth + 1)) |known| {
+                    const source = self.ir.getType(known.ty).?;
+                    if (source == .array and source.array.mutable and source.array.child == target.array.child) {
+                        source_expected = .{ .ty = known.ty, .annotation = want.annotation };
+                        readonly_result = want.ty;
+                    }
+                }
+            }
+        }
         const ty = if (self.terminated)
             (if (expected) |want| want.ty else try self.ir.internType(.void))
         else
-            (try self.expressionInner(node, expected, depth)) orelse return null;
+            (try self.expressionInner(node, source_expected, depth)) orelse return null;
         if (self.emitter) |emitter| {
             if (self.terminated) {
                 try emitter.values.put(emitter.allocator, node, self.terminal.?);
-            } else if (!try self.emitNode(node, ty)) return null;
+            } else {
+                if (!try self.emitNode(node, ty)) return null;
+                if (readonly_result) |result| {
+                    const value = try emitter.append(result, self.irSpan(node), .{ .array_readonly = try emitter.value(node) });
+                    try emitter.values.put(emitter.allocator, node, value);
+                }
+            }
         }
-        return ty;
+        return if (!self.terminated) readonly_result orelse ty else ty;
     }
 
     fn expressionInner(self: *Context, node: Ast.Node.Index, expected: ?Known, depth: usize) Error!?Ir.TypeId {

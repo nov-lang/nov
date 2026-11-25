@@ -8,6 +8,21 @@ and full capability/alias-safety model below still need implementation.
 
 - Array capability parser/AST and canonical type metadata distinguish `[]T` and
   `[]mut T`; this is not full runtime capability enforcement or shared storage.
+- Explicit writable-to-readonly **top-level value** weakening is implemented in
+  `BodyChecker` and `GenericFunctions`, lowering via zero-copy `Ir.array_readonly`.
+  Child types remain exact; nested conversions, function-signature variance and
+  readonly-to-writable upgrades reject. Bare generic `T` preserves the entire
+  capability; readonly `[]T` patterns may accept writable outer handles.
+- Literal inference and existing binding-mutability enforcement are **unchanged**.
+  The binding/capability table and shared-alias examples below describe the approved
+  destination, not current enforcement. Runtime shared array objects are not yet
+  implemented; ordinary transfers still use their old recursive-copy semantics.
+- `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
+  readonly arguments, returns, `@as`, exact/pattern generics, callback invariance,
+  effect-free queries, direct bindings/expressions and nested constructor fields.
+  The gate includes actual default/debug/release Nov tests, semantic and emit-C
+  rejection checks, without asserting future alias visibility. Mixed-capability
+  conditional coverage currently exposes a compiler failure and is retained.
 - `@clone(value)` is implemented separately from the shared-array migration:
   exactly one ordinary operand, recursive array/struct/active-union detachment,
   shared immutable string bytes and closure environments, and void forwarding.
@@ -169,7 +184,9 @@ clear cases and document the guidance without making semantics size-dependent.
 ## Implementation sequence
 
 1. Add array capability syntax, AST/type representation, inference, weakening,
-   generic compatibility, type printing, and diagnostics.
+   generic compatibility, type printing, and diagnostics. Syntax/metadata and
+   top-level value weakening are delivered incrementally; literal capability
+   inference and full binding-independent mutation enforcement remain pending.
 2. Introduce shared array objects; update IR, C emission, GC tracing, globals,
    indexing, concatenation, append, and clear.
 3. Implement `@clone` (incremental builtin delivered); remove implicit recursive

@@ -60,6 +60,22 @@ results. See `tests/array-fields.nov`.
 
 ## Current delivered status
 
+Array capabilities are an **incremental metadata/weakening step**, not the full
+`MEMORY.md` migration. Explicit `[]mut T` and `[]T` remain distinct, and
+`BodyChecker` / `GenericFunctions` now support writable-to-readonly top-level
+value weakening with exact child types. `Ir.array_readonly` is a zero-copy
+conversion; surrounding ordinary transfers still copy as before. Reverse and
+nested conversions and function-signature variance reject. Bare generic `T`
+preserves the exact capability; a readonly `[]T` pattern accepts writable outer
+handles. Literal inference and existing binding-mutability enforcement are
+**unchanged**; runtime shared objects and alias-aware safety remain TODO.
+`tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
+readonly parameters, returns, `@as`, exact/pattern generics, invariant callbacks,
+effect-free `@TypeOf`, direct bindings/expressions and nested constructor fields.
+The gate runs actual Nov tests in default/debug/release plus semantic and emit-C
+negative cases. Mixed-capability conditional coverage currently exposes a compiler
+failure; retain coverage rather than weakening it. No alias visibility is asserted.
+
 `@clone(value)` is delivered incrementally: exactly one ordinary operand,
 evaluated once, recursively detaching arrays, struct fields and active union
 payloads. Scalars/enums/ranges retain their values; strings share immutable bytes,
@@ -72,8 +88,9 @@ and `zig build test-cli-clone` (default/debug/release, formatting, semantic chec
 C emission and rejection cases, including generic callbacks/type queries).
 This does **not** deliver shared-array runtime semantics: existing assignments,
 arguments, returns and aggregate construction still implicitly copy recursively.
-Shared objects, capability enforcement and alias-aware borrowing remain migration
-work described in `MEMORY.md`; parser/type metadata plus clone are partial steps.
+Shared objects, full capability enforcement and alias-aware borrowing remain
+migration work described in `MEMORY.md`; metadata, top-level weakening and clone
+are partial steps.
 
 Lexical shadowing selects the nearest local/parameter/loop/match binding and
 restores outer user names on scope exit, including types and import namespaces.

@@ -73,6 +73,26 @@ test "extremum globals preserve scalar and array known data under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExtremumGlobalData, .{});
 }
 
+test "array_readonly source free known data shares children and retags constants" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    const string = try ir.internType(.string);
+    const writable = try ir.internType(.{ .array = .{ .child = string, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = string } });
+    const text = try ir.internConstant(.{ .ty = string, .value = .{ .string = "managed" } });
+    const original = try ir.internConstant(.{ .ty = writable, .value = .{ .array = &.{text} } });
+    const retagged = try ir.internConstant(.{ .ty = readonly, .value = ir.getConstant(original).?.value });
+    try std.testing.expectEqualDeep(ir.getConstant(original).?.value, ir.getConstant(retagged).?.value);
+    const elements = [_]Data{.{ .scalar = .{ .string = "managed" } }};
+    const values = [_]Data{.{ .aggregate = &elements }};
+    var buffer: [0]u8 = .{};
+    var no_allocations = std.heap.FixedBufferAllocator.init(&buffer);
+    const evaluator: Evaluator = .{ .allocator = no_allocations.allocator(), .ir = &ir, .globals = &.{}, .values = &values, .instructions = &.{} };
+    const actual = try evaluator.evaluate(.{ .ty = readonly, .span = .{ .start = 0, .end = 0 }, .op = .{ .array_readonly = @fromBackingInt(0) } });
+    try std.testing.expect(actual.aggregate.ptr == elements[0..].ptr);
+    try std.testing.expectEqualDeep(values[0], actual);
+}
+
 test "value_clone source free known data preserves scalar aggregate function and union values" {
     var ir = Ir.init(std.testing.allocator);
     defer ir.deinit();
@@ -1012,7 +1032,7 @@ const Evaluator = struct {
                 return .{ .function = closure.function };
             },
             .global_slot => |id| return self.globals[@backingInt(id)] orelse error.InvalidData,
-            .local_load, .array_clone, .value_clone => |id| return self.get(id),
+            .local_load, .array_clone, .array_readonly, .value_clone => |id| return self.get(id),
             .record_init, .array_literal => |ids| return self.aggregate(ids),
             .array_append => |append| {
                 const lhs = self.get(append.lhs);
