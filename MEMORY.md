@@ -39,6 +39,11 @@ and full capability/alias-safety model below still need implementation.
 - `tests/clone.nov` and `zig build test-cli-clone` cover default/debug/release,
   formatting, semantic checks, C emission, rejection cases, single evaluation,
   effect-free type queries, nested aggregates and shared mutable closure state.
+- `ArrayAliases.zig` provides CFG-aware outer-array identity sets, reservation
+  snapshots, slot rebinding/joins and conservative unknown aliases. The opt-in
+  `BorrowCheck.checkSharedArrays` proof uses these in both raw-loan and reference
+  dataflow paths; it is not yet the production proof. Calls during live array
+  loans remain conservatively rejected until call effects can be proven safe.
 - Ordinary runtime assignments, arguments, returns, captures, defaults and
   aggregate construction still retain existing implicit recursive copying.
   Shared array objects, removal of those copies and alias-aware borrow checking

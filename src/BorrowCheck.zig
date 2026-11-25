@@ -2,6 +2,7 @@
 //! used: regions supply edges, and stores are uses through RHS evaluation.
 const std = @import("std");
 const Ir = @import("Ir.zig");
+const ArrayAliases = @import("ArrayAliases.zig");
 const Module = @import("Module.zig");
 const Lowering = @import("Lowering.zig");
 const TestAllocations = @import("TestAllocations.zig");
@@ -24,6 +25,18 @@ fn mayCall(body: Ir.Body, instruction: Ir.Instruction, ir: ?*const Ir) bool {
 }
 
 pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) Ir.VerifyError!?Ir.BorrowConflict {
+    return checkInternal(allocator, body, ir, false);
+}
+
+/// Opt-in shared outer-array checking. Production still uses the copying mode.
+/// Without call effect summaries, even calls with no visible array arguments
+/// are rejected during a live array loan: an environment may hold an alias.
+/// Whole-handle loans retain the same conservative exclusive permission.
+pub fn checkSharedArrays(allocator: std.mem.Allocator, body: Ir.Body, ir: *const Ir) Ir.VerifyError!?Ir.BorrowConflict {
+    return checkInternal(allocator, body, ir, true);
+}
+
+fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, shared_arrays: bool) Ir.VerifyError!?Ir.BorrowConflict {
     var has_borrows = false;
     for (body.instructions) |instruction| if (instruction.op == .borrow_reserve or instruction.op == .reference_parameter) {
         has_borrows = true;
@@ -77,8 +90,11 @@ pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) 
             else => {},
         }
     }
+    var aliases: ?ArrayAliases = if (shared_arrays) try ArrayAliases.init(allocator, ir.?, body, edges) else null;
+    defer if (aliases) |*analysis| analysis.deinit();
+    const analysis: ?*const ArrayAliases = if (aliases) |*a| a else null;
     for (body.instructions) |instruction| if (instruction.op == .reference_slot or instruction.op == .reference_parameter or instruction.op == .reference_argument)
-        return checkReferences(allocator, body, edges, ir);
+        return checkReferences(allocator, body, edges, ir, analysis);
     const live = try allocator.alloc(bool, n + 1);
     defer allocator.free(live);
     const active = try allocator.alloc(bool, n + 1);
@@ -130,6 +146,10 @@ pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) 
         for (body.instructions, 0..) |instruction, i| {
             if (i == origin or !active[i] or !live[i]) continue;
             const owner = reservation.op.borrow_reserve;
+            if (analysis) |a| {
+                if (sharedArrayAccess(a, body, origin, i, ir))
+                    return .{ .access = instruction.span, .origin = reservation.span };
+            }
             // Environments hide cell accesses from the caller's ordinary operands.
             // Until effect summaries exist, a call may touch any captured owner.
             if (mayCall(body, instruction, ir) and body.instructions[@backingInt(owner)].boxed)
@@ -153,6 +173,185 @@ pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) 
         }
     }
     return null;
+}
+
+// Compare the object captured at reservation, never the owner's current value.
+// SSA operands deliberately use their definition snapshot rather than a slot's
+// state at this access (the handle may have been evaluated before the loan).
+fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: usize, access: usize, ir: ?*const Ir) bool {
+    if (!aliases.isArrayReservation(reservation)) return false;
+    const instruction = body.instructions[access];
+    if (mayCall(body, instruction, ir)) return true;
+    const slot: ?Ir.ValueId = switch (instruction.op) {
+        .local_load, .borrow_reserve => |s| s,
+        .local_store => |s| s.slot,
+        .field_store => |s| s.slot,
+        .array_clear => |c| switch (c.target) {
+            .slot => |s| s,
+            .borrow => null,
+        },
+        else => null,
+    };
+    if (slot) |s| {
+        const ty = ir.?.getType(body.instructions[@backingInt(s)].ty);
+        if (ty != null and ty.? == .array and aliases.slotsMayAlias(reservation, access, s)) return true;
+    }
+    const operands: []const Ir.ValueId = switch (instruction.op) {
+        .array_index => |*v| &.{v.array},
+        .array_set => |*v| &.{v.array},
+        .array_slice => |*v| &.{v.base},
+        .array_len, .iteration_len, .array_clone, .value_clone, .array_readonly, .to_string, .bytes_to_string => |*v| v[0..1],
+        .array_append => |*v| &.{ v.lhs, v.rhs },
+        .array_contains => |*v| &.{ v.array, v.value },
+        .iteration_equal_length => |*v| &.{ v.lhs, v.rhs },
+        .binary => |*v| &.{ v.lhs, v.rhs },
+        .extremum => |v| v.args,
+        .print => |v| v.args,
+        .closure_init => |v| v.captures,
+        else => &.{},
+    };
+    for (operands) |value| {
+        const ty = ir.?.getType(body.instructions[@backingInt(value)].ty);
+        if (ty != null and ty.? == .array and aliases.valueMayAlias(reservation, value)) return true;
+    }
+    return false;
+}
+
+fn sharedTestId(n: u32) Ir.ValueId {
+    return @fromBackingInt(n);
+}
+
+fn testSharedArrayLoans(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const int = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = int } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const constant: Ir.Operation = .{ .constant = @fromBackingInt(0) };
+    for ([_]bool{ false, true }) |references| {
+        const code = try allocator.dupe(Ir.Instruction, &.{
+            .{ .ty = array, .span = span, .op = .{ .array_literal = &.{} } }, // 0
+            .{ .ty = array, .span = span, .op = .{ .local_slot = sharedTestId(0) } }, // 1
+            .{ .ty = array, .span = span, .op = .{ .array_readonly = sharedTestId(0) } }, // 2
+            .{ .ty = array, .span = span, .op = .{ .local_slot = sharedTestId(2) } }, // 3
+            .{ .ty = array, .span = span, .op = .{ .local_load = sharedTestId(3) } }, // 4: pre-evaluated SSA
+            .{ .ty = int, .span = .{ .start = 5, .end = 6 }, .op = .{ .borrow_reserve = sharedTestId(1) } },
+            .{ .ty = int, .span = span, .op = .{ .borrow_start = .{ .reservation = sharedTestId(5), .index = sharedTestId(0) } } },
+            .{ .ty = int, .span = span, .op = if (references) .{ .reference_slot = sharedTestId(6) } else constant },
+            .{ .ty = array, .span = .{ .start = 8, .end = 9 }, .op = .{ .array_len = sharedTestId(4) } },
+            .{ .ty = int, .span = span, .op = if (references) .{ .reference_load = sharedTestId(7) } else constant },
+            .{ .ty = int, .span = span, .op = .{ .borrow_read = sharedTestId(if (references) 9 else 6) } },
+        });
+        defer allocator.free(code);
+        const body: Ir.Body = .{ .instructions = code, .result = sharedTestId(10) };
+        code[2].op = .{ .local_load = sharedTestId(1) };
+        try std.testing.expectEqual(code[8].span, (try checkSharedArrays(allocator, body, &ir)).?.access);
+        code[2].op = .{ .array_readonly = sharedTestId(0) };
+        const accesses = [_]Ir.Operation{
+            .{ .array_index = .{ .array = sharedTestId(4), .index = sharedTestId(0) } },
+            .{ .array_set = .{ .array = sharedTestId(4), .index = sharedTestId(0), .value = sharedTestId(0) } },
+            .{ .array_len = sharedTestId(4) },
+            .{ .array_slice = .{ .base = sharedTestId(4), .start = null, .end = null } },
+            .{ .array_append = .{ .lhs = sharedTestId(4), .rhs = sharedTestId(0) } },
+            .{ .array_clone = sharedTestId(4) },
+            .{ .value_clone = sharedTestId(4) },
+            .{ .array_readonly = sharedTestId(4) },
+            .{ .array_clear = .{ .target = .{ .slot = sharedTestId(3) } } },
+            .{ .local_load = sharedTestId(3) },
+            .{ .borrow_reserve = sharedTestId(3) },
+            .{ .call = .{ .callee = sharedTestId(0), .args = &.{} } },
+        };
+        for (accesses) |op| {
+            code[8].op = op;
+            const conflict = (try checkSharedArrays(allocator, body, &ir)).?;
+            try std.testing.expectEqual(code[8].span, conflict.access);
+            try std.testing.expectEqual(code[5].span, conflict.origin);
+            try std.testing.expect(try checkWithIr(allocator, body, &ir) == null);
+        }
+        code[8].op = .{ .array_len = sharedTestId(4) };
+        // Cloning before reservation separates the outer identity. Cloning
+        // during the loan above was itself a conflicting read of the original.
+        code[2].op = .{ .value_clone = sharedTestId(0) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        code[2].op = .{ .array_clone = sharedTestId(0) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        // Distinct unknown array parameters are not independent identities.
+        code[0].op = .{ .parameter = 0 };
+        code[2].op = .{ .parameter = 1 };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+        // Ending the last use also ends the conflict, including for calls.
+        code[9].op = constant;
+        code[10].op = constant;
+        code[8].op = .{ .call = .{ .callee = sharedTestId(0), .args = &.{} } };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    }
+}
+
+test "shared arrays direct operands readonly aliases parameters clones and last uses in both paths" {
+    try testSharedArrayLoans(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testSharedArrayLoans, .{});
+}
+
+fn testSharedArrayRebinding(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const int = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = int } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const constant: Ir.Operation = .{ .constant = @fromBackingInt(0) };
+    for ([_]bool{ false, true }) |references| {
+        const code = try allocator.dupe(Ir.Instruction, &.{
+            .{ .ty = array, .span = span, .op = .{ .array_literal = &.{} } }, // 0
+            .{ .ty = array, .span = span, .op = .{ .local_slot = sharedTestId(0) } },
+            .{ .ty = array, .span = span, .op = .{ .local_slot = sharedTestId(0) } },
+            .{ .ty = array, .span = span, .op = .{ .local_load = sharedTestId(2) } }, // 3: old identity
+            .{ .ty = int, .span = .{ .start = 4, .end = 5 }, .op = .{ .borrow_reserve = sharedTestId(1) } },
+            .{ .ty = int, .span = span, .op = .{ .borrow_start = .{ .reservation = sharedTestId(4), .index = sharedTestId(0) } } },
+            .{ .ty = int, .span = span, .op = if (references) .{ .reference_slot = sharedTestId(5) } else constant },
+            .{ .ty = array, .span = span, .op = .{ .array_literal = &.{} } }, // 7: fresh
+            .{ .ty = int, .span = span, .op = constant }, // 8: condition
+            .{ .ty = array, .span = .{ .start = 9, .end = 10 }, .op = .{ .local_store = .{ .slot = sharedTestId(2), .value = sharedTestId(7) } } },
+            .{ .ty = int, .span = span, .op = constant }, // 10: else
+            .{ .ty = int, .span = span, .op = constant }, // 11: merge
+            .{ .ty = array, .span = .{ .start = 12, .end = 13 }, .op = .{ .local_load = sharedTestId(2) } },
+            .{ .ty = int, .span = span, .op = if (references) .{ .reference_load = sharedTestId(6) } else constant },
+            .{ .ty = int, .span = span, .op = .{ .borrow_read = sharedTestId(if (references) 13 else 5) } },
+        });
+        defer allocator.free(code);
+        const body: Ir.Body = .{ .instructions = code, .result = sharedTestId(14) };
+        // Even a handle store is conservatively exclusive while it aliases.
+        try std.testing.expectEqual(code[9].span, (try checkSharedArrays(allocator, body, &ir)).?.access);
+        // Rebind before reservation; the old SSA handle still aliases the loan.
+        code[4].op = code[9].op;
+        code[9].op = .{ .borrow_reserve = sharedTestId(1) };
+        code[5].op = constant;
+        code[6].op = constant;
+        code[10].op = .{ .borrow_start = .{ .reservation = sharedTestId(9), .index = sharedTestId(0) } };
+        code[11].op = if (references) .{ .reference_slot = sharedTestId(10) } else constant;
+        code[13].op = if (references) .{ .reference_load = sharedTestId(11) } else constant;
+        code[14].op = .{ .borrow_read = sharedTestId(if (references) 13 else 10) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        code[12].op = .{ .array_len = sharedTestId(3) };
+        try std.testing.expectEqual(code[12].span, (try checkSharedArrays(allocator, body, &ir)).?.access);
+        // A branch that skips rebinding must retain the old alias at its join.
+        code[4].op = constant;
+        code[5].op = constant;
+        code[6].op = .{ .branch = .{ .condition = sharedTestId(0), .then_start = 4, .else_start = 5, .then_value = sharedTestId(0), .else_value = sharedTestId(0) } };
+        // Then rebinds to fresh; else keeps the original object.
+        code[4].op = .{ .local_store = .{ .slot = sharedTestId(2), .value = sharedTestId(7) } };
+        // Move the fresh definition before the branch, preserving valid SSA.
+        code[3].op = .{ .array_literal = &.{} };
+        code[4].op.local_store.value = sharedTestId(3);
+        code[12].op = .{ .local_load = sharedTestId(2) };
+        try std.testing.expectEqual(code[12].span, (try checkSharedArrays(allocator, body, &ir)).?.access);
+        code[5].op = code[4].op;
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    }
+}
+
+test "shared arrays rebinding SSA snapshots and branch joins in both paths" {
+    try testSharedArrayRebinding(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testSharedArrayRebinding, .{});
 }
 
 fn testArraySliceLoans(allocator: std.mem.Allocator) !void {
@@ -539,7 +738,7 @@ const BitRows = struct {
 
 // Forward reaching targets and backward SSA/slot liveness are separate: pushing
 // a snapshot's union of origins backwards through a rebind loses path precision.
-fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize, ir: ?*const Ir) Ir.VerifyError!?Ir.BorrowConflict {
+fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize, ir: ?*const Ir, aliases: ?*const ArrayAliases) Ir.VerifyError!?Ir.BorrowConflict {
     const n = body.instructions.len;
     const slot_ids = try allocator.alloc(usize, n);
     defer allocator.free(slot_ids);
@@ -724,6 +923,7 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
                 else => null,
             };
             var touches = access != null and access.? == owner;
+            if (aliases) |a| touches = touches or sharedArrayAccess(a, body, origin, i, ir);
             if (mayCall(body, instruction, ir) and body.instructions[@backingInt(owner)].boxed) touches = true;
             if (instruction.op == .closure_init) {
                 for (instruction.op.closure_init.captures) |capture| {
