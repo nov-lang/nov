@@ -159,7 +159,7 @@ fn testArraySliceLoans(allocator: std.mem.Allocator) !void {
     var ir = Ir.init(allocator);
     defer ir.deinit();
     const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const span: Ir.Span = .{ .start = 0, .end = 0 };
     for ([_]bool{ false, true }) |references| {
         for ([_]bool{ false, true }) |global| {
@@ -249,16 +249,16 @@ fn testEqualityHookLoans(allocator: std.mem.Allocator) !void {
     const boolean = try ir.internType(.boolean);
     const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
-    const array = try ir.internType(.{ .array = record });
+    const array = try ir.internType(.{ .array = .{ .child = record } });
     const nested = try ir.internType(.{ .record = .{ .identity = 1, .tagged = true, .fields = &.{} } });
     try ir.setRecordFields(nested, &.{
         .{ .name = "items", .ty = array, .span = span },
         .{ .name = "other", .ty = integer, .span = span },
     });
     const plain = try ir.internType(.{ .record = .{ .identity = 2, .fields = &.{} } });
-    const integers = try ir.internType(.{ .array = integer });
+    const integers = try ir.internType(.{ .array = .{ .child = integer } });
     const enumeration = try ir.internType(.{ .enumeration = .{ .identity = 0, .name = "E", .tags = &.{.{ .name = "a", .span = span }} } });
-    const enum_array = try ir.internType(.{ .array = enumeration });
+    const enum_array = try ir.internType(.{ .array = .{ .child = enumeration } });
     const sig = try ir.internType(.{ .function = .{ .params = &.{ record, record }, .result = boolean } });
     const hook = try ir.addFunction("equal", sig, span);
     const enum_sig = try ir.internType(.{ .function = .{ .params = &.{ enumeration, enumeration }, .result = boolean } });

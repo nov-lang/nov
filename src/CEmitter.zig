@@ -209,7 +209,8 @@ fn analyze(allocator: std.mem.Allocator, ir: *const Ir, origins: []?Origin, diag
             .record => |record| for (record.fields) |field| {
                 reachable.mark(field.ty, .{ .function = origin.function, .span = field.span });
             },
-            .range, .array => |element| reachable.mark(element, origin),
+            .range => |element| reachable.mark(element, origin),
+            .array => |array| reachable.mark(array.child, origin),
             .integer => |integer| switch (integer.bits) {
                 8, 16, 32, 64 => {},
                 else => return fail(diagnostic, .integer_width_unsupported, origin),
@@ -356,7 +357,7 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
         const element: Ir.TypeId = @fromBackingInt(@intCast(t));
         var copy_element = false;
         for (ir.types.items, copy_types) |ty, copied| {
-            if (copied and ty == .array and ty.array == element) copy_element = true;
+            if (copied and ty == .array and ty.array.child == element) copy_element = true;
         }
         if (!usesElementLayout(ir, element) and !copy_element) continue;
         const count = root_counts[t];
@@ -428,12 +429,39 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
     }
 }
 
+test "array capability metadata preserves C representation and structural helpers" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const boolean = try ir.internType(.boolean);
+    const string = try ir.internType(.string);
+    for ([_]bool{ false, true }, [_][]const u8{ "readonly", "writable" }) |mutable, name| {
+        const array = try ir.internType(.{ .array = .{ .child = string, .mutable = mutable } });
+        const signature = try ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
+        const function = try ir.addFunction(name, signature, span);
+        try ir.setFunctionBody(function, &.{
+            .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = array, .span = span, .op = .{ .array_clone = @fromBackingInt(0) } },
+            .{ .ty = boolean, .span = span, .op = .{ .binary = .{ .op = .eq, .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(1) } } },
+            .{ .ty = string, .span = span, .op = .{ .to_string = @fromBackingInt(1) } },
+        }, @fromBackingInt(1));
+    }
+    const library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(library);
+    for ([_][]const u8{ "nov_array nov_readonly(nov_array", "nov_array nov_writable(nov_array" }) |signature|
+        try std.testing.expect(std.mem.indexOf(u8, library, signature) != null);
+    const program = try std.mem.concat(test_gpa, u8, &.{ library, "\nint main(void) { nov_array empty = {0}; return nov_readonly(empty).len != 0 || nov_writable(empty).len != 0; }\n" });
+    defer test_gpa.free(program);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
+}
+
 fn emitStringByteCopyTest(allocator: std.mem.Allocator) ![]u8 {
     var ir = Ir.init(allocator);
     defer ir.deinit();
     const string = try ir.internType(.string);
     const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
-    const bytes = try ir.internType(.{ .array = byte });
+    const bytes = try ir.internType(.{ .array = .{ .child = byte } });
     const span: Ir.Span = .{ .start = 0, .end = 0 };
     const encode_ty = try ir.internType(.{ .function = .{ .params = &.{string}, .result = bytes } });
     const encode = try ir.addFunction("encode", encode_ty, span);
@@ -545,12 +573,12 @@ fn emitArrayClearTest(allocator: std.mem.Allocator, scalar_only: bool) ![]u8 {
     const id = Test.id;
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
-    const inner = try ir.internType(.{ .array = integer });
+    const inner = try ir.internType(.{ .array = .{ .child = integer } });
     const element = if (scalar_only) integer else try ir.internAnonymousRecord(&.{
         .{ .name = "text", .ty = try ir.internType(.string), .span = span },
         .{ .name = "child", .ty = inner, .span = span },
     }, false);
-    const array = try ir.internType(.{ .array = element });
+    const array = try ir.internType(.{ .array = .{ .child = element } });
     const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = true } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
     const direct = try ir.addFunction("cleardirect", signature, span);
@@ -710,7 +738,7 @@ fn usesElementLayout(ir: *const Ir, element: Ir.TypeId) bool {
     for (ir.functions.items) |function| {
         const body = function.body orelse continue;
         for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-            .array_literal, .array_slice, .array_set, .array_append => if (ir.getType(instruction.ty).?.array == element) return true,
+            .array_literal, .array_slice, .array_set, .array_append => if (ir.getType(instruction.ty).?.array.child == element) return true,
             .array_clone => {},
             .array_clear => |clear| {
                 var ty = switch (clear.target) {
@@ -718,7 +746,7 @@ fn usesElementLayout(ir: *const Ir, element: Ir.TypeId) bool {
                     .borrow => |borrow| ir.borrowElement(body, borrow, i) catch unreachable,
                 };
                 for (clear.path) |index| ty = ir.getType(ty).?.record.fields[index].ty;
-                if (ir.getType(ty).?.array == element) return true;
+                if (ir.getType(ty).?.array.child == element) return true;
             },
             .local_slot => if (instruction.boxed and instruction.ty == element) return true,
             .closure_init => |closure| {
@@ -1010,7 +1038,7 @@ fn emitIterationLengthTest() ![]u8 {
         }
     }
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = u64_type });
+    const array = try ir.internType(.{ .array = .{ .child = u64_type } });
     const text = try t.append(string, .{ .constant = try ir.internConstant(.{ .ty = string, .value = .{ .string = "é😀\x00" } }) });
     const blank = try t.append(string, .{ .constant = try ir.internConstant(.{ .ty = string, .value = .{ .string = "" } }) });
     const dynamic = try t.append(string, .{ .binary = .{ .op = .add, .lhs = text, .rhs = blank } });
@@ -1754,9 +1782,9 @@ fn emitStructuralEqualityTest(allocator: std.mem.Allocator) ![]u8 {
     const float = try ir.internType(.{ .float = 64 });
     const text = try ir.internType(.string);
     const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
-    const bytes = try ir.internType(.{ .array = byte });
-    const strings = try ir.internType(.{ .array = text });
-    const rows = try ir.internType(.{ .array = strings });
+    const bytes = try ir.internType(.{ .array = .{ .child = byte } });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
+    const rows = try ir.internType(.{ .array = .{ .child = strings } });
     const callback = try ir.internType(.{ .function = .{ .params = &.{ rows, rows }, .result = boolean } });
     const hooked = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(hooked, &.{ .{ .name = "rows", .ty = rows, .span = span }, .{ .name = "callback", .ty = callback, .span = span } });
@@ -1781,7 +1809,7 @@ fn emitStructuralEqualityTest(allocator: std.mem.Allocator) ![]u8 {
         const f = try ir.addFunction(name, sig, span);
         try ir.setFunctionBody(f, &.{ V.ins(ty, .{ .parameter = 0 }), V.ins(ty, .{ .parameter = 1 }), V.ins(boolean, .{ .binary = .{ .op = .eq, .lhs = V.id(0), .rhs = V.id(1) } }) }, V.id(2));
     }
-    const array = try ir.internType(.{ .array = hooked });
+    const array = try ir.internType(.{ .array = .{ .child = hooked } });
     const contains_sig = try ir.internType(.{ .function = .{ .params = &.{ hooked, array }, .result = boolean } });
     const contains = try ir.addFunction("containshooked", contains_sig, span);
     try ir.setFunctionBody(contains, &.{ V.ins(hooked, .{ .parameter = 0 }), V.ins(array, .{ .parameter = 1 }), V.ins(boolean, .{ .array_contains = .{ .value = V.id(0), .array = V.id(1) } }) }, V.id(2));
@@ -1976,8 +2004,8 @@ fn markEqualityTypes(ir: *const Ir, used: []bool) void {
         for (ir.types.items, used, 0..) |ty, needed, t| {
             if (!needed or equalityHook(ir, @fromBackingInt(@intCast(t))) != null) continue;
             switch (ty) {
-                .array => |child| if (!used[@backingInt(child)]) {
-                    used[@backingInt(child)] = true;
+                .array => |array| if (!used[@backingInt(array.child)]) {
+                    used[@backingInt(array.child)] = true;
                     changed = true;
                 },
                 .record => |record| for (record.fields) |field| {
@@ -2039,7 +2067,8 @@ fn writeEquality(ir: *const Ir, used: []const bool, counts: []const usize, w: *s
         } else switch (ty) {
             .boolean, .integer, .float, .rune, .enumeration => try w.writeAll("    result = p0 == p1;\n"),
             .string => try w.writeAll("    result = nov_string_equal(p0, p1);\n"),
-            .array => |child| {
+            .array => |array| {
+                const child = array.child;
                 try w.writeAll("    result = p0.len == p1.len;\n    for (uintptr_t i = 0; result && i < p0.len; ++i) {\n        result = ");
                 try w.print("nov_equal_{d}(((const ", .{@backingInt(child)});
                 try writeType(ir, w, child);
@@ -2435,7 +2464,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 target_ty = ir.getType(target_ty).?.record.fields[index].ty;
             }
             try w.writeAll("), ");
-            try writeElementLayout(ir, w, ir.getType(target_ty).?.array);
+            try writeElementLayout(ir, w, ir.getType(target_ty).?.array.child);
             try w.writeAll(");\n");
             continue;
         }
@@ -2813,20 +2842,20 @@ fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool) st
                 copied[@backingInt(instruction.ty)] = true;
             },
             .array_slice => {
-                const element = ir.getType(instruction.ty).?.array;
+                const element = ir.getType(instruction.ty).?.array.child;
                 if (try ir.needsArrayCopy(element)) copied[@backingInt(element)] = true;
             },
             .array_set => |update| {
                 if (!transfers.canTake(body, update.array, i)) copied[@backingInt(instruction.ty)] = true;
-                const element = ir.getType(instruction.ty).?.array;
+                const element = ir.getType(instruction.ty).?.array.child;
                 if (try ir.needsArrayCopy(element) and !transfers.canTake(body, update.value, i)) copied[@backingInt(element)] = true;
             },
             .array_append => |append| {
-                const element = ir.getType(instruction.ty).?.array;
+                const element = ir.getType(instruction.ty).?.array.child;
                 if (try ir.needsArrayCopy(element) and (!transfers.canTake(body, append.lhs, i) or !transfers.canTake(body, append.rhs, i))) copied[@backingInt(element)] = true;
             },
             .array_literal => |elements| {
-                const element = ir.getType(instruction.ty).?.array;
+                const element = ir.getType(instruction.ty).?.array.child;
                 if (try ir.needsArrayCopy(element)) for (elements) |value| {
                     if (!transfers.canTake(body, value, i)) copied[@backingInt(element)] = true;
                 };
@@ -2856,8 +2885,8 @@ fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool) st
         for (ir.types.items, copied) |ty, copy| {
             if (!copy) continue;
             if (ty == .array) {
-                const element = @backingInt(ty.array);
-                if (!copied[element] and try ir.needsArrayCopy(ty.array)) {
+                const element = @backingInt(ty.array.child);
+                if (!copied[element] and try ir.needsArrayCopy(ty.array.child)) {
                     copied[element] = true;
                     changed = true;
                 }
@@ -2893,7 +2922,7 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
         for (body.instructions) |instruction| switch (instruction.op) {
             .array_clone => checked[@backingInt(instruction.ty)] = true,
             .array_slice => {
-                const element = ir.getType(instruction.ty).?.array;
+                const element = ir.getType(instruction.ty).?.array.child;
                 if (ir.getType(element).? == .record) checked[@backingInt(element)] = true;
             },
             else => {},
@@ -2905,8 +2934,8 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
         for (ir.types.items, checked) |ty, check| {
             if (!check) continue;
             if (ty == .array) {
-                if (!checked[@backingInt(ty.array)]) {
-                    checked[@backingInt(ty.array)] = true;
+                if (!checked[@backingInt(ty.array.child)]) {
+                    checked[@backingInt(ty.array.child)] = true;
                     changed = true;
                 }
             } else if (ty == .record) {
@@ -2937,11 +2966,11 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
         try writeType(ir, w, id);
         try w.writeAll(" value) {\n");
         if (ty == .array) {
-            const element = ir.getType(ty.array).?;
+            const element = ir.getType(ty.array.child).?;
             if (element == .record or element == .array) {
                 try w.writeAll("    for (uintptr_t i = 0; i < value.len; ++i) (void)nov_check_");
-                try w.print("{d}(((const ", .{@backingInt(ty.array)});
-                try writeType(ir, w, ty.array);
+                try w.print("{d}(((const ", .{@backingInt(ty.array.child)});
+                try writeType(ir, w, ty.array.child);
                 try w.writeAll(" *)value.data)[i]);\n");
             }
             try w.writeAll("    return value;\n}\n");
@@ -3045,19 +3074,19 @@ fn writeCopyHelpers(ir: *const Ir, copy_types: []const bool, counts: []const usi
         try writeRoots(ir, counts, w, id, "v", 0);
         try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n", .{counts[i] * 2});
         if (ty == .array) {
-            try w.print("    v0 = nov_array_clone(p0, &nov_element_{d});\n", .{@backingInt(ty.array)});
-            if (ir.getType(ty.array).? == .record) {
+            try w.print("    v0 = nov_array_clone(p0, &nov_element_{d});\n", .{@backingInt(ty.array.child)});
+            if (ir.getType(ty.array.child).? == .record) {
                 try w.writeAll("    for (uintptr_t j = 0; j < v0.len; ++j) ((");
-                try writeType(ir, w, ty.array);
-                try w.print(" *)v0.data)[j] = nov_check_{d}(((", .{@backingInt(ty.array)});
-                try writeType(ir, w, ty.array);
+                try writeType(ir, w, ty.array.child);
+                try w.print(" *)v0.data)[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
+                try writeType(ir, w, ty.array.child);
                 try w.writeAll(" *)v0.data)[j]);\n");
             }
-            if (try ir.needsArrayCopy(ty.array)) {
+            if (try ir.needsArrayCopy(ty.array.child)) {
                 try w.writeAll("    for (uintptr_t j = 0; j < v0.len; ++j) {\n        ");
-                try writeType(ir, w, ty.array);
+                try writeType(ir, w, ty.array.child);
                 try w.writeAll(" *data = v0.data;\n");
-                try w.print("        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{@backingInt(ty.array)});
+                try w.print("        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{@backingInt(ty.array.child)});
             }
         } else {
             for (ty.record.fields, 0..) |field, f| {
@@ -3079,7 +3108,7 @@ fn writeElementLayout(_: *const Ir, w: *std.Io.Writer, element: Ir.TypeId) Write
 fn rawBorrowChild(ir: *const Ir, body: Ir.Body, borrow: Ir.ValueId) Ir.TypeId {
     const slot = Ir.borrowOwner(body, borrow);
     const owner = body.instructions[@backingInt(slot)].ty;
-    return if (body.instructions[@backingInt(borrow)].op.borrow_start.index == null) owner else ir.getType(owner).?.array;
+    return if (body.instructions[@backingInt(borrow)].op.borrow_start.index == null) owner else ir.getType(owner).?.array.child;
 }
 
 fn writeBorrowAddress(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, borrow: Ir.ValueId) WriteError!void {
@@ -3328,7 +3357,7 @@ const ArrayTransfers = struct {
 };
 
 fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: ArrayTransfers, instruction: Ir.Instruction, i: usize) WriteError!void {
-    const element = ir.getType(instruction.ty).?.array;
+    const element = ir.getType(instruction.ty).?.array.child;
     try w.print("    v{d} = ", .{i});
     switch (instruction.op) {
         .array_index => |r| try w.print("((nov_array *)v{d}.data)[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) }),
@@ -3408,7 +3437,7 @@ fn emitArraySliceTest(allocator: std.mem.Allocator) ![]u8 {
     defer ir.deinit();
     const span: Ir.Span = .{ .start = 0, .end = 0 };
     const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
-    const scalar_array = try ir.internType(.{ .array = integer });
+    const scalar_array = try ir.internType(.{ .array = .{ .child = integer } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(record, &.{.{ .name = "row", .ty = scalar_array, .span = span }});
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .tagged = true, .fields = &.{} } });
@@ -3420,7 +3449,7 @@ fn emitArraySliceTest(allocator: std.mem.Allocator) ![]u8 {
     const range = try ir.internType(.{ .range = integer });
     const elements = [_]Ir.TypeId{ integer, scalar_array, record, tagged, callback, range };
     for (elements, 0..) |element, kind| {
-        const array = try ir.internType(.{ .array = element });
+        const array = try ir.internType(.{ .array = .{ .child = element } });
         const signature = try ir.internType(.{ .function = .{ .params = &.{ array, integer, integer }, .result = array } });
         // Scalar variants exercise every optional-bound combination, inclusive
         // explicit bounds, and inclusive omitted end without frontend input.
@@ -3858,10 +3887,10 @@ fn emitAnonymousRecords(allocator: std.mem.Allocator) ![]u8 {
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const named = try ir.internAnonymousRecord(&.{ .{ .name = "a", .ty = integer, .span = span }, .{ .name = "items", .ty = array, .span = span } }, false);
     const positional = try ir.internAnonymousRecord(&.{ .{ .name = "ignored", .ty = string, .span = span }, .{ .name = "ignored", .ty = named, .span = span } }, true);
-    const records = try ir.internType(.{ .array = positional });
+    const records = try ir.internType(.{ .array = .{ .child = positional } });
     const empty_named = try ir.internAnonymousRecord(&.{}, false);
     const empty_positional = try ir.internAnonymousRecord(&.{}, true);
     const nominal = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
@@ -3936,7 +3965,7 @@ fn emitFloatFormatting(allocator: std.mem.Allocator) ![]u8 {
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     for ([_]u16{ 32, 64 }) |bits| {
         const ty = try ir.internType(.{ .float = bits });
-        const array = try ir.internType(.{ .array = ty });
+        const array = try ir.internType(.{ .array = .{ .child = ty } });
         const record = try ir.internType(.{ .record = .{ .identity = bits, .fields = &.{} } });
         try ir.setRecordFields(record, &.{.{ .name = "value", .ty = ty, .span = span }});
         const tagged = try ir.internType(.{ .record = .{ .identity = bits + 1, .tagged = true, .fields = &.{} } });
@@ -4252,8 +4281,8 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
         .{ .name = "kind", .ty = enumeration, .span = span },
         .{ .name = "yes", .ty = boolean, .span = span },
     });
-    const array = try ir.internType(.{ .array = leaf });
-    const nested = try ir.internType(.{ .array = array });
+    const array = try ir.internType(.{ .array = .{ .child = leaf } });
+    const nested = try ir.internType(.{ .array = .{ .child = array } });
     const payload = try ir.internType(.{ .record = .{ .identity = 2, .fields = &.{} } });
     try ir.setRecordFields(payload, &.{
         .{ .name = "items", .ty = nested, .span = span },
@@ -4587,7 +4616,8 @@ fn markFormatType(ir: *const Ir, used: []bool, id: Ir.TypeId) void {
     used[i] = true;
     if (formatHook(ir, id) != null) return;
     switch (ir.getType(id).?) {
-        .array, .range => |element| markFormatType(ir, used, element),
+        .range => |element| markFormatType(ir, used, element),
+        .array => |array| markFormatType(ir, used, array.child),
         .record => |record| for (record.fields) |field| {
             if (ir.getType(field.ty).? != .void) markFormatType(ir, used, field.ty);
         },
@@ -4724,7 +4754,8 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                 try w.writeAll("    nov_format_bytes(sink, (const unsigned char *)(value.inclusive ? \"..=\" : \"..\"), value.inclusive ? 3 : 2);\n");
                 try w.print("    nov_format_{d}(sink, value.end, true);\n", .{@backingInt(element)});
             },
-            .array => |element| {
+            .array => |array| {
+                const element = array.child;
                 try writeFormatLiteral(w, "[");
                 try w.writeAll("    for (uintptr_t i = 0; i < value.len; ++i) {\n    if (i) {\n");
                 try writeFormatLiteral(w, ", ");
@@ -5661,7 +5692,7 @@ test "type reachability follows source free range edges discovered through nomin
         const integer = try ir.internType(.{ .integer = .{ .bits = bits, .signedness = .signed } });
         const range = try ir.internType(.{ .range = integer });
         var nested = range;
-        for (0..3) |_| nested = try ir.internType(.{ .array = nested });
+        for (0..3) |_| nested = try ir.internType(.{ .array = .{ .child = nested } });
         try ir.setRecordFields(record, &.{.{ .name = "values", .ty = nested, .span = span }});
         const signature = try ir.internType(.{ .function = .{ .params = &.{record}, .result = record } });
         const function = try ir.addFunction("snapshot", signature, span);
@@ -5863,7 +5894,7 @@ test "storable arrays forged reused nested and active union payloads detach recu
         var checked: usize = 0;
         for (body.instructions, 0..) |instruction, i| {
             const ty = lowered.ir.getType(instruction.ty).?;
-            if (ty != .array or !try lowered.ir.needsArrayCopy(ty.array)) continue;
+            if (ty != .array or !try lowered.ir.needsArrayCopy(ty.array.child)) continue;
             switch (instruction.op) {
                 .array_literal, .array_set, .array_append => {},
                 else => continue,
@@ -5875,7 +5906,7 @@ test "storable arrays forged reused nested and active union payloads detach recu
             defer checks.deinit();
             try checks.writer.writeAll(operation.written());
             try checks.writer.writeAll("    { ");
-            try writeType(&lowered.ir, &checks.writer, ty.array);
+            try writeType(&lowered.ir, &checks.writer, ty.array.child);
             try checks.writer.print(" *items=v{d}.data;\n", .{i});
             try checks.writer.print("    for(uintptr_t j=0;j<v{d}.len;++j) for(uintptr_t k=0;k<j;++k) assert(items[j].{s}!=items[k].{s});\n", .{ i, case.path, case.path });
             switch (instruction.op) {
@@ -5887,7 +5918,7 @@ test "storable arrays forged reused nested and active union payloads detach recu
                 },
                 .array_append => |append| {
                     try checks.writer.writeAll("    ");
-                    try writeType(&lowered.ir, &checks.writer, ty.array);
+                    try writeType(&lowered.ir, &checks.writer, ty.array.child);
                     try checks.writer.print(" *original=v{d}.data;\n", .{@backingInt(append.lhs)});
                     try checks.writer.print("    for(uintptr_t j=0;j<v{d}.len;++j) assert(items[j].{s}!=original[j%v{d}.len].{s});\n", .{ i, case.path, @backingInt(append.lhs), case.path });
                 },
@@ -8533,7 +8564,7 @@ fn arrayPayloadTestLibrary() ![]u8 {
         .{ .ty = text, .span = span, .op = .{ .binary = .{ .op = .add, .lhs = @fromBackingInt(@intCast(0)), .rhs = @fromBackingInt(@intCast(1)) } } },
     }, @fromBackingInt(@intCast(2)));
     const leaf = try ir.internType(.{ .record = .{ .identity = 100, .tagged = true, .fields = &.{} } });
-    const strings = try ir.internType(.{ .array = text });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
     try ir.setRecordFields(leaf, &.{ .{ .name = "text", .ty = text, .span = span }, .{ .name = "none", .ty = unit, .span = span }, .{ .name = "items", .ty = strings, .span = span } });
     const fn_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = integer } });
     const closure = try ir.addFunction("closure", fn_ty, span);
@@ -8545,7 +8576,7 @@ fn arrayPayloadTestLibrary() ![]u8 {
     var aliases = std.Io.Writer.Allocating.init(test_gpa);
     defer aliases.deinit();
     for (elements, 0..) |element, i| {
-        const array = try ir.internType(.{ .array = element });
+        const array = try ir.internType(.{ .array = .{ .child = element } });
         const payload = try ir.internType(.{ .record = .{ .identity = @intCast(101 + i), .tagged = true, .fields = &.{} } });
         try ir.setRecordFields(payload, &.{ .{ .name = "some", .ty = array, .span = span }, .{ .name = "other", .ty = array, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
         const signature = try ir.internType(.{ .function = .{ .params = &.{payload}, .result = payload } });
@@ -8597,7 +8628,7 @@ fn valuePayloadTestLibrary(closures: bool) ![]u8 {
     const payload = try ir.internType(.{ .record = .{ .identity = 920, .tagged = true, .fields = &.{} } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
     const range = try ir.internType(.{ .range = integer });
-    const strings = try ir.internType(.{ .array = text });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
     const record = try ir.internType(.{ .record = .{ .identity = 921, .fields = &.{} } });
     try ir.setRecordFields(record, &.{.{ .name = "n", .ty = integer, .span = span }});
     const higher_order = try ir.internType(.{ .function = .{ .params = &.{ record, signature }, .result = record } });
@@ -8640,7 +8671,7 @@ fn valuePayloadTestLibrary(closures: bool) ![]u8 {
     const read_sig = try ir.internType(.{ .function = .{ .params = &.{payload}, .result = signature } });
     const read = try ir.addFunction("readvaluepayload", read_sig, span);
     try ir.setFunctionBody(read, &.{ V.ins(payload, .{ .parameter = 0 }), V.ins(signature, .{ .union_payload = .{ .base = V.id(0), .index = 0 } }) }, V.id(1));
-    const array = try ir.internType(.{ .array = payload });
+    const array = try ir.internType(.{ .array = .{ .child = payload } });
     const pack_sig = try ir.internType(.{ .function = .{ .params = &.{payload}, .result = array } });
     const pack = try ir.addFunction("packvaluepayload", pack_sig, span);
     try ir.setFunctionBody(pack, &.{ V.ins(payload, .{ .parameter = 0 }), V.ins(array, .{ .array_literal = &.{V.id(0)} }) }, V.id(1));
@@ -8727,7 +8758,7 @@ fn storableFieldTestLibrary(allocator: std.mem.Allocator, closures: bool) ![]u8 
     // Parents precede dependencies, including function signature dependencies.
     const record = try ir.internType(.{ .record = .{ .identity = 940, .fields = &.{} } });
     const payload = try ir.internType(.{ .record = .{ .identity = 941, .tagged = true, .fields = &.{} } });
-    const strings = try ir.internType(.{ .array = text });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
     const range = try ir.internType(.{ .range = integer });
     try ir.setRecordFields(payload, &.{ .{ .name = "items", .ty = strings, .span = span }, .{ .name = "callable", .ty = signature, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
@@ -8750,7 +8781,7 @@ fn storableFieldTestLibrary(allocator: std.mem.Allocator, closures: bool) ![]u8 
     const init_sig = try ir.internType(.{ .function = .{ .params = &.{ payload, signature, range }, .result = record } });
     const init = try ir.addFunction("initfields", init_sig, span);
     try ir.setFunctionBody(init, &.{ V.ins(payload, .{ .parameter = 0 }), V.ins(signature, .{ .parameter = 1 }), V.ins(range, .{ .parameter = 2 }), V.ins(record, .{ .record_init = &.{ V.id(0), V.id(1), V.id(2) } }) }, V.id(3));
-    const records = try ir.internType(.{ .array = record });
+    const records = try ir.internType(.{ .array = .{ .child = record } });
     const wrapper = try ir.internType(.{ .record = .{ .identity = 942, .tagged = true, .fields = &.{} } });
     try ir.setRecordFields(wrapper, &.{ .{ .name = "record", .ty = record, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
     for ([_]Ir.TypeId{ record, records, wrapper }, [_][]const u8{ "copyfields", "copyfieldarray", "copyfieldunion" }) |ty, name| {
@@ -8937,13 +8968,13 @@ fn nestedUnionTestLibrary() ![]u8 {
     // Deliberately reserve the parent first to exercise topological layouts.
     const outer = try ir.internType(.{ .record = .{ .identity = 910, .tagged = true, .fields = &.{} } });
     const inner = try ir.internType(.{ .record = .{ .identity = 911, .tagged = true, .fields = &.{} } });
-    const strings = try ir.internType(.{ .array = text });
-    const rows = try ir.internType(.{ .array = strings });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
+    const rows = try ir.internType(.{ .array = .{ .child = strings } });
     try ir.setRecordFields(inner, &.{ .{ .name = "some", .ty = rows, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
     try ir.setRecordFields(outer, &.{ .{ .name = "inner", .ty = inner, .span = span }, .{ .name = "other", .ty = inner, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
     try ir.setTypeFormatting(outer, "Outer", null);
     try ir.setTypeFormatting(inner, "Inner", null);
-    const outers = try ir.internType(.{ .array = outer });
+    const outers = try ir.internType(.{ .array = .{ .child = outer } });
     const p: Ir.ValueId = @fromBackingInt(@intCast(0));
     for ([_]Ir.TypeId{ outer, outers }, [_][]const u8{ "nestedcopy", "nestedarraycopy" }) |ty, name| {
         const sig = try ir.internType(.{ .function = .{ .params = &.{ty}, .result = ty } });
@@ -10018,7 +10049,7 @@ test "unreachable pooled array and callback types do not change scalar emission"
     const baseline = try emitProgram(test_gpa, &sema.ir, null);
     defer test_gpa.free(baseline);
     const boolean = try sema.ir.internType(.boolean);
-    const array = try sema.ir.internType(.{ .array = boolean });
+    const array = try sema.ir.internType(.{ .array = .{ .child = boolean } });
     const callback = try sema.ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
     _ = try sema.ir.internType(.{ .function = .{ .params = &.{callback}, .result = callback } });
     const c = try emitProgram(test_gpa, &sema.ir, null);
@@ -10957,7 +10988,7 @@ test "readonly membership snapshots keep recursively independent backing" {
         for (body.instructions, 0..) |instruction, i| {
             if (instruction.op != .array_clone) continue;
             const ty = sema.ir.getType(instruction.ty).?;
-            if (ty != .array or sema.ir.getType(ty.array).? != .record) continue;
+            if (ty != .array or sema.ir.getType(ty.array.child).? != .record) continue;
             checked += 1;
             const source = @backingInt(instruction.op.array_clone);
             var operation = std.Io.Writer.Allocating.init(test_gpa);
@@ -10967,8 +10998,8 @@ test "readonly membership snapshots keep recursively independent backing" {
             defer checks.deinit();
             try checks.writer.writeAll(operation.written());
             try checks.writer.print("    assert(v{d}.data != v{d}.data);\n", .{ i, source });
-            for (sema.ir.getType(ty.array).?.record.fields, 0..) |_, field|
-                try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[0].f{d}.data != ((nov_record_{d} *)v{d}.data)[0].f{d}.data);\n", .{ @backingInt(ty.array), i, field, @backingInt(ty.array), source, field });
+            for (sema.ir.getType(ty.array.child).?.record.fields, 0..) |_, field|
+                try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[0].f{d}.data != ((nov_record_{d} *)v{d}.data)[0].f{d}.data);\n", .{ @backingInt(ty.array.child), i, field, @backingInt(ty.array.child), source, field });
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, library, operation.written()));
             const replaced = try std.mem.replaceOwned(u8, test_gpa, library, operation.written(), checks.written());
             test_gpa.free(library);
@@ -16487,7 +16518,7 @@ test "range printing runtime bounds nested arrays records unions interpolation f
     const string = try ir.internType(.string);
     const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
     const range = try ir.internType(.{ .range = integer });
-    const array = try ir.internType(.{ .array = range });
+    const array = try ir.internType(.{ .array = .{ .child = range } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(record, &.{
         .{ .name = "bounds", .ty = range, .span = span },
@@ -17989,7 +18020,7 @@ test "last use copy elimination rejects forged aliases through another local slo
     defer ir.deinit();
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const function = try ir.addFunction("main", signature, .{ .start = 0, .end = 0 });
     const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
@@ -18156,7 +18187,7 @@ test "copy elision forged reused and live storage operands keep independent back
     var checked: usize = 0;
     for (body.instructions, 0..) |instruction, i| {
         const ty = sema.ir.getType(instruction.ty).?;
-        if (ty != .array or sema.ir.getType(ty.array).? != .record) continue;
+        if (ty != .array or sema.ir.getType(ty.array.child).? != .record) continue;
         var operation = std.Io.Writer.Allocating.init(test_gpa);
         defer operation.deinit();
         try writeArrayValue(&sema.ir, &operation.writer, body, transfers, instruction, i);
@@ -18166,21 +18197,21 @@ test "copy elision forged reused and live storage operands keep independent back
         switch (instruction.op) {
             .array_literal => |elements| {
                 try std.testing.expect(!transfers.canTake(body, elements[0], i));
-                for (elements, 0..) |value, j| try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[{d}].f0.data != v{d}.f0.data);\n", .{ @backingInt(ty.array), i, j, @backingInt(value) });
+                for (elements, 0..) |value, j| try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[{d}].f0.data != v{d}.f0.data);\n", .{ @backingInt(ty.array.child), i, j, @backingInt(value) });
             },
             .array_set => |update| {
                 try std.testing.expect(!transfers.canTake(body, update.array, i));
                 try std.testing.expect(!transfers.canTake(body, update.value, i));
-                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    assert(((nov_record_{d} *)v{d}.data)[1].f0.data != v{d}.f0.data);\n", .{ i, @backingInt(update.array), @backingInt(ty.array), i, @backingInt(update.value) });
+                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    assert(((nov_record_{d} *)v{d}.data)[1].f0.data != v{d}.f0.data);\n", .{ i, @backingInt(update.array), @backingInt(ty.array.child), i, @backingInt(update.value) });
             },
             .array_append => |append| {
                 try std.testing.expect(!transfers.canTake(body, append.lhs, i));
-                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    for (uintptr_t j=0; j<v{d}.len; ++j) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[j % v{d}.len].f0.data);\n", .{ i, @backingInt(append.lhs), i, @backingInt(ty.array), i, @backingInt(ty.array), @backingInt(append.lhs), @backingInt(append.lhs) });
+                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    for (uintptr_t j=0; j<v{d}.len; ++j) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[j % v{d}.len].f0.data);\n", .{ i, @backingInt(append.lhs), i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), @backingInt(append.lhs), @backingInt(append.lhs) });
             },
             else => continue,
         }
         checked += 1;
-        try checks.writer.print("    for (uintptr_t j=0; j<v{d}.len; ++j) for (uintptr_t k=0; k<j; ++k) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[k].f0.data);\n", .{ i, @backingInt(ty.array), i, @backingInt(ty.array), i });
+        try checks.writer.print("    for (uintptr_t j=0; j<v{d}.len; ++j) for (uintptr_t k=0; k<j; ++k) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[k].f0.data);\n", .{ i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), i });
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
         const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
         test_gpa.free(instrumented);
@@ -18261,7 +18292,7 @@ fn testTransferTopologyRuntime(ir: *const Ir, take: bool, executions: usize, out
         try writeArrayValue(ir, &operation.writer, body, transfers, instruction, i);
         var checks = std.Io.Writer.Allocating.init(test_gpa);
         defer checks.deinit();
-        const element = ir.getType(instruction.ty).?.array;
+        const element = ir.getType(instruction.ty).?.array.child;
         try checks.writer.print("    {{\n        uintptr_t selected = nov_array_index(v{d}, v{d});\n        ", .{ @backingInt(base), @backingInt(instruction.op.array_set.index) });
         try writeType(ir, &checks.writer, element);
         try checks.writer.writeAll(" before = ((");
@@ -18922,7 +18953,7 @@ test "array fields insertion replacement and append backing pointers detach at o
     var appends: usize = 0;
     for (body.instructions, 0..) |instruction, i| {
         const ty = sema.ir.getType(instruction.ty).?;
-        if (ty != .array or ty.array != tree) continue;
+        if (ty != .array or ty.array.child != tree) continue;
         switch (instruction.op) {
             .array_literal, .array_set, .array_append => {},
             else => continue,

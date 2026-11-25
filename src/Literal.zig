@@ -123,7 +123,7 @@ fn checkDefaultDepth(module: *Module, ir: *Ir, node: Ast.Node.Index, expected: I
             const constants = try module.allocator.alloc(Ir.ConstId, elements.len);
             defer module.allocator.free(constants);
             for (elements, constants) |element, *constant| {
-                switch (try checkDefaultDepth(module, ir, element, ty.array, annotation, depth + 1)) {
+                switch (try checkDefaultDepth(module, ir, element, ty.array.child, annotation, depth + 1)) {
                     .constant => |value| constant.* = value,
                     .failed => return .failed,
                     .not_literal => return .not_literal,

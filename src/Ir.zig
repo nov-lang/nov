@@ -229,7 +229,7 @@ const DefaultPrintability = struct {
             const frame = &self.stack[len - 1];
             const ty = ir.getType(frame.id).?;
             const child: ?TypeId = switch (ty) {
-                .array => |element| if (frame.next == 0) element else null,
+                .array => |array| if (frame.next == 0) array.child else null,
                 .record => |record| blk: {
                     while (frame.next < record.fields.len) {
                         const field = record.fields[frame.next];
@@ -287,6 +287,7 @@ pub const Record = struct {
 };
 pub const EnumTag = struct { name: []const u8, span: Span };
 pub const Enumeration = struct { source: Source.Id = @fromBackingInt(@intCast(0)), identity: u32, name: []const u8, tags: []const EnumTag, public: bool = false };
+pub const Array = struct { child: TypeId, mutable: bool = false };
 pub const Type = union(enum) {
     enumeration: Enumeration,
     record: Record,
@@ -297,7 +298,7 @@ pub const Type = union(enum) {
     integer: Integer,
     float: u16,
     function: Type.Function,
-    array: TypeId,
+    array: Array,
     /// Compile-time local capability descriptor, never a runtime value or layout.
     reference: struct { child: TypeId, mutable: bool },
     /// Reusable integer bounds; inclusivity belongs to each value.
@@ -883,7 +884,7 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
                 continue;
             }
             const field: Field = if (current == .array)
-                .{ .name = "", .ty = current.array, .span = frame.span }
+                .{ .name = "", .ty = current.array.child, .span = frame.span }
             else if (current == .reference)
                 .{ .name = "", .ty = current.reference.child, .span = frame.span }
             else if (current == .function)
@@ -1152,7 +1153,7 @@ pub fn borrowElement(self: *const Ir, body: Body, borrow: ValueId, before: usize
     const slot = borrowOwner(body, raw);
     const owner_ty = body.instructions[@backingInt(slot)].ty;
     const owner = self.getType(owner_ty).?;
-    return if (body.instructions[@backingInt(raw)].op.borrow_start.index == null) owner_ty else owner.array;
+    return if (body.instructions[@backingInt(raw)].op.borrow_start.index == null) owner_ty else owner.array.child;
 }
 
 // Storage must exist throughout the reference slot's region, not just at the
@@ -1392,13 +1393,13 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const bytes = if (instruction.op == .string_to_bytes) ty else operand;
                 const text = if (instruction.op == .string_to_bytes) operand else ty;
                 if (text != .string or bytes != .array) return error.OperandTypeMismatch;
-                const element = self.getType(bytes.array).?;
+                const element = self.getType(bytes.array.child).?;
                 if (element != .integer or element.integer.bits != 8 or element.integer.signedness != .unsigned) return error.OperandTypeMismatch;
             },
             .array_literal => |elements| {
                 if (ty != .array) return error.InvalidOperation;
                 for (elements) |element| {
-                    if (try operandType(body, element, i) != ty.array) return error.OperandTypeMismatch;
+                    if (try operandType(body, element, i) != ty.array.child) return error.OperandTypeMismatch;
                 }
             },
             .array_clone => |value| {
@@ -1452,7 +1453,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const array = self.getType(try operandType(body, r.array, i)).?;
                 const index = self.getType(try operandType(body, r.index, i)).?;
                 switch (array) {
-                    .array => |element| if (element != instruction.ty) return error.OperandTypeMismatch,
+                    .array => |element| if (element.child != instruction.ty) return error.OperandTypeMismatch,
                     .string => if (ty != .rune) return error.OperandTypeMismatch,
                     else => return error.InvalidOperation,
                 }
@@ -1463,13 +1464,13 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const value = try operandType(body, r.value, i);
                 const array = self.getType(try operandType(body, r.array, i)).?;
                 if (array != .array) return error.InvalidOperation;
-                if (value != array.array) return error.OperandTypeMismatch;
+                if (value != array.array.child) return error.OperandTypeMismatch;
                 if (!self.hasValueEquality(value)) return error.InvalidOperation;
             },
             .array_set => |r| {
                 if (ty != .array) return error.InvalidOperation;
                 if (try operandType(body, r.array, i) != instruction.ty or
-                    try operandType(body, r.value, i) != ty.array or
+                    try operandType(body, r.value, i) != ty.array.child or
                     !isNativeInteger(self.getType(try operandType(body, r.index, i)).?, .signed)) return error.OperandTypeMismatch;
             },
             .array_clear => |clear| {
@@ -1613,7 +1614,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     if (extremum.args.len != 1) return error.InvalidOperation;
                     const array = self.getType(try operandType(body, extremum.args[0], i)) orelse return error.InvalidTypeId;
                     if (array != .array) return error.InvalidOperation;
-                    if (array.array != instruction.ty) return error.OperandTypeMismatch;
+                    if (array.array.child != instruction.ty) return error.OperandTypeMismatch;
                 } else {
                     if (extremum.args.len < 2) return error.InvalidOperation;
                     for (extremum.args) |arg| if (try operandType(body, arg, i) != instruction.ty) return error.OperandTypeMismatch;
@@ -1758,7 +1759,8 @@ fn validateType(self: *const Ir, ty: Type, before: usize) ValidationError!void {
             if (@backingInt(element) >= before) return error.InvalidTypeId;
             if (self.getType(element).? != .integer) return error.InvalidTypeId;
         },
-        .array => |element| {
+        .array => |array| {
+            const element = array.child;
             if (@backingInt(element) >= before) return error.InvalidTypeId;
             if (!isArrayElement(self.getType(element).?)) return error.InvalidArrayElement;
         },
@@ -1802,7 +1804,8 @@ fn validateConstant(self: *const Ir, constant: Constant, before: usize) Validati
             const quiet_mask: u64 = if (bits == 32) 0x00400000 else 0x0008000000000000;
             if (pattern & exponent_mask == exponent_mask and pattern & fraction_mask != 0 and pattern & quiet_mask == 0) return error.FloatOutOfRange;
         },
-        .array => |element| {
+        .array => |array| {
+            const element = array.child;
             if (constant.value != .array) return error.ConstantTypeMismatch;
             for (constant.value.array) |child| {
                 if (@backingInt(child) >= before) return error.InvalidConstId;
@@ -1926,7 +1929,7 @@ fn valueEquality(self: *const Ir, id: TypeId, depth: usize, cache: []?TypeId, ne
     }
     switch (ty) {
         .boolean, .integer, .float, .rune, .string, .enumeration, .void => {},
-        .array => |child| if (!self.valueEquality(child, depth + 1, cache, next)) return false,
+        .array => |array| if (!self.valueEquality(array.child, depth + 1, cache, next)) return false,
         .record => |record| for (record.fields) |field| {
             if (!self.valueEquality(field.ty, depth + 1, cache, next)) return false;
         },
@@ -1958,7 +1961,7 @@ fn valueEqualityMayCall(self: *const Ir, id: TypeId, path: []const TypeId, stack
     stack[path.len] = id;
     const children = stack[0 .. path.len + 1];
     switch (ty) {
-        .array => |child| if (self.valueEqualityMayCall(child, children, stack, pure, next)) return true,
+        .array => |array| if (self.valueEqualityMayCall(array.child, children, stack, pure, next)) return true,
         .record => |record| for (record.fields) |field| {
             if (self.valueEqualityMayCall(field.ty, children, stack, pure, next)) return true;
         },
@@ -1996,11 +1999,42 @@ fn typeEql(a: Type, b: Type) bool {
             break :blk record.source == b.record.source and record.identity == b.record.identity and record.tagged == b.record.tagged and std.mem.eql(TypeId, record.type_args, b.record.type_args);
         },
         .range => |element| element == b.range,
-        .array => |element| element == b.array,
+        .array => |array| array.child == b.array.child and array.mutable == b.array.mutable,
         .reference => |reference| reference.child == b.reference.child and reference.mutable == b.reference.mutable,
         .function => |function| function.result == b.function.result and
             std.mem.eql(TypeId, function.params, b.function.params),
     };
+}
+
+test "array capability metadata interning and recursive validation" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    try std.testing.expect(readonly != writable);
+    try std.testing.expectEqual(readonly, try ir.internType(.{ .array = .{ .child = integer, .mutable = false } }));
+    try std.testing.expectEqual(writable, try ir.internType(.{ .array = .{ .child = integer, .mutable = true } }));
+    try std.testing.expectEqual(integer, ir.getType(writable).?.array.child);
+    try std.testing.expect(!ir.getType(readonly).?.array.mutable);
+    try std.testing.expect(ir.getType(writable).?.array.mutable);
+    for ([_]bool{ false, true }) |mutable| {
+        const nested = try ir.internType(.{ .array = .{ .child = writable, .mutable = mutable } });
+        try std.testing.expect(ir.hasValueEquality(nested));
+        try std.testing.expect(!ir.equalityMayCall(nested));
+        try std.testing.expect(try ir.needsArrayCopy(nested));
+        const unit = try ir.internType(.void);
+        try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = unit, .mutable = mutable } }));
+        try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .array = .{ .child = @fromBackingInt(999), .mutable = mutable } }));
+    }
+    const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
+    const readonly_value = try ir.internConstant(.{ .ty = readonly, .value = .{ .array = &.{one} } });
+    const writable_value = try ir.internConstant(.{ .ty = writable, .value = .{ .array = &.{one} } });
+    try std.testing.expect(readonly_value != writable_value);
+    const nested = try ir.internType(.{ .array = .{ .child = writable } });
+    _ = try ir.internConstant(.{ .ty = nested, .value = .{ .array = &.{writable_value} } });
+    try std.testing.expectError(error.ConstantTypeMismatch, ir.internConstant(.{ .ty = nested, .value = .{ .array = &.{readonly_value} } }));
+    try ir.verify();
 }
 
 fn testAnonymousRecordOwnership(allocator: std.mem.Allocator) !void {
@@ -2033,7 +2067,7 @@ fn testAnonymousRecordOwnership(allocator: std.mem.Allocator) !void {
     const changed = try ir.internAnonymousRecord(&.{.{ .name = name, .ty = boolean, .span = .{ .start = 0, .end = 0 } }}, false);
     try std.testing.expect(changed != named);
     const nested = try ir.internAnonymousRecord(&.{.{ .name = "child", .ty = positional, .span = .{ .start = 0, .end = 0 } }}, false);
-    _ = try ir.internType(.{ .array = nested });
+    _ = try ir.internType(.{ .array = .{ .child = nested } });
     try std.testing.expect(try ir.internAnonymousRecord(&.{}, false) != try ir.internAnonymousRecord(&.{}, true));
     try ir.verify();
 }
@@ -2109,7 +2143,7 @@ test "anonymous record fields accept every storable type without adding equality
     const tagged = try ir.internType(.{ .record = .{ .identity = 3, .tagged = true, .fields = &.{} } });
     try ir.setRecordFields(tagged, &.{.{ .name = "none", .ty = unit, .span = span }});
     const function = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = boolean } });
-    const array = try ir.internType(.{ .array = string });
+    const array = try ir.internType(.{ .array = .{ .child = string } });
     const range = try ir.internType(.{ .range = integer });
     const anonymous = try ir.internAnonymousRecord(&.{}, false);
     const storables = [_]TypeId{ integer, boolean, rune, float, string, enumeration, nominal, tagged, function, array, range, anonymous };
@@ -2126,7 +2160,7 @@ test "anonymous record fields accept every storable type without adding equality
         try std.testing.expect(!hasEquality(ir.getType(ty).?));
         try std.testing.expect(!try printability.check(&ir, ty));
         try std.testing.expect(try ir.needsArrayCopy(ty));
-        _ = try ir.internType(.{ .array = ty });
+        _ = try ir.internType(.{ .array = .{ .child = ty } });
     }
     try ir.verify();
 }
@@ -2158,7 +2192,7 @@ fn testLocalReferenceDescriptors(allocator: std.mem.Allocator) !void {
     const float = try ir.internType(.{ .float = 64 });
     const rune = try ir.internType(.rune);
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = boolean });
+    const array = try ir.internType(.{ .array = .{ .child = boolean } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .fields = &.{}, .tagged = true } });
     const enumeration = try ir.internType(.{ .enumeration = .{ .identity = 2, .name = "E", .tags = &.{.{ .name = "a", .span = test_span }} } });
@@ -2174,7 +2208,7 @@ fn testLocalReferenceDescriptors(allocator: std.mem.Allocator) !void {
         try std.testing.expect(!isManaged(descriptor) and !hasEquality(descriptor));
         try std.testing.expect(!try ir.needsArrayCopy(readonly));
         try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .reference = .{ .child = readonly, .mutable = false } }));
-        try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = readonly }));
+        try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = readonly } }));
         _ = try ir.internType(.{ .function = .{ .params = &.{readonly}, .result = unit } });
         try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .function = .{ .params = &.{}, .result = readonly } }));
         try std.testing.expectError(error.NonConstantType, ir.internConstant(.{ .ty = readonly, .value = .void }));
@@ -2240,7 +2274,7 @@ test "record and array integer widths follow semantic IR limits" {
             const integer = try ir.internType(ty);
             try ir.setRecordFields(record, &.{.{ .name = "x", .ty = integer, .span = .{ .start = 0, .end = 0 } }});
             try std.testing.expect(isArrayElement(ty));
-            _ = try ir.internType(.{ .array = integer });
+            _ = try ir.internType(.{ .array = .{ .child = integer } });
             try ir.verify();
         }
     }
@@ -2274,7 +2308,7 @@ test "generic structs IR owns nominal arguments accepts array fields and rejects
     defer ir.deinit();
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 32 } });
     const boolean = try ir.internType(.boolean);
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     var args = [_]TypeId{integer};
     const a = try ir.internType(.{ .record = .{ .identity = 7, .type_args = &args, .fields = &.{} } });
     args[0] = boolean;
@@ -2312,7 +2346,7 @@ test "record payload layouts reject references void cycles and forged nominal op
     const r = try ir.internType(.{ .record = .{ .identity = 1, .fields = &.{} } });
     const other = try ir.internType(.{ .record = .{ .identity = 2, .fields = &.{} } });
     const text = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = try ir.internType(.boolean) });
+    const array = try ir.internType(.{ .array = .{ .child = try ir.internType(.boolean) } });
     try ir.setRecordFields(r, &.{.{ .name = "s", .ty = text, .span = span }});
     try ir.setRecordFields(other, &.{.{ .name = "s", .ty = text, .span = span }});
     try ir.setRecordFields(u, &.{.{ .name = "ok", .ty = r, .span = span }});
@@ -2360,8 +2394,8 @@ test "array union payload IR accepts storable elements and rejects forged cycles
     const reference = try ir.internType(.{ .reference = .{ .child = integer, .mutable = false } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = integer } });
     const range = try ir.internType(.{ .range = integer });
-    for ([_]TypeId{ integer, try ir.internType(.string), u, signature, range, try ir.internType(.{ .array = integer }) }) |element| {
-        const array = try ir.internType(.{ .array = element });
+    for ([_]TypeId{ integer, try ir.internType(.string), u, signature, range, try ir.internType(.{ .array = .{ .child = integer } }) }) |element| {
+        const array = try ir.internType(.{ .array = .{ .child = element } });
         try ir.setRecordFields(u, &.{ .{ .name = "some", .ty = array, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
         try std.testing.expect(try ir.needsArrayCopy(u));
         if (element == u) {
@@ -2379,9 +2413,9 @@ test "array union payload IR accepts storable elements and rejects forged cycles
         try std.testing.expect(isRecordField(ir.getType(payload).?));
     }
     fields[0].ty = saved;
-    const inner = ir.getType(saved).?.array;
+    const inner = ir.getType(saved).?.array.child;
     const original = ir.types.items[@backingInt(inner)];
-    ir.types.items[@backingInt(inner)] = .{ .array = reference };
+    ir.types.items[@backingInt(inner)] = .{ .array = .{ .child = reference } };
     try std.testing.expectError(error.InvalidArrayElement, ir.verify());
     ir.types.items[@backingInt(inner)] = original;
     try ir.verify();
@@ -2438,7 +2472,7 @@ test "nestedunion IR membership finite layouts and forged recursive graphs" {
     const text = try ir.internType(.string);
     const outer = try ir.internType(.{ .record = .{ .identity = 901, .tagged = true, .fields = &.{} } });
     const inner = try ir.internType(.{ .record = .{ .identity = 902, .tagged = true, .fields = &.{} } });
-    const array = try ir.internType(.{ .array = text });
+    const array = try ir.internType(.{ .array = .{ .child = text } });
     try ir.setRecordFields(inner, &.{ .{ .name = "some", .ty = array, .span = span }, .{ .name = "none", .ty = unit, .span = span } });
     try ir.setRecordFields(outer, &.{.{ .name = "inner", .ty = inner, .span = span }});
     try std.testing.expect(isUnionPayload(ir.getType(inner).?));
@@ -2450,7 +2484,7 @@ test "nestedunion IR membership finite layouts and forged recursive graphs" {
     try std.testing.expectError(error.CyclicRecordLayout, ir.verify());
     fields[0].ty = inner;
     try std.testing.expectError(error.CyclicRecordLayout, ir.verify());
-    fields[0].ty = try ir.internType(.{ .array = outer });
+    fields[0].ty = try ir.internType(.{ .array = .{ .child = outer } });
     try std.testing.expectError(error.CyclicRecordLayout, ir.verify());
     fields[0].ty = array;
     try ir.verify();
@@ -2499,8 +2533,8 @@ fn testArrayConstantOwnership(allocator: std.mem.Allocator) !void {
     var ir = Ir.init(allocator);
     defer ir.deinit();
     const text = try ir.internType(.string);
-    const strings = try ir.internType(.{ .array = text });
-    const nested = try ir.internType(.{ .array = strings });
+    const strings = try ir.internType(.{ .array = .{ .child = text } });
+    const nested = try ir.internType(.{ .array = .{ .child = strings } });
     const leaf = blk: {
         const source = try allocator.dupe(u8, "owned é😀");
         defer allocator.free(source);
@@ -2559,17 +2593,17 @@ test "array constants accept empty arrays of every storable element only" {
     const tagged = try ir.internType(.{ .record = .{ .identity = 6003, .fields = &.{}, .tagged = true } });
     const function = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const range = try ir.internType(.{ .range = integer });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     var first: ?ConstId = null;
     for ([_]TypeId{ boolean, integer, rune, text, float, enumeration, record, tagged, function, range, array }) |element| {
-        const ty = try ir.internType(.{ .array = element });
+        const ty = try ir.internType(.{ .array = .{ .child = element } });
         const empty = try ir.internConstant(.{ .ty = ty, .value = .{ .array = &.{} } });
         if (first) |previous| try std.testing.expect(previous != empty);
         first = empty;
     }
     const reference = try ir.internType(.{ .reference = .{ .child = integer, .mutable = false } });
     for ([_]TypeId{ unit, reference }) |element| {
-        try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = element }));
+        try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = element } }));
     }
     for ([_]TypeId{ record, tagged, function, range, reference }) |ty| {
         try std.testing.expectError(error.NonConstantType, ir.internConstant(.{ .ty = ty, .value = .{ .array = &.{} } }));
@@ -2582,8 +2616,8 @@ test "array constants reject mismatched forward cyclic and forged pool reference
     defer ir.deinit();
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 32 } });
     const boolean = try ir.internType(.boolean);
-    const array = try ir.internType(.{ .array = integer });
-    const nested = try ir.internType(.{ .array = array });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const nested = try ir.internType(.{ .array = .{ .child = array } });
     const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
     const two = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 2 } });
     const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
@@ -2624,8 +2658,8 @@ test "array constants are pool only and defaults materialize as ordinary array l
     defer ir.deinit();
     const span: Span = .{ .start = 0, .end = 0 };
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 32 } });
-    const array = try ir.internType(.{ .array = integer });
-    const nested = try ir.internType(.{ .array = array });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const nested = try ir.internType(.{ .array = .{ .child = array } });
     const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
     const row = try ir.internConstant(.{ .ty = array, .value = .{ .array = &.{one} } });
     const rows = try ir.internConstant(.{ .ty = nested, .value = .{ .array = &.{row} } });
@@ -2659,7 +2693,7 @@ test "string constants are canonical owned UTF8 and operations verify exact type
     try std.testing.expectEqualStrings("a\x00b", ir.getConstant(literal).?.value.string);
     try std.testing.expectEqual(literal, try ir.internConstant(.{ .ty = string, .value = .{ .string = "a\x00b" } }));
     try std.testing.expectError(error.ConstantTypeMismatch, ir.internConstant(.{ .ty = string, .value = .{ .string = "\xff" } }));
-    _ = try ir.internType(.{ .array = string });
+    _ = try ir.internType(.{ .array = .{ .child = string } });
     const f = try ir.addFunction("f", signature, .{ .start = 0, .end = 0 });
     var instructions = [_]Instruction{
         .{ .ty = string, .span = .{ .start = 0, .end = 0 }, .op = .{ .constant = literal } },
@@ -2721,7 +2755,7 @@ test "raw enum tag comparisons verify exact enums eq ne and boolean results with
     const string = try ir.internType(.string);
     const enumeration = try ir.internType(.{ .enumeration = .{ .identity = 0, .name = "E", .tags = &.{.{ .name = "a", .span = span }} } });
     const other = try ir.internType(.{ .enumeration = .{ .identity = 1, .name = "F", .tags = &.{.{ .name = "a", .span = span }} } });
-    const array = try ir.internType(.{ .array = enumeration });
+    const array = try ir.internType(.{ .array = .{ .child = enumeration } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{ enumeration, enumeration }, .result = boolean } });
     const function = try ir.addFunction("raw", signature, span);
@@ -2877,12 +2911,12 @@ fn testArraySliceVerification(allocator: std.mem.Allocator) !void {
     defer ir.deinit();
     const span: Span = .{ .start = 0, .end = 0 };
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const uint = try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = native_pointer_bits } });
     const narrow = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 8 } });
     const boolean = try ir.internType(.boolean);
     const rune = try ir.internType(.rune);
-    const other_array = try ir.internType(.{ .array = uint });
+    const other_array = try ir.internType(.{ .array = .{ .child = uint } });
     const params = [_]TypeId{ array, integer, uint, narrow, boolean, rune, other_array };
     const signature = try ir.internType(.{ .function = .{ .params = &params, .result = array } });
     const function = try ir.addFunction("slice", signature, span);
@@ -2934,7 +2968,7 @@ test "array slicing IR rejects private regions slots and capabilities" {
     const span: Span = .{ .start = 0, .end = 0 };
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const boolean = try ir.internType(.boolean);
     const signature = try ir.internType(.{ .function = .{ .params = &.{ array, integer, boolean }, .result = array } });
     const function = try ir.addFunction("slice", signature, span);
@@ -2994,9 +3028,9 @@ test "storable arrays source free exact recursive membership and equality" {
     try ir.setRecordFields(tagged, &.{.{ .name = "none", .ty = unit, .span = span }});
     const function_type = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
     const range = try ir.internType(.{ .range = integer });
-    const nested = try ir.internType(.{ .array = integer });
+    const nested = try ir.internType(.{ .array = .{ .child = integer } });
     for ([_]TypeId{ enumeration, record, tagged, function_type, range, nested }) |element| {
-        const array = try ir.internType(.{ .array = element });
+        const array = try ir.internType(.{ .array = .{ .child = element } });
         const signature = try ir.internType(.{ .function = .{ .params = &.{ element, array }, .result = boolean } });
         const f = try ir.addFunction("contains", signature, span);
         var instructions = [_]Instruction{
@@ -3028,16 +3062,16 @@ test "storable arrays bound recursive copy depth including every nested array ed
     var ir = Ir.init(std.testing.allocator);
     defer ir.deinit();
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
-    const array = try ir.internType(.{ .array = record });
-    const nested = try ir.internType(.{ .array = array });
+    const array = try ir.internType(.{ .array = .{ .child = record } });
+    const nested = try ir.internType(.{ .array = .{ .child = array } });
     try ir.setRecordFields(record, &.{.{ .name = "cycle", .ty = nested, .span = .{ .start = 0, .end = 0 } }});
     try std.testing.expectError(error.CyclicRecordLayout, ir.verify());
     try std.testing.expect(try ir.needsArrayCopy(record));
     try ir.setRecordFields(record, &.{});
     var child = record;
-    for (0..max_record_depth - 1) |_| child = try ir.internType(.{ .array = child });
+    for (0..max_record_depth - 1) |_| child = try ir.internType(.{ .array = .{ .child = child } });
     try ir.verify();
-    _ = try ir.internType(.{ .array = child });
+    _ = try ir.internType(.{ .array = .{ .child = child } });
     try std.testing.expectError(error.RecordNestingLimit, ir.verify());
 }
 
@@ -3048,16 +3082,16 @@ test "scalar array types operations and owned operands are verified" {
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
     const uint = try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = native_pointer_bits } });
     const boolean = try ir.internType(.boolean);
-    const array = try ir.internType(.{ .array = integer });
-    try std.testing.expectEqual(array, try ir.internType(.{ .array = integer }));
-    _ = try ir.internType(.{ .array = array });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    try std.testing.expectEqual(array, try ir.internType(.{ .array = .{ .child = integer } }));
+    _ = try ir.internType(.{ .array = .{ .child = array } });
     const unit = try ir.internType(.void);
-    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = unit }));
-    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .array = @fromBackingInt(@intCast(999)) }));
+    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = unit } }));
+    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .array = .{ .child = @fromBackingInt(@intCast(999)) } }));
     const wide = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 128 } });
-    _ = try ir.internType(.{ .array = wide });
+    _ = try ir.internType(.{ .array = .{ .child = wide } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
-    _ = try ir.internType(.{ .array = signature });
+    _ = try ir.internType(.{ .array = .{ .child = signature } });
     const number = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
     const function = try ir.addFunction("arrays", signature, .{ .start = 0, .end = 0 });
     const make = TestFunctions.instruction;
@@ -3139,7 +3173,7 @@ fn testTypeEqualityOwnership(allocator: std.mem.Allocator) !void {
     const callback = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(record, &.{.{ .name = "callback", .ty = callback, .span = span }});
-    const array = try ir.internType(.{ .array = record });
+    const array = try ir.internType(.{ .array = .{ .child = record } });
     const anonymous = try ir.internAnonymousRecord(&.{.{ .name = "callback", .ty = callback, .span = span }}, false);
     const signature = try ir.internType(.{ .function = .{ .params = &.{ record, record }, .result = boolean } });
     const hook = try ir.addFunction("compare", signature, span);
@@ -3214,7 +3248,7 @@ test "default printing memoizes shared type DAGs for empty arrays and respects h
         if (i == 0) leaf = record;
         previous = record;
     }
-    const array = try ir.internType(.{ .array = previous });
+    const array = try ir.internType(.{ .array = .{ .child = previous } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const function = try ir.addFunction("print_empty", signature, span);
     try ir.setFunctionBody(function, &.{
@@ -3225,7 +3259,7 @@ test "default printing memoizes shared type DAGs for empty arrays and respects h
     }, @fromBackingInt(3));
     try ir.verify();
 
-    const callback_array = try ir.internType(.{ .array = signature });
+    const callback_array = try ir.internType(.{ .array = .{ .child = signature } });
     try ir.setRecordFields(leaf, &.{.{ .name = "callbacks", .ty = callback_array, .span = span }});
     try std.testing.expectError(error.InvalidOperation, ir.verify());
     const hook_signature = try ir.internType(.{ .function = .{ .params = &.{previous}, .result = string } });
@@ -3256,7 +3290,7 @@ test "storable fields exact constructors signatures cycles depth and unsupported
     const range = try ir.internType(.{ .range = integer });
     const signature = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = text } });
     const reference = try ir.internType(.{ .reference = .{ .child = integer, .mutable = false } });
-    const array = try ir.internType(.{ .array = tagged });
+    const array = try ir.internType(.{ .array = .{ .child = tagged } });
     const ins = struct {
         fn make(ty: TypeId, op: Operation) Instruction {
             return .{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = op };
@@ -3310,10 +3344,10 @@ test "default printing accepts nested ranges but rejects functions and void" {
     const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
     const function = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const range = try ir.internType(.{ .range = integer });
-    const functions = try ir.internType(.{ .array = function });
-    const ranges = try ir.internType(.{ .array = range });
-    const nested_functions = try ir.internType(.{ .array = functions });
-    const nested_ranges = try ir.internType(.{ .array = ranges });
+    const functions = try ir.internType(.{ .array = .{ .child = function } });
+    const ranges = try ir.internType(.{ .array = .{ .child = range } });
+    const nested_functions = try ir.internType(.{ .array = .{ .child = functions } });
+    const nested_ranges = try ir.internType(.{ .array = .{ .child = ranges } });
     const function_record = try ir.internType(.{ .record = .{ .identity = 970, .fields = &.{} } });
     const range_record = try ir.internType(.{ .record = .{ .identity = 971, .fields = &.{} } });
     try ir.setRecordFields(function_record, &.{.{ .name = "callable", .ty = function, .span = span }});
@@ -3351,7 +3385,7 @@ test "string byte copies verify exact types prior operands spans and slot isolat
     const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
     const signed = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .signed } });
     const wide = try ir.internType(.{ .integer = .{ .bits = 16, .signedness = .unsigned } });
-    const bytes = try ir.internType(.{ .array = byte });
+    const bytes = try ir.internType(.{ .array = .{ .child = byte } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{string}, .result = string } });
     const function = try ir.addFunction("copy", signature, .{ .start = 0, .end = 1 });
     const body = [_]Instruction{
@@ -3363,7 +3397,7 @@ test "string byte copies verify exact types prior operands spans and slot isolat
     try ir.setFunctionBody(function, &body, @fromBackingInt(3));
     const owned = @constCast(ir.functions.items[0].body.?.instructions);
     for ([_]TypeId{ signed, wide, string, bytes }) |element| {
-        owned[2].ty = try ir.internType(.{ .array = element });
+        owned[2].ty = try ir.internType(.{ .array = .{ .child = element } });
         try std.testing.expectError(error.OperandTypeMismatch, ir.verify());
     }
     owned[2] = body[2];
@@ -3396,7 +3430,7 @@ test "range default printability recurses through arrays records and unions" {
     defer ir.deinit();
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 64 } });
     const range = try ir.internType(.{ .range = integer });
-    const array = try ir.internType(.{ .array = range });
+    const array = try ir.internType(.{ .array = .{ .child = range } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     const span: Span = .{ .start = 0, .end = 0 };
     try ir.setRecordFields(record, &.{.{ .name = "ranges", .ty = array, .span = span }});
@@ -3423,7 +3457,7 @@ test "to_string verifies printable prior operands result types spans and slot is
     const boolean = try ir.internType(.boolean);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 64 } });
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const unit = try ir.internType(.void);
     const signature = try ir.internType(.{ .function = .{ .params = &.{ integer, boolean, string, array }, .result = string } });
     const function = try ir.addFunction("format", signature, .{ .start = 0, .end = 1 });
@@ -3469,7 +3503,7 @@ fn testExtremumOwnedArguments(allocator: std.mem.Allocator) !void {
     defer ir.deinit();
     const span: Span = .{ .start = 0, .end = 0 };
     const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{ integer, integer, array }, .result = integer } });
     const function = try ir.addFunction("extreme", signature, span);
     var args = [_]ValueId{ @fromBackingInt(0), @fromBackingInt(1) };
@@ -3496,7 +3530,7 @@ test "extremum IR rejects invalid arity operands forward values and comparator s
     const span: Span = .{ .start = 0, .end = 0 };
     const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
     const boolean = try ir.internType(.boolean);
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{ integer, integer, array }, .result = integer } });
     const function = try ir.addFunction("extreme", signature, span);
     var body = [_]Instruction{
@@ -3545,7 +3579,7 @@ test "membership verifies exact prior values result spans and slot isolation" {
     const boolean = try ir.internType(.boolean);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 16 } });
     const other = try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = 16 } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{ integer, array, other }, .result = boolean } });
     const function = try ir.addFunction("contains", signature, .{ .start = 0, .end = 0 });
     const make = TestFunctions.instruction;
@@ -3582,7 +3616,7 @@ test "array operands cannot leak from a private region" {
     ir.source_len = 1;
     const boolean = try ir.internType(.boolean);
     const uint = try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = boolean });
+    const array = try ir.internType(.{ .array = .{ .child = boolean } });
     const truth = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = uint } });
     const function = try ir.addFunction("private", signature, .{ .start = 0, .end = 0 });
@@ -3804,7 +3838,7 @@ test "float IR operations exact types storage printing membership and foreign AB
             }
         }
         ir.clearFunctions();
-        const array = try ir.internType(.{ .array = ty });
+        const array = try ir.internType(.{ .array = .{ .child = ty } });
         const record = try ir.internType(.{ .record = .{ .identity = width, .fields = &.{} } });
         try ir.setRecordFields(record, &.{.{ .name = "value", .ty = ty, .span = test_span }});
         const tagged = try ir.internType(.{ .record = .{ .identity = width + 1, .tagged = true, .fields = &.{} } });
@@ -4028,7 +4062,7 @@ fn testRunePools(allocator: std.mem.Allocator) !void {
     try std.testing.expect(rune != integer);
     try std.testing.expect(!isManaged(.rune));
     try std.testing.expect(isArrayElement(.rune) and isRecordField(.rune) and isUnionPayload(.rune));
-    _ = try ir.internType(.{ .array = rune });
+    _ = try ir.internType(.{ .array = .{ .child = rune } });
     try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .range = rune }));
     for ([_]u32{ 0, 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xe000, 0xffff, 0x10000, 0x10ffff }) |value| {
         try std.testing.expect(isRuneValue(value));
@@ -4871,7 +4905,7 @@ test "unconditional loops preserve explicit resolved break types without default
             .signed => integer,
             .unsigned => try ir.internType(.{ .integer = .{ .bits = 128, .signedness = .unsigned } }),
             .string => try ir.internType(.string),
-            .array => try ir.internType(.{ .array = integer }),
+            .array => try ir.internType(.{ .array = .{ .child = integer } }),
             .function => try ir.internType(.{ .function = .{ .params = &.{boolean}, .result = integer } }),
         };
         const signature = try ir.internType(.{ .function = .{ .params = &.{ty}, .result = ty } });
@@ -4931,7 +4965,7 @@ fn testLoopAllocationFailures(allocator: std.mem.Allocator) !void {
     var t = try TestFunctions.init(allocator);
     defer t.ir.deinit();
     const unit = try t.ir.internType(.void);
-    const array = try t.ir.internType(.{ .array = t.integer });
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
     const truth = try t.ir.internConstant(.{ .ty = t.boolean, .value = .{ .boolean = true } });
     const ins = TestFunctions.instruction;
     var args = [_]ValueId{@fromBackingInt(@intCast(0))};
@@ -5671,7 +5705,7 @@ test "export IR rejects nonscalar signatures including forged export metadata" {
     defer fixture.ir.deinit();
     const ir = &fixture.ir;
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = fixture.integer });
+    const array = try ir.internType(.{ .array = .{ .child = fixture.integer } });
     const range = try ir.internType(.{ .range = fixture.integer });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .fields = &.{}, .tagged = true } });
@@ -5877,7 +5911,7 @@ test "bitwise binary verifier rejects invalid operands result types and ids" {
         try fixture.reject(error.OperandTypeMismatch, &.{ first, TestFunctions.instruction(narrow, .{ .constant = number }), TestFunctions.instruction(integer, .{ .binary = .{ .op = op, .lhs = @fromBackingInt(@intCast(0)), .rhs = @fromBackingInt(@intCast(1)) } }) }, @fromBackingInt(@intCast(2)));
         const string = try fixture.ir.internType(.string);
         const constant = try fixture.ir.internConstant(.{ .ty = string, .value = .{ .string = "" } });
-        const array = try fixture.ir.internType(.{ .array = integer });
+        const array = try fixture.ir.internType(.{ .array = .{ .child = integer } });
         for ([_]Instruction{
             TestFunctions.instruction(string, .{ .constant = constant }),
             TestFunctions.instruction(array, .{ .array_literal = &.{} }),
@@ -6073,10 +6107,10 @@ test "managed array IR owns layouts recursive equality and rejects forged payloa
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(record, &.{.{ .name = "s", .ty = string, .span = span }});
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .fields = &.{}, .tagged = true } });
-    const array = try ir.internType(.{ .array = record });
-    const strings = try ir.internType(.{ .array = string });
-    _ = try ir.internType(.{ .array = array });
-    _ = try ir.internType(.{ .array = tagged });
+    const array = try ir.internType(.{ .array = .{ .child = record } });
+    const strings = try ir.internType(.{ .array = .{ .child = string } });
+    _ = try ir.internType(.{ .array = .{ .child = array } });
+    _ = try ir.internType(.{ .array = .{ .child = tagged } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{ record, array }, .result = boolean } });
     const function = try ir.addFunction("contains", signature, span);
     var instructions = [_]Instruction{
@@ -6090,9 +6124,9 @@ test "managed array IR owns layouts recursive equality and rejects forged payloa
     instructions[2] = .{ .ty = array, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(@intCast(1))} } };
     try std.testing.expectError(error.OperandTypeMismatch, ir.setFunctionBody(replacement, &instructions, @fromBackingInt(@intCast(2))));
     // Whole-pool verification still checks an array element's nominal graph.
-    ir.types.items[@backingInt(array)] = .{ .array = unit };
+    ir.types.items[@backingInt(array)] = .{ .array = .{ .child = unit } };
     try std.testing.expectError(error.InvalidArrayElement, ir.verify());
-    ir.types.items[@backingInt(array)] = .{ .array = record };
+    ir.types.items[@backingInt(array)] = .{ .array = .{ .child = record } };
     const fields = @constCast(ir.types.items[@backingInt(record)].record.fields);
     fields[0].ty = strings;
     ir.clearFunctions();
@@ -6124,7 +6158,7 @@ test "range values require integer elements exact visible operands and immutable
     try std.testing.expectEqual(range, try t.ir.internType(.{ .range = t.integer }));
     try std.testing.expectError(error.InvalidTypeId, t.ir.internType(.{ .range = t.boolean }));
     try std.testing.expectError(error.InvalidTypeId, t.ir.internType(.{ .range = @fromBackingInt(@intCast(999)) }));
-    _ = try t.ir.internType(.{ .array = range });
+    _ = try t.ir.internType(.{ .array = .{ .child = range } });
     try std.testing.expectError(error.NonConstantType, t.ir.internConstant(.{ .ty = range, .value = .void }));
     try std.testing.expect(!isManaged(t.ir.getType(range).?));
     try std.testing.expect(isRecordField(t.ir.getType(range).?));
@@ -6218,7 +6252,7 @@ test "iteration equal length source free verifier accepts mixed finite sources a
     const boolean = try ir.internType(.boolean);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = 64 } });
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const range = try ir.internType(.{ .range = integer });
     const unit = try ir.internType(.void);
     const params = [_]TypeId{ array, string, range, integer };
@@ -6346,7 +6380,7 @@ fn testArrayClearOwnership(allocator: std.mem.Allocator) !void {
     const span: Span = .{ .start = 0, .end = 0 };
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const record = try ir.internAnonymousRecord(&.{.{ .name = "items", .ty = array, .span = span }}, false);
     const signature = try ir.internType(.{ .function = .{ .params = &.{record}, .result = unit } });
     const function = try ir.addFunction("clear", signature, span);
@@ -6399,7 +6433,7 @@ test "array_clear cannot expose private region slots or capabilities" {
     defer t.ir.deinit();
     const ins = ReferenceTests.ins;
     const id = ReferenceTests.id;
-    const array = try t.ir.internType(.{ .array = t.integer });
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
     var instructions = [_]Instruction{
         ins(t.boolean, .{ .parameter = 0 }),
         ins(array, .{ .array_literal = &.{} }),
@@ -6430,7 +6464,7 @@ test "array_clear reference parameters require mutable array or struct field tar
     const span: Span = .{ .start = 0, .end = 0 };
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     for ([_]bool{ false, true }) |mutable| {
         const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = mutable } });
         const signature = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
@@ -6696,7 +6730,7 @@ test "reference rebinding array element children snapshots and index reservation
     defer t.ir.deinit();
     const ins = ReferenceTests.ins;
     const id = ReferenceTests.id;
-    const array = try t.ir.internType(.{ .array = t.integer });
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
     var instructions = t.prefix() ++ [_]Instruction{
         ins(array, .{ .array_literal = &.{id(0)} }), // 8
         ins(array, .{ .local_slot = id(8) }),

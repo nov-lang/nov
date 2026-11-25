@@ -145,7 +145,7 @@ test "extern IR rejects aggregate function and unsupported integer signatures ev
     defer f.ir.deinit();
     const ir = &f.ir;
     const string = try ir.internType(.string);
-    const array = try ir.internType(.{ .array = f.integer });
+    const array = try ir.internType(.{ .array = .{ .child = f.integer } });
     const range = try ir.internType(.{ .range = f.integer });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .fields = &.{}, .tagged = true } });

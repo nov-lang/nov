@@ -1665,7 +1665,7 @@ const Context = struct {
             _ = try self.fail(.unsupported_borrow, operand, owner.name_span);
             return null;
         }
-        const child = if (scalar) owner.known.ty else owner_type.array;
+        const child = if (scalar) owner.known.ty else owner_type.array.child;
         var reference = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = owner.mutable } });
         if (annotation) |type_id| {
             const annotated = self.ir.getType(type_id).?;
@@ -2141,7 +2141,7 @@ const Context = struct {
                     }
                 },
                 .array_access => if (try q.typeOf(data.lhs, depth + 1)) |base| {
-                    if (c.ir.getType(base.ty).? == .array) return .{ .ty = c.ir.getType(base.ty).?.array };
+                    if (c.ir.getType(base.ty).? == .array) return .{ .ty = c.ir.getType(base.ty).?.array.child };
                 },
                 .ref_of => return c.probeReference(node, depth),
                 .deref => if (try q.typeOf(data.lhs, depth + 1)) |operand| {
@@ -2236,7 +2236,8 @@ const Context = struct {
                 source = source.then(try q.expression(item, depth + 1));
                 if (!source.live) return source;
                 element.* = if (try q.typeOf(item, depth + 1)) |known| switch (c.ir.getType(known.ty).?) {
-                    .array, .range => |ty| .{ .ty = ty },
+                    .array => |array| .{ .ty = array.child },
+                    .range => |ty| .{ .ty = ty },
                     .string => .{ .ty = try c.ir.internType(.rune) },
                     else => null,
                 } else null;
@@ -3051,7 +3052,7 @@ const Context = struct {
         const nominal = self.ir.getType(ty).?;
         switch (nominal) {
             .boolean, .integer, .float, .rune, .string => return true,
-            .array => |element| return self.registerComparable(node, element, visited),
+            .array => |element| return self.registerComparable(node, element.child, visited),
             .record, .enumeration => {},
             else => {
                 _ = try self.fail(.operator_not_supported, node, null);
@@ -3089,7 +3090,7 @@ const Context = struct {
         const nominal = self.ir.getType(ty).?;
         switch (nominal) {
             .boolean, .integer, .float, .rune, .string => return true,
-            .array => |element| return self.registerPrintable(node, element, visited, false),
+            .array => |element| return self.registerPrintable(node, element.child, visited, false),
             .range => |element| return self.ir.getType(element).? == .integer,
             .record, .enumeration => {},
             else => {
@@ -3190,7 +3191,7 @@ const Context = struct {
             .string => "str",
             .integer => |integer| try std.fmt.allocPrint(a, "{s}{d}", .{ if (integer.signedness == .signed) "i" else "u", integer.bits }),
             .float => |bits| try std.fmt.allocPrint(a, "f{d}", .{bits}),
-            .array => |element| try std.fmt.allocPrint(a, "[]{s}", .{try self.printedTypeName(element, remaining - 1)}),
+            .array => |array| try std.fmt.allocPrint(a, "[]{s}{s}", .{ if (array.mutable) "mut " else "", try self.printedTypeName(array.child, remaining - 1) }),
             .reference => |reference| try std.fmt.allocPrint(a, "&{s}{s}", .{ if (reference.mutable) "mut " else "", try self.printedTypeName(reference.child, remaining - 1) }),
             .range => |element| try std.fmt.allocPrint(a, "..{s}", .{try self.printedTypeName(element, remaining - 1)}),
             .function => |function| blk: {
@@ -3445,7 +3446,7 @@ const Context = struct {
         if (args.len == 1) {
             const known = (try self.probe(args[0], depth + 1)) orelse return null;
             const ty = self.ir.getType(known.ty).?;
-            return if (ty == .array) .{ .ty = ty.array } else null;
+            return if (ty == .array) .{ .ty = ty.array.child } else null;
         }
         // Search every exact sibling before allowing any soft numeric defaults.
         const defaulting = self.defaulting;
@@ -3469,7 +3470,7 @@ const Context = struct {
         if (args.len == 0) return self.fail(.argument_count_mismatch, node, null);
         const candidate = (try self.probeExtremum(args, depth)) orelse expected orelse (try self.probeDefault(node, depth)) orelse return self.fail(.literal_needs_type, node, null);
         const array = args.len == 1;
-        const argument: Known = if (array) .{ .ty = try self.ir.internType(.{ .array = candidate.ty }) } else candidate;
+        const argument: Known = if (array) .{ .ty = try self.ir.internType(.{ .array = .{ .child = candidate.ty } }) } else candidate;
         const scalar = self.ir.getType(candidate.ty).?;
         const hook = switch (scalar) {
             .integer, .float => null,
@@ -3510,7 +3511,7 @@ const Context = struct {
     }
 
     fn byteArrayType(self: *Context) Error!Ir.TypeId {
-        return self.ir.internType(.{ .array = try self.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } }) });
+        return self.ir.internType(.{ .array = .{ .child = try self.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } }) } });
     }
 
     fn isPanic(self: *Context, node: Ast.Node.Index) bool {
@@ -3551,7 +3552,7 @@ const Context = struct {
         if (depth >= max_recursive_depth) return false;
         return switch (self.ir.getType(ty).?) {
             .float => true,
-            .array => |element| self.hasFloatDefault(element, depth + 1),
+            .array => |element| self.hasFloatDefault(element.child, depth + 1),
             .record => |record| blk: {
                 for (record.type_args) |arg| if (self.hasFloatDefault(arg, depth + 1)) break :blk true;
                 if (record.anonymous != .none) for (record.fields) |field| {
@@ -3668,7 +3669,7 @@ const Context = struct {
                 const array = (try self.probe(data.lhs, depth + 1)) orelse break :blk null;
                 const ty = self.ir.getType(array.ty).?;
                 break :blk switch (ty) {
-                    .array => .{ .ty = ty.array },
+                    .array => .{ .ty = ty.array.child },
                     .string => .{ .ty = try self.ir.internType(.rune) },
                     else => null,
                 };
@@ -3981,14 +3982,14 @@ const Context = struct {
     fn probeArray(self: *Context, node: Ast.Node.Index, depth: usize) Error!?Known {
         var buffer: [2]Ast.Node.Index = undefined;
         if (try self.probeSiblings(self.arrayElements(node, &buffer), depth)) |element| {
-            if (Ir.isArrayElement(self.ir.getType(element.ty).?)) return .{ .ty = try self.ir.internType(.{ .array = element.ty }) };
+            if (Ir.isArrayElement(self.ir.getType(element.ty).?)) return .{ .ty = try self.ir.internType(.{ .array = .{ .child = element.ty } }) };
         }
         // A later known scalar can constrain earlier literals. Never check or
         // emit elements here: the real walk validates conflicts in source order.
         for (self.arrayElements(node, &buffer)) |element| {
             const known = (try self.probe(element, depth + 1)) orelse continue;
             if (Ir.isArrayElement(self.ir.getType(known.ty).?)) {
-                return .{ .ty = try self.ir.internType(.{ .array = known.ty }) };
+                return .{ .ty = try self.ir.internType(.{ .array = .{ .child = known.ty } }) };
             }
         }
         return null;
@@ -4205,7 +4206,7 @@ const Context = struct {
             const access = ast.nodes.items(.data)[operand];
             const place = (try self.clearStorage(access.lhs)) orelse return null;
             const array = self.ir.getType(place.ty).?;
-            if (array != .array or self.ir.getType(array.array).? != .array)
+            if (array != .array or self.ir.getType(array.array.child).? != .array)
                 return self.fail(.unsupported_assignment_target, operand, null);
             if (place.binding.borrowed and place.len != 0)
                 return self.fail(.unsupported_assignment_target, operand, null);
@@ -4217,10 +4218,10 @@ const Context = struct {
             const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
             if (try self.expression(access.rhs, .{ .ty = index }, depth + 1) == null) return null;
             if (!self.terminated) if (self.emitter) |emitter| {
-                const element = try emitter.append(array.array, self.irSpan(operand), .{ .array_index = .{ .array = try emitter.value(access.lhs), .index = try emitter.value(access.rhs) } });
-                const slot = try emitter.append(array.array, self.irSpan(operand), .{ .local_slot = element });
+                const element = try emitter.append(array.array.child, self.irSpan(operand), .{ .array_index = .{ .array = try emitter.value(access.lhs), .index = try emitter.value(access.rhs) } });
+                const slot = try emitter.append(array.array.child, self.irSpan(operand), .{ .local_slot = element });
                 _ = try emitter.append(unit, self.irSpan(node), .{ .array_clear = .{ .target = .{ .slot = slot } } });
-                const value = try emitter.append(array.array, self.irSpan(operand), .{ .local_load = slot });
+                const value = try emitter.append(array.array.child, self.irSpan(operand), .{ .local_load = slot });
                 const updated = try emitter.append(place.ty, self.irSpan(node), .{ .array_set = .{ .array = try emitter.value(access.lhs), .index = try emitter.value(access.rhs), .value = value } });
                 if (place.binding.borrowed) {
                     try emitter.record(node, unit, self.irSpan(node), .{ .borrow_store = .{ .borrow = place.binding.borrow.?, .value = updated, .path = &.{} } });
@@ -4363,12 +4364,12 @@ const Context = struct {
         const array = self.ir.getType(array_id).?;
         if (array != .array) return self.fail(.unsupported_assignment_target, data.lhs, null);
         if (!binding.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
-        const element = self.ir.getType(array.array).?;
+        const element = self.ir.getType(array.array.child).?;
         const nominal_compound = compound and (element == .record or element == .enumeration);
-        const right = if (compound) try self.operatorRight(node, .{ .ty = array.array }, data.rhs, true, depth) else Known{ .ty = array.array };
+        const right = if (compound) try self.operatorRight(node, .{ .ty = array.array.child }, data.rhs, true, depth) else Known{ .ty = array.array.child };
         const mixed_compound = compound and (nominal_compound or self.ir.getType(right.ty).? == .record or self.ir.getType(right.ty).? == .enumeration);
-        const hook = if (mixed_compound) (try self.compoundOperator(node, array.array, right.ty)) orelse return null else null;
-        if (compound and !mixed_compound and self.ir.getType(array.array).? != .integer and !(self.ir.getType(array.array).? == .float and tag != .assign_mod)) return self.fail(.operator_not_supported, node, binding.known.annotation);
+        const hook = if (mixed_compound) (try self.compoundOperator(node, array.array.child, right.ty)) orelse return null else null;
+        if (compound and !mixed_compound and self.ir.getType(array.array.child).? != .integer and !(self.ir.getType(array.array.child).? == .float and tag != .assign_mod)) return self.fail(.operator_not_supported, node, binding.known.annotation);
         if (try self.expression(target.lhs, .{ .ty = array_id }, depth + 1) == null) return null;
         const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
         if (try self.expression(target.rhs, .{ .ty = index }, depth + 1) == null) return null;
@@ -4376,19 +4377,19 @@ const Context = struct {
         // replacement, even if index/RHS effects replace the local array.
         var old: ?Ir.ValueId = null;
         if (compound and !self.terminated) {
-            if (self.emitter) |emitter| old = try emitter.append(array.array, self.irSpan(data.lhs), .{ .array_index = .{
+            if (self.emitter) |emitter| old = try emitter.append(array.array.child, self.irSpan(data.lhs), .{ .array_index = .{
                 .array = try emitter.value(target.lhs),
                 .index = try emitter.value(target.rhs),
             } });
         }
-        if (try self.expression(data.rhs, if (mixed_compound) right else Known{ .ty = array.array }, depth + 1) == null) return null;
+        if (try self.expression(data.rhs, if (mixed_compound) right else Known{ .ty = array.array.child }, depth + 1) == null) return null;
         const unit = try self.ir.internType(.void);
         if (!self.terminated) {
             if (self.emitter) |emitter| {
                 var value = try emitter.value(data.rhs);
                 if (hook) |selected| {
                     value = (try self.emitOperator(node, selected, old.?, value)) orelse return null;
-                } else if (compound) value = try emitter.append(array.array, self.irSpan(node), .{ .binary = .{
+                } else if (compound) value = try emitter.append(array.array.child, self.irSpan(node), .{ .binary = .{
                     .op = switch (tag) {
                         .assign_add => .add,
                         .assign_sub => .sub,
@@ -4896,7 +4897,8 @@ const Context = struct {
         const known = (try self.probe(node, depth)) orelse
             (if (ast.nodes.items(.tag)[node] == .range) try self.probeDefault(node, depth) else null) orelse return null;
         return switch (self.ir.getType(known.ty).?) {
-            .array, .range => |ty| .{ .ty = ty },
+            .array => |array| .{ .ty = array.child },
+            .range => |ty| .{ .ty = ty },
             .string => .{ .ty = try self.ir.internType(.rune) },
             else => null,
         };
@@ -5069,7 +5071,8 @@ const Context = struct {
             if (self.terminated) return if (expected) |want| want.ty else unit;
             const source = self.ir.getType(ty).?;
             const element = switch (source) {
-                .array, .range => |element| element,
+                .array => |array| array.child,
+                .range => |element| element,
                 .string => try self.ir.internType(.rune),
                 else => return self.fail(.unsupported_iteration, source_node, null),
             };
@@ -5260,7 +5263,7 @@ const Context = struct {
         const sequence = source != .range;
         const index_type = if (sequence) try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } }) else source.range;
         const element_type = switch (source) {
-            .array => |ty| ty,
+            .array => |ty| ty.child,
             .string => try self.ir.internType(.rune),
             .range => |ty| ty,
             else => unreachable,
@@ -5531,7 +5534,7 @@ const Context = struct {
                 if (array != .array) return self.fail(.expression_type_mismatch, node, want.annotation);
                 var buffer: [2]Ast.Node.Index = undefined;
                 for (self.arrayElements(node, &buffer)) |element| {
-                    if (try self.expression(element, .{ .ty = array.array }, depth + 1) == null) return null;
+                    if (try self.expression(element, .{ .ty = array.array.child }, depth + 1) == null) return null;
                 }
                 return want.ty;
             },
@@ -5562,7 +5565,7 @@ const Context = struct {
                 if (ast.nodes.items(.tag)[node] == .field_access) return self.fail(.unknown_field, node, null);
                 const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
                 if (try self.expression(data.rhs, .{ .ty = index }, depth + 1) == null) return null;
-                const element = if (array == .string) try self.ir.internType(.rune) else array.array;
+                const element = if (array == .string) try self.ir.internType(.rune) else array.array.child;
                 if (self.terminated) return if (expected) |want| want.ty else element;
                 return self.fit(element, expected, node);
             },
@@ -5872,7 +5875,7 @@ const Context = struct {
                 const element: Known = if (right) |known| blk: {
                     const array = self.ir.getType(known.ty).?;
                     if (array != .array) return self.fail(.operator_not_supported, node, known.annotation);
-                    break :blk .{ .ty = array.array, .annotation = known.annotation };
+                    break :blk .{ .ty = array.array.child, .annotation = known.annotation };
                 } else if (left) |known| blk: {
                     if (!Ir.isArrayElement(self.ir.getType(known.ty).?)) return self.fail(.operator_not_supported, node, known.annotation);
                     break :blk known;
@@ -5890,7 +5893,7 @@ const Context = struct {
                 var has_hook = false;
                 while (callbacks.next()) |hook| has_hook = has_hook or hook.* != null;
                 if (try self.expression(data.lhs, element, depth + 1) == null) return null;
-                const array: Known = .{ .ty = try self.ir.internType(.{ .array = element.ty }), .annotation = element.annotation };
+                const array: Known = .{ .ty = try self.ir.internType(.{ .array = .{ .child = element.ty } }), .annotation = element.annotation };
                 // Hooks can mutate captured owners; retain ordinary snapshots then.
                 if ((if (has_hook) try self.expression(data.rhs, array, depth + 1) else try self.projection(data.rhs, array, depth + 1)) == null) return null;
                 return self.fit(try self.ir.internType(.boolean), expected, node);
@@ -7588,7 +7591,7 @@ fn testGenericClosureBlockProbe(allocator: std.mem.Allocator, expression: []cons
     defer arena.deinit();
     var emitter: Emitter = .{ .allocator = arena.allocator(), .constants = &.{}, .functions = &.{} };
     const boolean = try analysis.ir.internType(.boolean);
-    const array = try analysis.ir.internType(.{ .array = boolean });
+    const array = try analysis.ir.internType(.{ .array = .{ .child = boolean } });
     const value = try emitter.append(array, .{ .start = 0, .end = 0 }, .{ .parameter = 0 });
     var context: Context = .{ .template_allocator = arena.allocator(), .module = &module, .ir = &analysis.ir, .types = &.{}, .sema = &analysis, .emitter = &emitter, .return_type = .{ .ty = boolean } };
     defer context.bindings.deinit(allocator);
@@ -9690,7 +9693,7 @@ fn testArraySlicingLowering(allocator: std.mem.Allocator) !void {
                 try std.testing.expect(@backingInt(value) < at);
                 try std.testing.expectEqual(Ir.Type.Integer{ .signedness = .signed, .bits = Ir.native_pointer_bits }, sema.ir.getType(instructions[@backingInt(value)].ty).?.integer);
             };
-            if (sema.ir.getType(sema.ir.getType(instruction.ty).?.array).? == .array) {
+            if (sema.ir.getType(sema.ir.getType(instruction.ty).?.array.child).? == .array) {
                 try std.testing.expect(instructions[@backingInt(slice.base)].op == .array_clone);
                 var mutated = false;
                 for (instructions[@backingInt(slice.base) + 1 .. @backingInt(slice.start.?)]) |between| {

@@ -133,7 +133,7 @@ const Term = struct {
         never,
         link: *Term,
         known: Ir.TypeId,
-        array: *Term,
+        array: struct { child: *Term, mutable: bool = false },
         range: *Term,
         reference: struct { child: *Term, mutable: bool },
         function: Function,
@@ -1124,6 +1124,91 @@ fn testGenericRangePrintQuery(allocator: std.mem.Allocator) !void {
 test "generic range type printing queries remain readonly under OOM" {
     try testGenericRangePrintQuery(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGenericRangePrintQuery, .{});
+}
+
+fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "array-capabilities.nov",
+        \\let id:(x:`T)->@TypeOf(x)=x
+        \\let mutableArray:(x:[]mut `T)->[]mut `T=x
+        \\let readonlyArray:(x:[]`T)->[]`T=x
+        \\let nested:(x:[]mut []`T)->@TypeOf(x)=x
+        \\let same:(x:`T,y:`T)->`T=x
+        \\let first:(x:[]mut `T)->`T=x[0]
+        \\let sliced:(x:[]mut `T)->@TypeOf(x)=x[..]
+        \\let contains:(x:[]mut `T,y:`T)->bool=y in x
+        \\let minimum:(x:[]mut `T)->`T=@min(x)
+        \\let literal:(x:`T)->[]`T=[x]
+        \\let mutableLiteral:(x:`T)->[]mut `T=[x]
+        \\let signature:(x:[]mut int,y:[]int)->@TypeOf(x)=x
+    );
+    defer module.deinit();
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try BodyChecker.defaultIntegerType(&ir);
+    const boolean = try ir.internType(.boolean);
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const mutable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const nested = try ir.internType(.{ .array = .{ .child = readonly, .mutable = true } });
+    const readonly_function = try ir.internType(.{ .function = .{ .params = &.{readonly}, .result = readonly } });
+    const mutable_function = try ir.internType(.{ .function = .{ .params = &.{mutable}, .result = mutable } });
+    try std.testing.expect(readonly != mutable);
+    const count = module.declarations.items.len;
+    for ([_]struct { name: []const u8, argument: Ir.TypeId, second: ?Ir.TypeId = null, result: ?Ir.TypeId }{
+        .{ .name = "id", .argument = readonly, .result = readonly },
+        .{ .name = "id", .argument = mutable, .result = mutable },
+        .{ .name = "id", .argument = nested, .result = nested },
+        .{ .name = "id", .argument = mutable_function, .result = mutable_function },
+        .{ .name = "mutableArray", .argument = mutable, .result = mutable },
+        .{ .name = "mutableArray", .argument = readonly, .result = null },
+        .{ .name = "readonlyArray", .argument = readonly, .result = readonly },
+        .{ .name = "readonlyArray", .argument = mutable, .result = null },
+        .{ .name = "nested", .argument = nested, .result = nested },
+        .{ .name = "same", .argument = mutable, .second = mutable, .result = mutable },
+        .{ .name = "same", .argument = mutable, .second = readonly, .result = null },
+        .{ .name = "same", .argument = readonly_function, .second = mutable_function, .result = null },
+        .{ .name = "first", .argument = mutable, .result = integer },
+        .{ .name = "sliced", .argument = mutable, .result = mutable },
+        .{ .name = "contains", .argument = mutable, .second = integer, .result = boolean },
+        .{ .name = "minimum", .argument = mutable, .result = integer },
+        .{ .name = "literal", .argument = integer, .result = readonly },
+        .{ .name = "mutableLiteral", .argument = integer, .result = null },
+    }) |case| {
+        const ref: Ref = .{ .module = &module, .id = module.lookup(case.name).? };
+        const arguments = [_]Argument{
+            .{ .ty = case.argument, .span = ref.span() },
+            .{ .ty = case.second, .span = ref.span() },
+        };
+        const args = arguments[0..if (case.second != null) @as(usize, 2) else 1];
+        try std.testing.expectEqual(case.result, try probeResult(&module, &ir, ref, args, ref.span()));
+        try std.testing.expectEqual(case.result, try probeDefaultResult(&module, &ir, ref, args, ref.span()));
+    }
+    const signature_ref: Ref = .{ .module = &module, .id = module.lookup("signature").? };
+    const signature = (try queryFunction(&module, &ir, signature_ref, signature_ref.span())).?;
+    const function = ir.getType(signature).?.function;
+    try std.testing.expectEqualSlices(Ir.TypeId, &.{ mutable, readonly }, function.params);
+    try std.testing.expectEqual(mutable, function.result);
+    const id_ref: Ref = .{ .module = &module, .id = module.lookup("id").? };
+    for ([_]Ir.TypeId{ readonly, mutable }) |ty| {
+        const exact_arguments = [_]Argument{.{ .ty = ty, .span = id_ref.span() }};
+        const bindings = (try infer(&module, &ir, id_ref, &exact_arguments, null, id_ref.span())).?;
+        defer allocator.free(bindings);
+        try std.testing.expectEqual(@as(usize, 1), bindings.len);
+        try std.testing.expectEqual(ty, bindings[0].ty);
+        const expected = try ir.internType(.{ .function = .{ .params = &.{ty}, .result = ty } });
+        try std.testing.expectEqual(@as(?Ir.TypeId, expected), try inferClosure(&module, &ir, id_ref, expected, id_ref.span()));
+        const arguments = [_]Argument{.{ .ty = null, .span = id_ref.span(), .default_type = ty }};
+        try std.testing.expectEqual(@as(?Ir.TypeId, null), try probeResult(&module, &ir, id_ref, &arguments, id_ref.span()));
+        try std.testing.expectEqual(@as(?Ir.TypeId, ty), try probeDefaultResult(&module, &ir, id_ref, &arguments, id_ref.span()));
+    }
+    try std.testing.expectEqual(count, module.declarations.items.len);
+    try std.testing.expectEqual(@as(usize, 0), module.diagnostics.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+}
+
+test "array capabilities generic signatures and readonly TypeOf probes under OOM" {
+    try testArrayCapabilityQueries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayCapabilityQueries, .{});
 }
 
 fn testTypeOfProbe(allocator: std.mem.Allocator) !void {
@@ -2720,7 +2805,7 @@ const Solver = struct {
                 }
                 const value = if (projection.indexing) blk: {
                     const base = root(projection.base).value;
-                    if (base == .array) break :blk base.array;
+                    if (base == .array) break :blk base.array.child;
                     if (base == .known and self.ir.getType(base.known).? == .string)
                         break :blk try self.fromType(try self.ir.internType(.rune), projection.span, 0);
                     try self.fail(.expression_type_mismatch, projection.span, null);
@@ -2868,7 +2953,8 @@ const Solver = struct {
                 for (params) |param| if (occurs(result, param, 0)) break :blk false;
                 break :blk true;
             },
-            .array, .range => |child| returnOnlyVariable(child, params, depth + 1),
+            .array => |array| returnOnlyVariable(array.child, params, depth + 1),
+            .range => |child| returnOnlyVariable(child, params, depth + 1),
             .reference => |reference| returnOnlyVariable(reference.child, params, depth + 1),
             .function => |function| blk: {
                 for (function.params) |param| if (returnOnlyVariable(param, params, depth + 1)) break :blk true;
@@ -3165,7 +3251,8 @@ const Solver = struct {
             .known => |ty| if (self.ir.getType(ty).? != .float) {
                 value.value = .unknown;
             },
-            .array, .range => |element| self.retainFloatDefaults(element, depth + 1),
+            .array => |array| self.retainFloatDefaults(array.child, depth + 1),
+            .range => |element| self.retainFloatDefaults(element, depth + 1),
             .reference => |reference| self.retainFloatDefaults(reference.child, depth + 1),
             .structural => |s| for (s.fields) |member| {
                 self.retainFloatDefaults(member, depth + 1);
@@ -3190,8 +3277,10 @@ const Solver = struct {
                 if (self.float_defaults_only) self.retainFloatDefaults(fallback, depth + 1);
                 t.value = .{ .link = fallback };
             },
-            .array => |element| switch (self.ir.getType(ty).?) {
-                .array => |fallback| try self.defaultTerm(element, fallback, depth + 1),
+            .array => |array| switch (self.ir.getType(ty).?) {
+                .array => |fallback| if (array.mutable == fallback.mutable) {
+                    try self.defaultTerm(array.child, fallback.child, depth + 1);
+                },
                 else => {},
             },
             .range => |element| switch (self.ir.getType(ty).?) {
@@ -3272,7 +3361,8 @@ const Solver = struct {
             .unknown, .never => false,
             .link => unreachable,
             .known => true,
-            .array, .range => |element| resolved(element, depth + 1),
+            .array => |array| resolved(array.child, depth + 1),
+            .range => |element| resolved(element, depth + 1),
             .reference => |reference| resolved(reference.child, depth + 1),
             .function => |f| blk: {
                 for (f.params) |param| if (!resolved(param, depth + 1)) break :blk false;
@@ -3328,7 +3418,7 @@ const Solver = struct {
             return self.term(.unknown, span);
         }
         return switch (self.ir.getType(ty).?) {
-            .array => |element| self.term(.{ .array = try self.fromType(element, span, depth + 1) }, span),
+            .array => |array| self.term(.{ .array = .{ .child = try self.fromType(array.child, span, depth + 1), .mutable = array.mutable } }, span),
             .range => |element| self.term(.{ .range = try self.fromType(element, span, depth + 1) }, span),
             .reference => |reference| self.term(.{ .reference = .{ .child = try self.fromType(reference.child, span, depth + 1), .mutable = reference.mutable } }, span),
             .function => |f| blk: {
@@ -3360,7 +3450,8 @@ const Solver = struct {
         const r = root(in);
         if (t == r or depth >= max_depth) return true;
         return switch (r.value) {
-            .array, .range => |element| occurs(t, element, depth + 1),
+            .array => |array| occurs(t, array.child, depth + 1),
+            .range => |element| occurs(t, element, depth + 1),
             .reference => |reference| occurs(t, reference.child, depth + 1),
             .function => |f| blk: {
                 for (f.params) |p| if (occurs(t, p, depth + 1)) break :blk true;
@@ -3413,7 +3504,9 @@ const Solver = struct {
         }
         if (std.meta.activeTag(x.value) == std.meta.activeTag(y.value)) switch (x.value) {
             .known => |ty| if (ty == y.value.known) return,
-            .array => |element| return self.unify(element, y.value.array, span, depth + 1),
+            .array => |array| {
+                if (array.mutable == y.value.array.mutable) return self.unify(array.child, y.value.array.child, span, depth + 1);
+            },
             .range => |element| return self.unify(element, y.value.range, span, depth + 1),
             .reference => |reference| {
                 if (reference.mutable == y.value.reference.mutable) return self.unify(reference.child, y.value.reference.child, span, depth + 1);
@@ -3545,11 +3638,8 @@ const Solver = struct {
             .range => if (ast.nodes.items(.data)[node].lhs == 0 and ast.tokens.items(.tag)[ast.nodes.items(.main_token)[node]] == .period_period)
                 return self.term(.{ .range = try self.typeNode(frame, ast.nodes.items(.data)[node].rhs, depth + 1) }, span),
             .array_type => {
-                if (ast.nodes.items(.data)[node].lhs != 0) {
-                    try self.fail(.unsupported_type, span, null);
-                    return self.term(.unknown, span);
-                }
-                return self.term(.{ .array = try self.typeNode(frame, ast.nodes.items(.data)[node].rhs, depth + 1) }, span);
+                const data = ast.nodes.items(.data)[node];
+                return self.term(.{ .array = .{ .child = try self.typeNode(frame, data.rhs, depth + 1), .mutable = data.lhs != 0 } }, span);
             },
             .ref_type => {
                 const data = ast.nodes.items(.data)[node];
@@ -3970,7 +4060,8 @@ const Solver = struct {
 
     fn iterationElement(self: *Solver, value: *Term, span: Module.Span) Ir.BuildError!*Term {
         return switch (root(value).value) {
-            .array, .range => |element| element,
+            .array => |array| array.child,
+            .range => |element| element,
             .known => |ty| if (self.ir.getType(ty).? == .string)
                 self.fromType(try self.ir.internType(.rune), span, 0)
             else
@@ -4554,11 +4645,13 @@ const Solver = struct {
             .in => {
                 const reverse = needsOperandContext(ast, data.lhs);
                 const element = try self.term(.unknown, span);
-                const array = try self.term(.{ .array = element }, span);
+                const array = try self.term(.{ .array = .{ .child = element } }, span);
                 if (reverse) {
                     const rhs = try self.expressionExpected(frame, data.rhs, array, depth + 1);
                     if (root(rhs).value == .never) return rhs;
-                    try self.unify(array, rhs, span, 0);
+                    if (root(rhs).value == .array) {
+                        try self.unify(element, root(rhs).value.array.child, span, 0);
+                    } else try self.unify(array, rhs, span, 0);
                 }
                 const lhs = try self.expressionExpected(frame, data.lhs, element, depth + 1);
                 if (root(lhs).value == .never) return lhs;
@@ -4566,7 +4659,9 @@ const Solver = struct {
                 if (!reverse) {
                     const rhs = try self.expressionExpected(frame, data.rhs, array, depth + 1);
                     if (root(rhs).value == .never) return rhs;
-                    try self.unify(array, rhs, span, 0);
+                    if (root(rhs).value == .array) {
+                        try self.unify(element, root(rhs).value.array.child, span, 0);
+                    } else try self.unify(array, rhs, span, 0);
                 }
                 if (self.querying) try self.query_operations.append(self.allocator, .{ .tag = .in, .operand = element, .span = span, .module = module, .node = node });
                 return self.fromType(try self.ir.internType(.boolean), span, 0);
@@ -4599,7 +4694,7 @@ const Solver = struct {
                         return element;
                     }
                 };
-                try self.unify(base, try self.term(.{ .array = element }, span), span, 0);
+                try self.unify(base, try self.term(.{ .array = .{ .child = element, .mutable = known.value == .array and known.value.array.mutable } }, span), span, 0);
                 return element;
             },
             .slice => {
@@ -4775,7 +4870,7 @@ const Solver = struct {
             },
             .array_init, .array_init_comma, .array_init_two, .array_init_two_comma => {
                 const context = if (expected) |want| root(want) else null;
-                const element = if (context != null and context.?.value == .array) context.?.value.array else try self.term(.unknown, span);
+                const element = if (context != null and context.?.value == .array) context.?.value.array.child else try self.term(.unknown, span);
                 const buf = [_]Ast.Node.Index{ data.lhs, data.rhs };
                 const elements = switch (ast.nodes.items(.tag)[node]) {
                     .array_init, .array_init_comma => ast.extra_data[data.lhs..data.rhs],
@@ -4803,7 +4898,7 @@ const Solver = struct {
                     if (root(value).value == .never) return value;
                     try self.unify(element, value, span, 0);
                 }
-                return self.term(.{ .array = element }, span);
+                return self.term(.{ .array = .{ .child = element } }, span);
             },
             .block, .block_two, .block_newline, .block_two_newline => {
                 const scope = frame.locals.items.len;
@@ -4947,10 +5042,12 @@ const Solver = struct {
                     }
                     const element = expected orelse try self.term(.unknown, span);
                     if (call.ast.args.len == 1) {
-                        const array = try self.term(.{ .array = element }, span);
+                        const array = try self.term(.{ .array = .{ .child = element } }, span);
                         const operand = try self.expressionExpected(frame, call.ast.args[0], array, depth + 1);
                         if (root(operand).value == .never) return operand;
-                        try self.unify(array, operand, span, 0);
+                        if (root(operand).value == .array) {
+                            try self.unify(element, root(operand).value.array.child, span, 0);
+                        } else try self.unify(array, operand, span, 0);
                     } else {
                         // A typed sibling supplies shorthand context, but every
                         // operand still unifies with the same exact result T.
@@ -5017,7 +5114,7 @@ const Solver = struct {
                         return self.term(.unknown, span);
                     }
                     const string = try self.ir.internType(.string);
-                    const bytes = try self.ir.internType(.{ .array = try self.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } }) });
+                    const bytes = try self.ir.internType(.{ .array = .{ .child = try self.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } }) } });
                     const to_bytes = std.mem.eql(u8, callee_name, "@stringToBytes");
                     const operand = try self.fromType(if (to_bytes) string else bytes, span, 0);
                     const value = try self.expressionExpected(frame, call.ast.args[0], operand, depth + 1);
@@ -5131,13 +5228,13 @@ const Solver = struct {
                 }
                 break :blk try self.ir.internType(.{ .reference = .{ .child = child, .mutable = reference.mutable } });
             },
-            .array => |element| blk: {
-                const ty = (try self.materialize(element, depth + 1)) orelse break :blk null;
+            .array => |array| blk: {
+                const ty = (try self.materialize(array.child, depth + 1)) orelse break :blk null;
                 if (!Ir.isArrayElement(self.ir.getType(ty).?)) {
                     try self.fail(.unsupported_type, self.call_span, t.span);
                     break :blk null;
                 }
-                break :blk try self.ir.internType(.{ .array = ty });
+                break :blk try self.ir.internType(.{ .array = .{ .child = ty, .mutable = array.mutable } });
             },
             .range => |element| blk: {
                 const ty = (try self.materialize(element, depth + 1)) orelse break :blk null;

@@ -194,7 +194,7 @@ fn testArraySliceEvaluation(allocator: std.mem.Allocator) !void {
     var ir = Ir.init(allocator);
     defer ir.deinit();
     const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const nested = [_]Data{ .{ .scalar = .{ .string = "managed" } }, .{ .function = @fromBackingInt(7) } };
     const payload: Data = .{ .aggregate = &nested };
     const elements = [_]Data{ .{ .scalar = .{ .signed_integer = 1 } }, payload, .{ .tagged = .{ .index = 2, .payload = &payload } } };
@@ -509,7 +509,7 @@ test "global structural equality membership evaluates known aggregates directly"
     const boolean = try ir.internType(.boolean);
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = integer });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
     const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
     try ir.setRecordFields(record, &.{.{ .name = "items", .ty = array, .span = span }});
     const tagged = try ir.internType(.{ .record = .{ .identity = 1, .tagged = true, .fields = &.{} } });
@@ -525,7 +525,7 @@ test "global structural equality membership evaluates known aggregates directly"
         .{ .ty = tagged, .value = some, .other = none },
         .{ .ty = tagged, .value = none, .other = some },
     }) |case| {
-        const container = try ir.internType(.{ .array = case.ty });
+        const container = try ir.internType(.{ .array = .{ .child = case.ty } });
         const instructions = [_]Ir.Instruction{
             .{ .ty = case.ty, .span = span, .op = undefined },
             .{ .ty = container, .span = span, .op = undefined },
@@ -557,7 +557,7 @@ test "global structural float equality uses IEEE NaN and signed zero semantics" 
     const boolean = try ir.internType(.boolean);
     for ([_]u16{ 32, 64 }) |bits| {
         const float = try ir.internType(.{ .float = bits });
-        const array = try ir.internType(.{ .array = float });
+        const array = try ir.internType(.{ .array = .{ .child = float } });
         var values = [_]Data{ undefined, undefined, undefined };
         const instructions = [_]Ir.Instruction{
             .{ .ty = array, .span = .{ .start = 0, .end = 0 }, .op = undefined },
@@ -1153,7 +1153,7 @@ const Evaluator = struct {
             .array_contains => |contains| blk: {
                 const ty = self.instructions[@backingInt(contains.value)].ty;
                 const array_type = self.ir.getType(self.instructions[@backingInt(contains.array)].ty).?;
-                if (array_type != .array or array_type.array != ty or !self.ir.hasValueEquality(ty)) return error.InvalidData;
+                if (array_type != .array or array_type.array.child != ty or !self.ir.hasValueEquality(ty)) return error.InvalidData;
                 const array = self.get(contains.array);
                 if (array != .aggregate) return error.InvalidData;
                 for (array.aggregate) |item| {
@@ -1230,11 +1230,11 @@ const Evaluator = struct {
         }
         const ty = self.ir.getType(id) orelse return error.InvalidData;
         switch (ty) {
-            .array => |child| {
+            .array => |array| {
                 if (lhs != .aggregate or rhs != .aggregate) return error.InvalidData;
                 if (lhs.aggregate.len != rhs.aggregate.len) return false;
                 for (lhs.aggregate, rhs.aggregate) |a, b| {
-                    if (!try self.dataEqual(child, a, b)) return false;
+                    if (!try self.dataEqual(array.child, a, b)) return false;
                 }
                 return true;
             },

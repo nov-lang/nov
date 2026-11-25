@@ -299,11 +299,10 @@ fn resolveDepth(module: *Module, ir: *Ir, node: Ast.Node.Index, depth: usize, al
         return try ir.internType(.{ .range = element });
     }
     if (ast.nodes.items(.tag)[node] == .array_type) {
-        if (ast.nodes.items(.data)[node].lhs != 0) return diagnose(module, node, .unsupported_type);
         const element = (try resolveDepth(module, ir, ast.nodes.items(.data)[node].rhs, depth + 1, aliases, env)) orelse return null;
         if (ir.getType(element).? == .reference) return diagnose(module, node, .borrow_escape);
         if (!Ir.isArrayElement(ir.getType(element).?)) return diagnose(module, node, .unsupported_type);
-        return try ir.internType(.{ .array = element });
+        return try ir.internType(.{ .array = .{ .child = element, .mutable = ast.nodes.items(.data)[node].lhs != 0 } });
     }
     if (ast.fullCall(node)) |call| {
         if (isTypeOf(ast, call)) {
@@ -1010,7 +1009,7 @@ test "source range types resolve canonical integer children and reject values" {
         const ty = (try resolve(&module, &ir, testTypeNode(&module, "a"))).?;
         try std.testing.expectEqual(.integer, std.meta.activeTag(ir.getType(ir.getType(ty).?.range).?));
         const array = (try resolve(&module, &ir, testTypeNode(&module, "b"))).?;
-        try std.testing.expectEqual(ty, ir.getType(array).?.array);
+        try std.testing.expectEqual(ty, ir.getType(array).?.array.child);
         try std.testing.expect(!module.hasErrors());
         try ir.verify();
     }
@@ -1376,7 +1375,7 @@ fn testTypeOfExpressions(allocator: std.mem.Allocator) !void {
         const ty = try resolve(&module, &ir, testTypeNode(&module, name));
         errdefer std.debug.print("TypeOf expression {s}: {any}\n", .{ name, module.diagnostics.items });
         try std.testing.expect(ty != null);
-        const expected = if (std.mem.eql(u8, name, "b")) try BodyChecker.defaultFloatType(&ir) else if (std.mem.eql(u8, name, "d") or std.mem.eql(u8, name, "e") or std.mem.eql(u8, name, "n") or std.mem.eql(u8, name, "o")) try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = 8 } }) else if (std.mem.eql(u8, name, "f")) try ir.internType(.string) else if (std.mem.eql(u8, name, "j")) try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = 16 } }) else if (std.mem.eql(u8, name, "k")) try ir.internType(.{ .array = try BodyChecker.defaultFloatType(&ir) }) else if (std.mem.eql(u8, name, "l")) try ir.internType(.void) else if (std.mem.eql(u8, name, "m")) ty.? else try BodyChecker.defaultIntegerType(&ir);
+        const expected = if (std.mem.eql(u8, name, "b")) try BodyChecker.defaultFloatType(&ir) else if (std.mem.eql(u8, name, "d") or std.mem.eql(u8, name, "e") or std.mem.eql(u8, name, "n") or std.mem.eql(u8, name, "o")) try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = 8 } }) else if (std.mem.eql(u8, name, "f")) try ir.internType(.string) else if (std.mem.eql(u8, name, "j")) try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = 16 } }) else if (std.mem.eql(u8, name, "k")) try ir.internType(.{ .array = .{ .child = try BodyChecker.defaultFloatType(&ir) } }) else if (std.mem.eql(u8, name, "l")) try ir.internType(.void) else if (std.mem.eql(u8, name, "m")) ty.? else try BodyChecker.defaultIntegerType(&ir);
         try std.testing.expectEqual(expected, ty.?);
     }
     try std.testing.expectEqual(declarations, module.declarations.items.len);
@@ -1894,7 +1893,7 @@ fn testLocalReferenceTypes(allocator: std.mem.Allocator) !void {
     const signature = (try resolve(&module, &ir, testTypeNode(&module, "signature"))).?;
     try std.testing.expectEqualSlices(Ir.TypeId, &.{ writable, writable }, ir.getType(signature).?.function.params);
     const callbacks = (try resolve(&module, &ir, testTypeNode(&module, "callbacks"))).?;
-    try std.testing.expect(ir.getType(ir.getType(callbacks).?.array).? == .function);
+    try std.testing.expect(ir.getType(ir.getType(callbacks).?.array.child).? == .function);
     const indirect = (try resolveInScopeWithValuesReadOnly(&module, &ir, testTypeNode(&module, "indirect"), null, null, &.{}, &.{.{ .name = "query", .ty = readonly }})).?;
     try std.testing.expectEqual(readonly, ir.getType(indirect).?.function.params[0]);
     try std.testing.expectEqual(@as(usize, 0), module.diagnostics.items.len);
