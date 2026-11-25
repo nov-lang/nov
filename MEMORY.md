@@ -1,8 +1,25 @@
 # Memory and value semantics implementation plan
 
-This records the approved direction, not the compiler's current behavior.
-Arrays currently have implicit recursive-copy semantics; the shared-array and
-capability model below still needs implementation.
+This records the approved direction; only incremental pieces are implemented.
+Arrays currently have implicit recursive-copy semantics; the shared-array runtime
+and full capability/alias-safety model below still need implementation.
+
+## Incremental implementation progress
+
+- Array capability parser/AST and canonical type metadata distinguish `[]T` and
+  `[]mut T`; this is not full runtime capability enforcement or shared storage.
+- `@clone(value)` is implemented separately from the shared-array migration:
+  exactly one ordinary operand, recursive array/struct/active-union detachment,
+  shared immutable string bytes and closure environments, and void forwarding.
+- Expected annotations may select a fresh clone's top-level array capability;
+  nested child types remain invariant. Reference rejection is approved below.
+- `tests/clone.nov` and `zig build test-cli-clone` cover default/debug/release,
+  formatting, semantic checks, C emission, rejection cases, single evaluation,
+  effect-free type queries, nested aggregates and shared mutable closure state.
+- Ordinary runtime assignments, arguments, returns, captures, defaults and
+  aggregate construction still retain existing implicit recursive copying.
+  Shared array objects, removal of those copies and alias-aware borrow checking
+  are not delivered by this clone step.
 
 ## Approved value semantics
 
@@ -86,7 +103,7 @@ a = [99]
 
 ## Explicit recursive cloning
 
-Add `@clone(value)`:
+`@clone(value)` (implemented as an incremental step):
 
 - Arrays get independent storage, recursively cloning their elements.
 - Structs and unions recursively clone fields or the active payload.
@@ -95,9 +112,15 @@ Add `@clone(value)`:
 - Functions and closures retain their existing identity and shared environment;
   arbitrary captured state is not recursively duplicated.
 
-The goal is applicability across value types. Reference handling still needs a
-precise rule: cloning must not turn a borrow into ownership, extend its lifetime,
-or duplicate exclusive mutable access. Do not invent that rule during coding.
+Approved reference rule: reject reference operands with `unsupported_borrow`.
+Use `@clone(p.*)` to clone the borrowed ordinary value explicitly. Apply this
+rule in generic callbacks and unevaluated `@TypeOf` queries too. Cloning must not
+turn a borrow into ownership, extend its lifetime, or duplicate exclusive mutable
+access. Void operands are evaluated once and forwarded as void.
+
+An expected `[]mut T` or `[]T` annotation may select the fresh top-level array
+clone's capability. Nested child types remain invariant; cloning is not a
+recursive capability conversion.
 
 Remove implicit recursive array copies from assignment, argument passing,
 returns, captures, defaults, and aggregate construction. Audit existing last-use
@@ -149,7 +172,8 @@ clear cases and document the guidance without making semantics size-dependent.
    generic compatibility, type printing, and diagnostics.
 2. Introduce shared array objects; update IR, C emission, GC tracing, globals,
    indexing, concatenation, append, and clear.
-3. Implement `@clone` and remove implicit recursive copying.
+3. Implement `@clone` (incremental builtin delivered); remove implicit recursive
+   copying only with the shared-array runtime migration (not yet delivered).
 4. Extend borrow checking across shared-array aliases and function boundaries.
    Do not ship shared mutation without the corresponding safety checks.
 5. Migrate stdlib, examples, tests, and documentation, including large

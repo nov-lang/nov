@@ -4061,6 +4061,7 @@ TODO
 ### Functions
 - `@import(path: str)`: Import a nov file. See [Visibility](#Visibility) for which declarations gets imported.
 - `@len(value) -> uint`: Array element count, string Unicode scalar count, or finite bounded integer range cardinality. Evaluates the operand once; range count overflow panics in every mode (a known global-initializer overflow is a compile error). No record-field protocol or synthetic `.len` property. See [Range](#range).
+- `@clone(value)`: Recursively detach arrays, struct fields and active union payloads; strings and closure environments stay shared. See [Explicit cloning](#explicit-cloning).
 - `@default(T) -> T`: Construct the exact type's builtin/declared default or call its explicit nominal `@[default]` factory. Not general zeroing; see [Default values](#default-values) for unsupported types, visibility and global-initializer restrictions.
 - `@TypeOf(expression)`: Implemented unevaluated compile-time query of an expression's canonical type; see [Type Queries](#type-queries). The operand is typechecked, not executed; the result is not a runtime type value.
 - `@stringToBytes(text: str) -> []u8`: Copy exact UTF-8 bytes, including NUL, into an independent mutable array. Allocation failure panics normally.
@@ -4084,12 +4085,43 @@ TODO
 - `@swap(a: any, b: @Typeof(a))`
 - `@unreachable()`: TODO
 - atomic stuff
-- `@memcpy()` or `@dupe()`/`@clone()`?
+- `@memcpy()` or `@dupe()`? (proposed)
 - math func? prob no, put them in std.math
 <!-- - `@fieldParentRef()` similar to `@fieldParentPtr()` from zig, useful for C-style OOP -->
 - `@call()`: TODO
 - `@volatile_load()`: TODO
 - `@volatile_store()`: TODO
+
+### Explicit cloning
+
+`@clone(value)` accepts exactly one ordinary value and evaluates it exactly once.
+Arrays receive independent storage recursively, including arrays nested in
+struct fields and active union payloads. Scalars, enums and ranges keep their
+values; strings share immutable bytes, and functions/closures keep the same
+identity and shared captured environment. A void operand is evaluated and
+forwarded as void. Cloning a closure does not snapshot its mutable captures.
+
+```nov
+let source: []int = [1, 2]
+let mut detached: []mut int = @clone(source)
+detached[0] = 9
+@assert(source == [1, 2])
+let readonly: []int = @clone(detached)
+```
+
+A fresh top-level array clone can take `[]mut T` or `[]T` from its expected
+annotation. Nested child types stay invariant: cloning `[][]int` cannot produce
+`[][]mut int`, nor does cloning `[][]mut int` produce `[][]int`.
+References are rejected with `unsupported_borrow`, including in generic
+callbacks and unevaluated type queries. Use `@clone(p.*)` to clone the borrowed
+value explicitly; cloning does not extend a borrow or duplicate exclusive access.
+`@TypeOf(@clone(expression))` validates the operand without running its effects.
+
+This is an incremental builtin step, **not** the shared-array migration:
+ordinary runtime assignment and argument passing still use existing implicit
+recursive-copy semantics. Array capability syntax/metadata and explicit cloning
+do not imply shared-array objects or alias-aware borrowing have been delivered.
+See [`tests/clone.nov`](tests/clone.nov) and `zig build test-cli-clone`.
 
 ### Minimum and maximum
 

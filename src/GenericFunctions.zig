@@ -1314,7 +1314,7 @@ pub fn queryExpressionInScope(module: *Module, ir: *Ir, node: Ast.Node.Index, bi
         const declaration = if (value.global) |id| module.getDeclaration(id) else null;
         // A published specialization is not the type of its generic template.
         // Keep resolving that name through callTarget with fresh variables.
-        if (declaration) |decl| if (decl.is_generic_function) continue;
+        if (declaration) |decl| if (decl.is_generic_function or decl.function_template != null) continue;
         try frame.locals.append(solver.allocator, .{ .name = value.name, .term = try solver.fromType(value.ty, span, 0), .global = value.global, .template = value.template, .mutable = if (declaration) |decl| module.source.ast.decl(decl.node).ast.is_mutable else value.mutable });
     }
     for (captures) |capture| try frame.locals.append(solver.allocator, .{ .name = capture.name, .term = try solver.fromType(capture.ty, span, 0), .template = capture.template, .mutable = capture.mutable });
@@ -2521,6 +2521,155 @@ test "default builtin readonly custom metadata and deferred constraints roll bac
     }
 }
 
+fn testCloneLowering(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "clone-inference.nov",
+        \\let copy:(x:`T)->`T=@clone(x)
+        \\let inferred:(x:`T)->`U=@clone(x)
+        \\let fresh:(xs:[]`T)->[]mut `T=@clone(xs)
+        \\let frozen:(xs:[]mut `T)->[]`T=@clone(xs)
+        \\let apply:(f:(`T)->`U,x:`T)->`U=f(x)
+        \\let S=struct{items:[][]int,}
+        \\let U=union{none,some:S,}
+        \\let main:()={let a=copy([[1]])
+        \\let b:[]mut int=fresh([1])
+        \\let c=frozen(b)
+        \\let d=inferred(S.[items=a])
+        \\let e=copy(U.some[d])
+        \\let f:(int)->int=copy((x){x})
+        \\let g=apply((x){@clone(x)},true)
+        \\let h:(int)->int=copy
+        \\let mut counter=0
+        \\let closure=(){counter+=1}
+        \\let shared=copy(closure)
+        \\shared()
+        \\@clone({})
+        \\let p=&a
+        \\let detached=copy(@clone(p.*))
+        \\let q:@TypeOf(@clone(detached))=[]
+        \\@println(a,b,c,d,e,f(1),g,h(1),counter,q,copy("text"))}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("clone inference: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+}
+
+fn testCloneLocalCallQuery(allocator: std.mem.Allocator) !void {
+    var comp = Compilation.init(allocator);
+    defer comp.deinit();
+    const root = try comp.addSource("/app/clone-local-call-query.nov",
+        \\let cloneValue:(value:`T)->`T=@clone(value)
+        \\let f:(p:&`T)->`T=@clone(p)
+        \\let Record=struct{items:[]int,}
+        \\let warmup:()={let r=cloneValue(Record.[items=[1]])
+        \\@println(r)}
+        \\@[test]
+        \\let query:()={let mut calls=0
+        \\let produce=()->[]int{calls+=1
+        \\[calls]}
+        \\let value:@TypeOf(@clone(produce()))=[7]
+        \\let generic:@TypeOf(cloneValue(produce()))=[8]
+        \\let mut n=0
+        \\let signature_only:@TypeOf(f(&n))=1
+        \\@assert(calls==0)
+        \\@println(generic,signature_only)}
+    );
+    comp.root = root;
+    const module = comp.getModule(root).?;
+    module.tests_enabled = true;
+    try comp.prepareSemantics();
+    var result = try Lowering.lowerCompilation(&comp);
+    defer result.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("clone local call query: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.ir.functions.items.len != 0);
+    try std.testing.expect(result.lowering_complete);
+    var copies: usize = 0;
+    for (module.declarations.items) |decl| if (decl.function_template) |template| {
+        try std.testing.expect(template != module.lookup("f").?);
+        if (template == module.lookup("cloneValue").?) copies += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), copies);
+    try result.ir.verify();
+}
+
+test "clone builtin owning local call TypeOf signature purity and OOM" {
+    try testCloneLocalCallQuery(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCloneLocalCallQuery, .{});
+}
+
+test "clone builtin owning frontend generic results callbacks and OOM" {
+    try testCloneLowering(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCloneLowering, .{});
+}
+
+test "clone builtin readonly exact values fresh capabilities and OOM" {
+    for ([_][:0]const u8{
+        "let expected:void\nlet query=@clone({})",
+        "let expected:u8\nlet query=@clone(@as(u8,1))",
+        "let expected:bool\nlet query=@clone(true)",
+        "let expected:str\nlet query=@clone(\"text\")",
+        "let expected:[][]int\nlet query=@clone([[1]])",
+        "let S=struct{items:[][]int,}\nlet expected:S\nlet query=@clone(S.[items=[[1]]])",
+        "let U=union{none,some:[]int,}\nlet expected:U\nlet query=@clone(U.some[[1]])",
+        "let f:(int)->int=unresolved_body\nlet expected:(int)->int\nlet query=@clone(f)",
+        "let expected:(int)->int\nlet query=@as((int)->int,@clone((x){x}))",
+        "let copy:(x:`T)->`U=@clone(x)\nlet expected:[]int\nlet query=copy([1])",
+        "let fresh:(x:[]`T)->[]mut `T=@clone(x)\nlet expected:[]mut int\nlet query=fresh([1])",
+        "let freeze:(x:[]mut `T)->[]`T=@clone(x)\nlet input:[]mut int\nlet expected:[]int\nlet query=freeze(input)",
+        "let input:[]int\nlet expected:[]mut int\nlet query=@as([]mut int,@clone(input))",
+        "let input:[]mut int\nlet expected:[]int\nlet query=@as([]int,@clone(input))",
+        "let expected:[]mut u8\nlet query=@as([]mut u8,@clone([]))",
+        "let expected:[]int\nlet query={let input=[1]\nlet p=&input\n@clone(p.*)}",
+        "let touch:()->[]int=unresolved_body\nlet expected:[]int\nlet query=@as(@TypeOf(@clone(touch())),[])",
+        "let expected:(int)->int\nlet query={let mut n=0\n@clone((x:int){n+=x\nn})}",
+        "let apply:(f:(`T)->`U,x:`T)->`U=f(x)\nlet expected:[]int\nlet query=apply((x){@clone(x)},[1])",
+        "let copy:(x:`T)->`U=@clone(x)\nlet expected:u8\nlet query=@as(u8,copy(1))",
+        "let make:(x:`T)->[]`T=[x]\nlet expected:[]mut u8\nlet query=@as([]mut u8,@clone(make(1)))",
+    }) |source| {
+        testDefaultTypeQuery(std.testing.allocator, source, true) catch |err| {
+            std.debug.print("clone query: {s}\n", .{source});
+            return err;
+        };
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testDefaultTypeQuery, .{ source, true });
+    }
+}
+
+fn testCloneQueryError(allocator: std.mem.Allocator, source: [:0]const u8, diagnostic: Module.Diagnostic.Tag) !void {
+    var module = try Module.init(allocator, "clone-query-error.nov", source);
+    defer module.deinit();
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const count = module.declarations.items.len;
+    const query = module.source.ast.decl(module.getDeclaration(module.lookup("query").?).?.node).ast.init_node;
+    try std.testing.expectEqual(@as(?Ir.TypeId, null), try queryExpression(&module, &ir, query, &.{}, &.{}, &.{}));
+    try std.testing.expect(module.hasErrors());
+    try std.testing.expectEqual(diagnostic, module.diagnostics.items[0].tag);
+    try std.testing.expectEqual(count, module.declarations.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ir.constants.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+    try std.testing.expectEqual(@as(usize, 0), module.expression_query_depth);
+}
+
+test "clone builtin readonly reference rejection exact children arity and OOM" {
+    for ([_]struct { source: [:0]const u8, diagnostic: Module.Diagnostic.Tag }{
+        .{ .source = "let query=@clone()", .diagnostic = .argument_count_mismatch },
+        .{ .source = "let query=@clone(missing,missing)", .diagnostic = .argument_count_mismatch },
+        .{ .source = "let query=@as(@TypeOf(@clone()),0)", .diagnostic = .argument_count_mismatch },
+        .{ .source = "let x=1\nlet query={let p=&x\n@clone(p)}", .diagnostic = .unsupported_borrow },
+        .{ .source = "let copy:(x:`T)->`T=@clone(x)\nlet x=1\nlet query=copy(&x)", .diagnostic = .unsupported_borrow },
+        .{ .source = "let apply:(f:(`T)->`U,x:`T)->`U=f(x)\nlet query={let mut n=1\napply((x){@clone(x)},&n)}", .diagnostic = .unsupported_borrow },
+        .{ .source = "let input:[][]int\nlet query=@as([]mut []mut int,@clone(input))", .diagnostic = .generic_function_conflict },
+    }) |case| {
+        try testCloneQueryError(std.testing.allocator, case.source, case.diagnostic);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCloneQueryError, .{ case.source, case.diagnostic });
+    }
+}
+
 fn testMinMaxQuery(allocator: std.mem.Allocator, source: [:0]const u8, valid: bool) !void {
     try testDefaultTypeQuery(allocator, source, valid);
 }
@@ -2748,6 +2897,7 @@ const Solver = struct {
     query_matches: std.ArrayList(struct { module: *Module, node: Ast.Node.Index, subjects: []const *Term }) = .empty,
     length_operands: std.ArrayList(*Term) = .empty,
     slices: std.ArrayList(struct { base: *Term, span: Module.Span }) = .empty,
+    clones: std.ArrayList(struct { operand: *Term, result: *Term, span: Module.Span }) = .empty,
     query_statements: std.ArrayList(struct { operand: *Term, span: Module.Span }) = .empty,
     query_places: std.ArrayList(struct { operand: *Term, kind: enum { array, record, mutable_reference, borrow_array, clear_array }, span: Module.Span }) = .empty,
     analysis: ?*const Sema = null,
@@ -2760,6 +2910,22 @@ const Solver = struct {
     float_defaults_only: bool = false,
 
     const Operation = struct { tag: Ast.Node.Tag, lhs: *Term, rhs: ?*Term, result: *Term, span: Module.Span, module: *Module, node: Ast.Node.Index };
+
+    fn constrainClone(self: *Solver, input: *Term, output: *Term, span: Module.Span) Ir.BuildError!bool {
+        const operand = root(input);
+        const result = root(output);
+        if (operand.value == .unknown and result.value == .unknown) return false;
+        if (operand.value == .reference or (operand.value == .unknown and result.value == .reference)) {
+            try self.fail(.unsupported_borrow, span, null);
+        } else if (operand.value == .array and result.value == .array) {
+            // Only the fresh outer array may change capability. Nested element
+            // types, including their capabilities, stay exact.
+            try self.unify(operand.value.array.child, result.value.array.child, span, 0);
+        } else {
+            try self.unify(input, output, span, 0);
+        }
+        return true;
+    }
 
     // Connect signatures before inspecting operations that need concrete operand
     // types. In particular, callback-first arguments must see later siblings.
@@ -2783,6 +2949,16 @@ const Solver = struct {
         var progress = true;
         while (progress and !self.failed) {
             progress = try self.resolveOperations();
+            var clone_index: usize = 0;
+            while (clone_index < self.clones.items.len and !self.failed) {
+                const clone = self.clones.items[clone_index];
+                if (!try self.constrainClone(clone.operand, clone.result, clone.span)) {
+                    clone_index += 1;
+                    continue;
+                }
+                _ = self.clones.swapRemove(clone_index);
+                progress = true;
+            }
             var slice_index: usize = 0;
             while (slice_index < self.slices.items.len and !self.failed) {
                 const slice = self.slices.items[slice_index];
@@ -5074,6 +5250,28 @@ const Solver = struct {
                     // too, not only during readonly TypeOf queries.
                     try self.ordered_types.append(self.allocator, .{ .operand = element, .module = module, .node = node });
                     return element;
+                }
+                if (ast.nodes.items(.tag)[call.ast.fn_expr] == .builtin_literal and std.mem.eql(u8, callee_name, "@clone")) {
+                    if (call.ast.args.len != 1) {
+                        try self.fail(.argument_count_mismatch, span, null);
+                        return self.term(.unknown, span);
+                    }
+                    const argument = call.ast.args[0];
+                    // Contextualize literals and callbacks, but do not constrain
+                    // an existing array's capability to the fresh result's.
+                    const literal_array = switch (ast.nodes.items(.tag)[argument]) {
+                        .array_init, .array_init_comma, .array_init_two, .array_init_two_comma => true,
+                        else => false,
+                    };
+                    const context = if (literal_array or needsOperandContext(ast, argument) or
+                        (expected != null and root(expected.?).value != .array)) expected else null;
+                    const operand = try self.expressionExpected(frame, argument, context, depth + 1);
+                    if (root(operand).value == .never) return operand;
+                    const result = expected orelse try self.term(.unknown, span);
+                    const operand_span = module.tokenSpan(ast.firstToken(argument));
+                    if (!try self.constrainClone(operand, result, operand_span))
+                        try self.clones.append(self.allocator, .{ .operand = operand, .result = result, .span = operand_span });
+                    return result;
                 }
                 if (ast.nodes.items(.tag)[call.ast.fn_expr] == .builtin_literal and std.mem.eql(u8, callee_name, "@default")) {
                     if (call.ast.args.len != 1) {

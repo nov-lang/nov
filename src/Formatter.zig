@@ -260,7 +260,7 @@ fn checkSupported(ast: Ast) !void {
             },
             .builtin_literal => {
                 const name = ast.tokenSlice(main);
-                if (!std.mem.eql(u8, name, "@print") and !std.mem.eql(u8, name, "@println") and !std.mem.eql(u8, name, "@as") and !std.mem.eql(u8, name, "@panic") and !std.mem.eql(u8, name, "@assert") and !std.mem.eql(u8, name, "@This") and !std.mem.eql(u8, name, "@TypeOf") and !std.mem.eql(u8, name, "@len") and !std.mem.eql(u8, name, "@clear") and !std.mem.eql(u8, name, "@stringToBytes") and !std.mem.eql(u8, name, "@stringFromBytes") and !std.mem.eql(u8, name, "@import") and !std.mem.eql(u8, name, "@default") and !std.mem.eql(u8, name, "@min") and !std.mem.eql(u8, name, "@max"))
+                if (!std.mem.eql(u8, name, "@print") and !std.mem.eql(u8, name, "@println") and !std.mem.eql(u8, name, "@as") and !std.mem.eql(u8, name, "@panic") and !std.mem.eql(u8, name, "@assert") and !std.mem.eql(u8, name, "@This") and !std.mem.eql(u8, name, "@TypeOf") and !std.mem.eql(u8, name, "@len") and !std.mem.eql(u8, name, "@clear") and !std.mem.eql(u8, name, "@clone") and !std.mem.eql(u8, name, "@stringToBytes") and !std.mem.eql(u8, name, "@stringFromBytes") and !std.mem.eql(u8, name, "@import") and !std.mem.eql(u8, name, "@default") and !std.mem.eql(u8, name, "@min") and !std.mem.eql(u8, name, "@max"))
                     return error.UnsupportedSyntax;
             },
             .@"break" => if (data.lhs != 0) return error.UnsupportedSyntax,
@@ -1660,6 +1660,11 @@ fn testExecutableAllocationFailures(allocator: std.mem.Allocator) !void {
 
 test "executable formatting survives allocation failures" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExecutableAllocationFailures, .{});
+}
+
+test "clone builtin formats operands queries and trailing arguments" {
+    try expectFormatted("let copy=@clone([1,2])\nlet query:@TypeOf(@clone(p.*))=[]\nlet fresh:[]mut int=@clone(items)", "let copy = @clone([1, 2])\nlet query: @TypeOf(@clone(p.*)) = []\nlet fresh: []mut int = @clone(items)\n");
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchFormatAllocationFailures, .{"let copy=@clone(\n; independent snapshot\nitems,\n)"});
 }
 
 test "scalar arrays render types literals indexing length and direct stores" {

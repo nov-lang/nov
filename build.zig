@@ -249,6 +249,9 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     const range_type_tests = b.step("test-cli-range-types", "Run source range type, printing and standard-library conversion CLI tests");
     addArrayValueHelperCliTests(b, exe, range_type_tests, "range-types.nov", @embedFile("tests/range-types.nov"), "..u8\n0..10\n-10..=20\n1..5\nValues: [1, 2, 3, 4]\n", "PASS range_types_aliases_fields_and_callbacks\nPASS range_printing_and_nested_values\nPASS empty_descending_and_inclusive_ranges\nPASS integer_widths_and_extreme_bounds\nPASS evaluation_snapshots_queries_and_independent_outputs\n5 passed; 0 failed; 5 total\n");
     test_step.dependOn(range_type_tests);
+    const clone_tests = b.step("test-cli-clone", "Run recursive clone builtin CLI tests");
+    addCloneCliTests(b, exe, clone_tests);
+    test_step.dependOn(clone_tests);
     const default_tests = b.step("test-cli-defaults", "Run default values, constructors and generic take CLI tests");
     addDefaultCliTests(b, exe, default_tests);
     test_step.dependOn(default_tests);
@@ -1489,6 +1492,55 @@ fn addClosureCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *s
         run.expectStdOutEqual("");
         run.expectStdErrMatch(case.diagnostic);
         test_step.dependOn(&run.step);
+    }
+}
+
+fn addCloneCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    addArrayValueHelperCliTests(b, exe, test_step, "clone.nov", @embedFile("tests/clone.nov"), "Source: [1, 2]\nClone: [9, 2]\n", "PASS ordinary_values_and_defaults\nPASS recursive_arrays_and_top_level_capabilities\nPASS structs_and_union_payloads_detach_recursively\nPASS cloned_closures_share_mutable_environment\nPASS operands_evaluate_once_and_void_is_forwarded\nPASS type_queries_are_effect_free\nPASS generic_callbacks_and_explicit_dereference\n7 passed; 0 failed; 7 total\n");
+    const emit = b.addRunArtifact(exe);
+    emit.addArgs(&.{ "emit-c", "tests/clone.nov", "--lib-dir", "lib" });
+    emit.setCwd(b.path("."));
+    emit.expectExitCode(0);
+    emit.expectStdErrEqual("");
+    _ = emit.captureStdOut(.{});
+    test_step.dependOn(&emit.step);
+
+    const fixtures = b.addWriteFiles();
+    const library = fixtures.addCopyDirectory(b.path("lib"), "lib", .{});
+    for ([_]struct { source: []const u8, diagnostic: []const u8 }{
+        .{ .source = "let main:()={@clone()}", .diagnostic = "argument count does not match" },
+        .{ .source = "let main:()={@clone(1,2)}", .diagnostic = "argument count does not match" },
+        .{ .source = "let main:()={let x:@TypeOf(@clone())=1\n}", .diagnostic = "argument count does not match" },
+        .{ .source = "let main:()={let x:@TypeOf(@clone(1,2))=1\n}", .diagnostic = "argument count does not match" },
+        .{ .source = "let main:()={let n=1\nlet p=&n\nlet bad=@clone(p)\n}", .diagnostic = "local references require" },
+        .{ .source = "let main:()={let mut n=1\nlet p=&n\nlet bad=@clone(p)\n}", .diagnostic = "local references require" },
+        .{ .source = "let main:()={let mut n=1\nlet bad=@clone(&n)\n}", .diagnostic = "local references require" },
+        .{ .source = "let main:()={let mut n=1\nlet p=&n\nlet bad:@TypeOf(@clone(p))=1\n}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&int)->int=@clone(p)\nlet main:()={}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&mut int)->int=@clone(p)\nlet main:()={}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&int)->@TypeOf(@clone(p))=1\nlet main:()={}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&mut int)->@TypeOf(@clone(p))=1\nlet main:()={}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&`T)->`T=@clone(p)\nlet main:()={let n=1\nlet bad=f(&n)\n}", .diagnostic = "local references require" },
+        .{ .source = "let f:(p:&`T)->`U=@clone(p)\nlet main:()={let n=1\nlet bad:@TypeOf(f(&n))=1\n}", .diagnostic = "local references require" },
+        .{ .source = "let std=@import(\"std\")\nlet main:()={let bad=std.array.map([1],(item){@clone(&item)})\n}", .diagnostic = "local references require" },
+        .{ .source = "let std=@import(\"std\")\nlet main:()={let bad:@TypeOf(std.array.map([1],(item){@clone(&item)}))=[1]\n}", .diagnostic = "local references require" },
+        .{ .source = "let main:()={let source:[][]int=[[1]]\nlet bad:[][]mut int=@clone(source)\n}", .diagnostic = "expression does not match the expected type" },
+        .{ .source = "let main:()={let source:[][]mut int=[[1]]\nlet bad:[][]int=@clone(source)\n}", .diagnostic = "expression does not match the expected type" },
+        .{ .source = "let main:()={let bad=@clone(int)\n}", .diagnostic = "error:" },
+    }, 0..) |case, i| {
+        const path = b.fmt("bad-clone-{d}.nov", .{i});
+        _ = fixtures.add(path, case.source);
+        for ([_]bool{ false, true }) |emit_c| {
+            const reject = b.addRunArtifact(exe);
+            reject.setCwd(fixtures.getDirectory());
+            reject.addArgs(if (emit_c) &.{ "emit-c", path } else &.{ "check", "--semantic", path });
+            reject.addArg("--lib-dir");
+            reject.addDirectoryArg(library);
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch(case.diagnostic);
+            test_step.dependOn(&reject.step);
+        }
     }
 }
 

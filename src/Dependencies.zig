@@ -158,7 +158,8 @@ fn scanInitializer(self: *Dependencies, module: *Module, id: Module.DeclId, work
                     try module.diagnostics.append(self.allocator, .{ .tag = .unsupported_global_initializer, .span = span });
                     entry.state = .failed;
                 } else if (ast.nodes.items(.tag)[call.ast.fn_expr] == .builtin_literal and
-                    (std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@len") or
+                    (std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@clone") or
+                        std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@len") or
                         std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@min") or
                         std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@max")))
                 {
@@ -314,6 +315,26 @@ test "array slice dependencies retain base and optional bounds under OOM" {
         "let items=[1]\nlet mut bound:int=0\nlet value=items[..bound]",
     }) |invalid_source| {
         var invalid = try Module.init(std.testing.allocator, "array-slice-dependencies-invalid.nov", invalid_source);
+        defer invalid.deinit();
+        var rejected = try analyze(&invalid);
+        defer rejected.deinit();
+        try std.testing.expect(invalid.hasErrors());
+    }
+}
+
+test "value_clone dependencies retain eager operands and cycles under OOM" {
+    const source = "let copy=@clone(items)\nlet items=[1,2]";
+    var module = try Module.init(std.testing.allocator, "clone-dependencies.nov", source);
+    defer module.deinit();
+    var result = try analyze(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    const edges = result.getEdges(module.lookup("copy").?).?;
+    try std.testing.expectEqual(@as(usize, 1), edges.len);
+    try std.testing.expectEqual(module.lookup("items").?, edges[0].target);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testAllocationFailures, .{source});
+    for ([_][]const u8{ "let copy=@clone(copy)", "let copy=@clone(items)\nlet mut items=[1]" }) |invalid_source| {
+        var invalid = try Module.init(std.testing.allocator, "clone-dependencies-invalid.nov", invalid_source);
         defer invalid.deinit();
         var rejected = try analyze(&invalid);
         defer rejected.deinit();

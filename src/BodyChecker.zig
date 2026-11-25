@@ -3419,6 +3419,31 @@ const Context = struct {
         if (self.module.diagnostics.items.len == start) _ = try self.fail(.unsupported_body_expression, node, null);
     }
 
+    fn isClone(self: *Context, node: Ast.Node.Index) bool {
+        const ast = &self.module.source.ast;
+        return ast.nodes.items(.tag)[node] == .builtin_literal and
+            std.mem.eql(u8, ast.tokenSlice(ast.firstToken(node)), "@clone");
+    }
+
+    fn cloneExpression(self: *Context, node: Ast.Node.Index, call: Ast.full.Call, expected: ?Known, depth: usize) Error!?Ir.TypeId {
+        if (call.ast.args.len != 1) return self.fail(.argument_count_mismatch, node, null);
+        const argument = call.ast.args[0];
+        const hint = (try self.probe(argument, depth + 1)) orelse expected;
+        if (hint) |known| if (self.ir.getType(known.ty).? == .reference) return self.fail(.unsupported_borrow, argument, null);
+        const source = (try self.expression(argument, hint, depth + 1)) orelse return null;
+        if (self.terminated) return if (expected) |want| want.ty else source;
+        if (self.ir.getType(source).? == .reference) return self.fail(.unsupported_borrow, argument, null);
+        var result = source;
+        if (expected) |want| {
+            const from = self.ir.getType(source).?;
+            const to = self.ir.getType(want.ty).?;
+            if (from == .array and to == .array and from.array.child == to.array.child) result = want.ty;
+        }
+        if (try self.fit(result, expected, node) == null) return null;
+        if (self.emitter) |emitter| try emitter.record(node, result, self.irSpan(node), .{ .value_clone = try emitter.value(argument) });
+        return result;
+    }
+
     fn isClear(self: *Context, node: Ast.Node.Index) bool {
         const ast = &self.module.source.ast;
         return ast.nodes.items(.tag)[node] == .builtin_literal and
@@ -3809,6 +3834,12 @@ const Context = struct {
                     break :blk if (try self.resolveType(call.ast.args[0])) |ty| .{ .ty = ty } else null;
                 }
                 if (self.extremum(call.ast.fn_expr) != null) break :blk try self.probeExtremum(call.ast.args, depth);
+                if (self.isClone(call.ast.fn_expr)) {
+                    if (call.ast.args.len != 1) break :blk null;
+                    const known = (try self.probe(call.ast.args[0], depth + 1)) orelse break :blk null;
+                    if (self.ir.getType(known.ty).? == .reference) break :blk null;
+                    break :blk known;
+                }
                 if (self.isClear(call.ast.fn_expr)) break :blk .{ .ty = try self.ir.internType(.void) };
                 if (self.isLen(call.ast.fn_expr)) {
                     if (call.ast.args.len != 1) break :blk null;
@@ -6002,6 +6033,7 @@ const Context = struct {
                     }
                     return self.fit(unit, expected, node);
                 }
+                if (self.isClone(call.ast.fn_expr)) return self.cloneExpression(node, call, expected, depth);
                 if (self.extremum(call.ast.fn_expr)) |maximum| return self.extremumExpression(node, call, maximum, expected, depth);
                 if (self.isClear(call.ast.fn_expr)) {
                     if (call.ast.args.len != 1) return self.fail(.argument_count_mismatch, node, null);

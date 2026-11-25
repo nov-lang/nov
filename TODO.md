@@ -60,6 +60,21 @@ results. See `tests/array-fields.nov`.
 
 ## Current delivered status
 
+`@clone(value)` is delivered incrementally: exactly one ordinary operand,
+evaluated once, recursively detaching arrays, struct fields and active union
+payloads. Scalars/enums/ranges retain their values; strings share immutable bytes,
+and closures share their existing environment. Void is forwarded. References
+reject with `unsupported_borrow`; use `@clone(p.*)`, including in generic code.
+Unevaluated `@TypeOf` validates cloning without executing operand effects.
+Expected `[]mut T` / `[]T` annotations can select a fresh top-level array clone's
+capability, but nested child types are invariant. Coverage is in `tests/clone.nov`
+and `zig build test-cli-clone` (default/debug/release, formatting, semantic checks,
+C emission and rejection cases, including generic callbacks/type queries).
+This does **not** deliver shared-array runtime semantics: existing assignments,
+arguments, returns and aggregate construction still implicitly copy recursively.
+Shared objects, capability enforcement and alias-aware borrowing remain migration
+work described in `MEMORY.md`; parser/type metadata plus clone are partial steps.
+
 Lexical shadowing selects the nearest local/parameter/loop/match binding and
 restores outer user names on scope exit, including types and import namespaces.
 Initializers resolve before their new binding; same-block duplicates, duplicate

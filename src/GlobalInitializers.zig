@@ -73,6 +73,26 @@ test "extremum globals preserve scalar and array known data under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExtremumGlobalData, .{});
 }
 
+test "value_clone source free known data preserves scalar aggregate function and union values" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
+    const function = try ir.addFunction("identity", signature, .{ .start = 0, .end = 0 });
+    const choice = try ir.internType(.{ .record = .{ .identity = 0, .tagged = true, .fields = &.{} } });
+    try ir.setRecordFields(choice, &.{.{ .name = "some", .ty = array, .span = .{ .start = 0, .end = 0 } }});
+    const scalar: Data = .{ .scalar = .{ .signed_integer = 7 } };
+    const elements = [_]Data{scalar};
+    const aggregate: Data = .{ .aggregate = &elements };
+    const values = [_]Data{ scalar, aggregate, .{ .function = function }, .{ .tagged = .{ .index = 0, .payload = &aggregate } } };
+    const evaluator: Evaluator = .{ .allocator = std.testing.allocator, .ir = &ir, .globals = &.{}, .values = &values, .instructions = &.{} };
+    for (values, [_]Ir.TypeId{ integer, array, signature, choice }, 0..) |expected, ty, i| {
+        const actual = try evaluator.evaluate(.{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = .{ .value_clone = @fromBackingInt(@intCast(i)) } });
+        try std.testing.expectEqualDeep(expected, actual);
+    }
+}
+
 test "extremum global evaluator preserves NaN payloads and signed zero ties" {
     var ir = Ir.init(std.testing.allocator);
     defer ir.deinit();
@@ -992,7 +1012,7 @@ const Evaluator = struct {
                 return .{ .function = closure.function };
             },
             .global_slot => |id| return self.globals[@backingInt(id)] orelse error.InvalidData,
-            .local_load, .array_clone => |id| return self.get(id),
+            .local_load, .array_clone, .value_clone => |id| return self.get(id),
             .record_init, .array_literal => |ids| return self.aggregate(ids),
             .array_append => |append| {
                 const lhs = self.get(append.lhs);

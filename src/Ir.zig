@@ -98,6 +98,9 @@ pub const Operation = union(enum) {
     /// Eager recursive array backing copy, including record fields/elements.
     /// Immutable strings and closure environments remain shared.
     array_clone: ValueId,
+    /// Explicit clone: recursively detach arrays, sharing strings and closures.
+    /// Unlike implicit array_clone, this copy must never be elided.
+    value_clone: ValueId,
     /// Native unsigned count: string scalars, array elements, or finite range values.
     array_len: ValueId,
     /// Internal nonnegative signed cursor limit: array elements or string bytes.
@@ -980,7 +983,7 @@ fn environmentLayout(self: *const Ir, function: Function, body: Body, value: Val
             for (body.instructions) |instruction| if (instruction.op == .local_store and instruction.op.local_store.slot == value) return error.InvalidOperation;
             break :blk self.environmentLayout(function, body, source, @backingInt(value), depth + 1);
         },
-        .local_load => |source| self.environmentLayout(function, body, source, @backingInt(value), depth + 1),
+        .local_load, .value_clone => |source| self.environmentLayout(function, body, source, @backingInt(value), depth + 1),
         .capture_value => |index| if (index < function.captures.len) function.captures[index].environment_layout else error.InvalidOperation,
         else => error.InvalidOperation,
     };
@@ -1401,6 +1404,14 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 for (elements) |element| {
                     if (try operandType(body, element, i) != ty.array.child) return error.OperandTypeMismatch;
                 }
+            },
+            .value_clone => |value| {
+                const source = try operandType(body, value, i);
+                const source_ty = self.getType(source).?;
+                if (isCapability(body.instructions[@backingInt(value)]) or source_ty == .reference or ty == .reference) return error.InvalidOperation;
+                if (source != instruction.ty and
+                    !(source_ty == .array and ty == .array and source_ty.array.child == ty.array.child))
+                    return error.OperandTypeMismatch;
             },
             .array_clone => |value| {
                 if (!try self.needsArrayCopy(instruction.ty)) return error.InvalidOperation;
@@ -3073,6 +3084,53 @@ test "storable arrays bound recursive copy depth including every nested array ed
     try ir.verify();
     _ = try ir.internType(.{ .array = .{ .child = child } });
     try std.testing.expectError(error.RecordNestingLimit, ir.verify());
+}
+
+test "value_clone verifies capability changes only at the outer array and rejects references" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
+    const text = try ir.internType(.string);
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const mutable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const nested = try ir.internType(.{ .array = .{ .child = array } });
+    const nested_mutable = try ir.internType(.{ .array = .{ .child = mutable } });
+    const span: Span = .{ .start = 0, .end = 0 };
+    const ins = TestFunctions.instruction;
+    for ([_][2]TypeId{ .{ array, mutable }, .{ mutable, array }, .{ integer, integer }, .{ text, text } }) |pair| {
+        const sig = try ir.internType(.{ .function = .{ .params = &.{pair[0]}, .result = pair[1] } });
+        const f = try ir.addFunction("clone", sig, span);
+        try ir.setFunctionBody(f, &.{ ins(pair[0], .{ .parameter = 0 }), ins(pair[1], .{ .value_clone = @fromBackingInt(0) }) }, @fromBackingInt(1));
+        try ir.verify();
+        ir.clearFunctions();
+    }
+    for ([_][2]TypeId{ .{ array, integer }, .{ integer, text }, .{ nested, nested_mutable } }) |pair| {
+        const sig = try ir.internType(.{ .function = .{ .params = &.{pair[0]}, .result = pair[1] } });
+        const f = try ir.addFunction("badclone", sig, span);
+        try std.testing.expectError(error.OperandTypeMismatch, ir.setFunctionBody(f, &.{ ins(pair[0], .{ .parameter = 0 }), ins(pair[1], .{ .value_clone = @fromBackingInt(0) }) }, @fromBackingInt(1)));
+        ir.clearFunctions();
+    }
+    const unit = try ir.internType(.void);
+    const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = false } });
+    const sig = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
+    const f = try ir.addFunction("referenceclone", sig, span);
+    try std.testing.expectError(error.InvalidOperation, ir.setFunctionBody(f, &.{
+        ins(unit, .{ .reference_parameter = .{ .index = 0, .ty = reference } }),
+        ins(unit, .{ .value_clone = @fromBackingInt(0) }),
+    }, @fromBackingInt(1)));
+    ir.clearFunctions();
+    const raw_sig = try ir.internType(.{ .function = .{ .params = &.{array}, .result = unit } });
+    const raw = try ir.addFunction("rawclone", raw_sig, span);
+    for ([_]u32{ 2, 3 }) |operand| {
+        try std.testing.expectError(error.InvalidOperation, ir.setFunctionBody(raw, &.{
+            ins(array, .{ .parameter = 0 }),
+            ins(array, .{ .local_slot = @fromBackingInt(0) }),
+            ins(unit, .{ .borrow_reserve = @fromBackingInt(1) }),
+            ins(unit, .{ .borrow_start = .{ .reservation = @fromBackingInt(2), .index = null } }),
+            ins(unit, .{ .value_clone = @fromBackingInt(operand) }),
+        }, @fromBackingInt(4)));
+    }
 }
 
 test "scalar array types operations and owned operands are verified" {
