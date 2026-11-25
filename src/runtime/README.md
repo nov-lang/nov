@@ -51,6 +51,25 @@ Empty arrays, including NULL-backed arrays, require no memory access. The elemen
 descriptor must match the backing layout; clearing does not construct defaults,
 resize storage or change append's existing allocation behavior.
 
+## Shared array object foundation (not enabled in production)
+
+`shared_array.h` is a separately tested foundation for the pending migration.
+`nov_shared_array` is one word containing a managed header-base pointer; its stable
+header owns a traced backing pointer, length and capacity. Every fresh array,
+including empty arrays, gets its own header. Aliases observe element changes,
+append and clear; rebinding a handle does not change other handles.
+
+Extend currently allocates fresh backing and publishes it into the existing
+header after shallow copying both inputs; self-append is supported. Concat creates
+a new header and shallow-copies values, preserving nested handles. Clear retains
+capacity and zeros removed managed pointer slots. Roots protect input headers and
+new backing across every allocation. Element pointers must be reacquired after
+extend; this runtime does not replace static borrow checking.
+
+This foundation is not the representation emitted for Nov programs yet. The
+legacy descriptor-backed runtime remains active until C emission, alias-aware
+borrowing and removal of implicit copies are migrated together.
+
 ## Explicit clone memo
 
 On-demand `clone.h` supplies one memo per explicit `@clone`, shared across the

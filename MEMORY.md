@@ -44,6 +44,10 @@ and full capability/alias-safety model below still need implementation.
   `BorrowCheck.checkSharedArrays` proof uses these in both raw-loan and reference
   dataflow paths; it is not yet the production proof. Calls during live array
   loans remain conservatively rejected until call effects can be proven safe.
+- The standalone `runtime/shared_array.h` foundation implements one-word handles
+  to stable GC-managed headers, independently allocated empty identities, traced
+  backing, shared clear/extend and shallow concatenation. Forced-GC/OOM/overflow
+  tests cover its root discipline. It is not wired into production C emission yet.
 - Ordinary runtime assignments, arguments, returns, captures, defaults and
   aggregate construction still retain existing implicit recursive copying.
   Shared array objects, removal of those copies and alias-aware borrow checking
