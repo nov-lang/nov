@@ -4,16 +4,16 @@
 ; Optimizing these expensive recursive copies is high priority; this is not COW.
 
 let Batch: (T: type) -> type = struct {
-    items: []T,
+    items: []mut T,
 }
 
 let Leaf = struct {
-    values: []int,
+    values: []mut int,
 }
 
 let Tree = struct {
     leaf: Leaf,
-    records: []Leaf,
+    records: []mut Leaf,
 }
 
 let Payload = union {

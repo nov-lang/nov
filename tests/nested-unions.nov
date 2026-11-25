@@ -110,7 +110,7 @@ let propagation_preserves_each_family_layer: () = {
 
 @[test]
 let recursive_array_storage_is_independent: () = {
-    let mut source: [][]str = [["hel" + "lo"], []]
+    let mut source: []mut []str = [["hel" + "lo"], []]
     let original: Outer = .inner[.some[source]]
     let bound = original
     let mut assigned: Outer = .none[]
@@ -118,9 +118,10 @@ let recursive_array_storage_is_independent: () = {
     let returned = echo(original)
     let containers: []Outer = [original, .inner[.none[]], .none[]]
     source[0] = ["changed"]
-    let mut detached = words(returned)
-    let row = &detached[0]
-    row.*[0] = row.*[0] + "!"
+    let mut detached = @clone(words(returned))
+    let mut row = @clone(detached[0])
+    row[0] = row[0] + "!"
+    detached[0] = row
     @assert(words(original)[0][0] == "hello")
     @assert(words(bound)[0][0] == "hello")
     @assert(words(assigned)[0][0] == "hello")
@@ -131,8 +132,8 @@ let recursive_array_storage_is_independent: () = {
     let saved = wrapped
     source[0] = ["again"]
     let mut errors = match saved.unwrapOr(.ok[[]]) {
-        .ok[rows] => rows
-        .err[rows] => rows
+        .ok[rows] => @clone(rows)
+        .err[rows] => @clone(rows)
     }
     errors[0] = ["detached"]
     @assert(match wrapped.unwrapOr(.ok[[]]) {
@@ -148,7 +149,7 @@ let closure_snapshots_and_shared_cells: () = {
     let snapshot = () -> Outer { saved }
     let read = () -> Outer { current }
     let update = () {
-        let mut rows = words(current)
+        let mut rows = @clone(words(current))
         rows[0] = [rows[0][0] + "!"]
         current = .inner[.some[rows]]
     }
@@ -157,7 +158,7 @@ let closure_snapshots_and_shared_cells: () = {
     sameUpdate()
     @assert(words(read())[0][0] == "first!!")
     @assert(words(snapshot())[0][0] == "first")
-    let mut detached = words(snapshot())
+    let mut detached = @clone(words(snapshot()))
     detached[0] = ["changed"]
     @assert(words(snapshot())[0][0] == "first")
     current = .none[]

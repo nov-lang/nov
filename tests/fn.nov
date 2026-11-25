@@ -15,7 +15,7 @@ let main: () = {
 }
 
 let Row = struct {
-    values: []int,
+    values: []mut int,
 }
 
 @[test]
@@ -85,7 +85,7 @@ let noop_and_unevaluated_queries: () = {
 
 @[test]
 let compose_distinct_types_order_and_shared_state: () = {
-    let mut events: []int = []
+    let mut events: []mut int = []
     let label = (value: uint) -> str {
         events += [1]
         "value:{value}"
@@ -110,7 +110,7 @@ let compose_managed_results_and_unevaluated_queries: () = {
     let mut source = [1, 2]
     let snapshot = source
     let get = (ignored: uint) -> []int { snapshot }
-    let row = (values: []int) -> Row { Row.[ values ] }
+    let row = (values: []int) -> Row { Row.[ values = @clone(values) ] }
     let composed = std.fn.compose(row, get)
     source[0] = 9
     let mut first = composed(0)
@@ -189,7 +189,7 @@ let arithmetic_helpers_infer_types_and_follow_numeric_rules: () = {
     @assert(infinity > 1.0 and nan != nan)
     @assert(std.fn.add("hé", "llo") == "héllo")
     let mut source = [[1]]
-    let mut joined = std.fn.add(source, [[2]])
+    let mut joined = @clone(std.fn.add(@as([][]int, source), [[2]]))
     source[0] = [9]
     joined[1] = [8]
     @assert(source == [[9]] and joined == [[1], [8]])
@@ -292,7 +292,7 @@ let Output = struct {
 @[test]
 let operator_helpers_support_mixed_nominal_hooks: () = {
     let value = Operand.[ value = 12 ]
-    let mut result: []int = std.fn.add(value, 5)
+    let mut result: []mut int = @clone(std.fn.add(value, 5))
     result[0] = 99
     @assert(std.fn.add(value, 5) == [12, 5] and value.value == 12)
     @assert(std.fn.sub(value, 5) == 7 and std.fn.mul(2, value) == "2:12")
@@ -314,7 +314,7 @@ let operator_helpers_support_mixed_nominal_hooks: () = {
 
 @[test]
 let operator_callbacks_evaluate_once_left_to_right_and_queries_are_pure: () = {
-    let mut events: []int = []
+    let mut events: []mut int = []
     let left = () -> Operand {
         events += [1]
         Operand.[ value = 12 ]

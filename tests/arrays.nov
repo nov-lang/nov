@@ -5,7 +5,7 @@ let make: (n: int) -> []int = {
 }
 
 let combine: (first: []int, second: []int) -> []int = {
-    let mut result: []int = first
+    let mut result: []mut int = @clone(first)
     result[0] = 99
     @println(first[0], second[-1])
     result += second
@@ -13,8 +13,8 @@ let combine: (first: []int, second: []int) -> []int = {
 }
 
 let main: () -> void = {
-    let mut numbers: []int = [1, 2, 3]
-    let original: []int = numbers
+    let mut numbers: []mut int = [1, 2, 3]
+    let original: []int = @clone(numbers)
     numbers[-1] = 30
     numbers += numbers
     @println(original[-1], numbers[2], numbers[-1], @len(numbers))

@@ -3,7 +3,7 @@
 @[public]
 let Counter = struct {
     value: int,
-    samples: []int,
+    samples: []mut int,
 }
 
 @[public]

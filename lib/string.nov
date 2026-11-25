@@ -224,7 +224,7 @@ let split: (text: str, separator: str) -> []str = {
     loop _ in separator {
         width += 1
     }
-    let mut result: []str = []
+    let mut result: []mut str = []
     let mut start: int = 0
     loop _, index in text, @as(int, 0).. {
         if index < start {

@@ -13,7 +13,7 @@ let addition: () = {
 @[test]
 let array_copies: () = {
     let original: []uint = [2, 4, 6]
-    let mut copy: []uint = original
+    let mut copy: []mut uint = @clone(original)
     copy[0] = 99
     copy += [8]
     @assert(original[0] == 2, "copy mutation must not change the original")

@@ -18,7 +18,7 @@ let main: () = {
 @[test]
 let empty_singleton_and_left_fold_order: () = {
     let mut calls = 0
-    let mut trace: []int = []
+    let mut trace: []mut int = []
     let combine = (a: int, b: int) -> int {
         calls += 1
         trace += [a, b]
@@ -59,7 +59,7 @@ let exact_numeric_types_and_ieee_seed_preservation: () = {
 }
 
 let Row = struct {
-    values: [][]int,
+    values: []mut []int,
     @[public]
     @[operator(.equal)]
     let equal: (a: Row, b: Row) -> bool = @panic("reduce needs no equality")
@@ -78,7 +78,7 @@ let managed_results_are_recursively_independent: () = {
     @assert(selected.values == [[8], [2]] and other.values == [[1], [9]])
     @assert(present(reduce([[[1]], [[2]]], (a, b) { a + b })) == [[1], [2]])
     let unions: []std.Option([][]int) = [.some[[[4]]], .none[]]
-    let mut payload = present(present(reduce(unions, first)))
+    let mut payload = @clone(present(present(reduce(unions, first))))
     payload[0] = [6]
     @assert(present(unions[0]) == [[4]])
 }

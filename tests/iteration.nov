@@ -12,7 +12,7 @@ let Row = struct {
 }
 
 let main: () = {
-    let mut scores: []int = [2, 4, 6]
+    let mut scores: []mut int = [2, 4, 6]
     let original = scores
     loop &score in scores {
         score.* += 1
@@ -57,7 +57,7 @@ let copied_elements: () = {
 
 @[test]
 let writable_references: () = {
-    let mut numbers: []int = [1, 2]
+    let mut numbers: []mut int = [1, 2]
     let snapshot = numbers
     loop &number in numbers {
         number.* = number.* + 2
@@ -155,7 +155,7 @@ let exhaustion_and_breaks: () = {
         break letter
     } else { '\0' }
     @assert(scalar == '😀')
-    let mut numbers: []int = [1, 2, 3]
+    let mut numbers: []mut int = [1, 2, 3]
     loop &number in numbers {
         number.* += 10
         if number.* == 11 {

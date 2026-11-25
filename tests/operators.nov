@@ -87,7 +87,7 @@ let compound_local_field_element_and_reference_targets: () = {
 }
 
 let Bag = struct {
-    values: []int,
+    values: []mut int,
 
     @[operator(.add)]
     let add: (a: Bag, b: Bag) -> Bag = .[ values = a.values + b.values ]
@@ -189,7 +189,7 @@ let enum_union_and_contextual_literals: () = {
 
 @[test]
 let operand_evaluation_precedes_reversed_ordering: () = {
-    let mut seen: []int = []
+    let mut seen: []mut int = []
     let make = (value: int) -> Number {
         seen += [value]
         Number.[ value ]

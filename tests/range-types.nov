@@ -77,7 +77,7 @@ let evaluation_snapshots_queries_and_independent_outputs: () = {
     @assert(calls == 0 and @len(typeQuery) == 0)
     let bounds = next()..=next()
     @assert(calls == 2 and "{bounds}" == "1..=1" and calls == 2)
-    let mut first = std.range.toArray(bounds)
+    let mut first = @clone(std.range.toArray(bounds))
     let second = std.range.toArray(bounds)
     first[0] = 9
     @assert(first == [9] and second == [1])

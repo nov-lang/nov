@@ -67,7 +67,7 @@ let retained_fields: () -> []str = {
 @[test]
 let retained_managed_views_and_array_copies: () = {
     let original = retained_fields()
-    let mut copy = original
+    let mut copy = @clone(original)
     let snapshot = copy[0]
     copy[0] = "changed"
     copy += ["extra"]

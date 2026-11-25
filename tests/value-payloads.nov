@@ -113,7 +113,7 @@ let escaping_shared_cells_and_overwritten_owner: () = {
     let mut owner = counter()
     let copy = owner
     owner = .none[]
-    let mut pressure: [][]int = []
+    let mut pressure: []mut []int = []
     loop n in @as(int, 0)..256 {
         pressure += [[n, n + 1]]
     }
@@ -134,7 +134,7 @@ let escaping_shared_cells_and_overwritten_owner: () = {
 
 @[test]
 let creation_snapshots_and_later_copies: () = {
-    let mut values: []int = [2]
+    let mut values: []mut int = [2]
     let saved = values
     let first: Option(Callback) = .some[(n: int) -> int { saved[0] + n }]
     values[0] = 9

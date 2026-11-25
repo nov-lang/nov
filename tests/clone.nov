@@ -4,7 +4,7 @@
 let std = @import("std")
 
 let Record = struct {
-    rows: [][]int = [[1, 2], []],
+    rows: []mut []int = [[1, 2], []],
     label: str = "original",
 }
 let Payload = union {
@@ -12,7 +12,7 @@ let Payload = union {
     empty,
 }
 let Envelope = struct {
-    payloads: []Payload,
+    payloads: []mut Payload,
 }
 let Color = enum { red, blue }
 let cloneValue: (value: `T) -> `T = @clone(value)
@@ -21,7 +21,7 @@ let forwardVoid: (action: () -> void) = @clone(action())
 
 let main: () = {
     let source = [1, 2]
-    let mut copy: []mut int = @clone(source)
+    let mut copy: []mut int = @clone(source) ; type annotation is optional
     copy[0] = 9
     @println("Source:", source)
     @println("Clone:", copy)
@@ -47,8 +47,9 @@ let ordinary_values_and_defaults: () = {
 let recursive_arrays_and_top_level_capabilities: () = {
     let source: [][]int = [[1, 2], []]
     let mut copy: []mut []int = @clone(source)
-    let row = &copy[0]
-    row.*[0] = 9
+    let mut row = @clone(copy[0])
+    row[0] = 9
+    copy[0] = row
     @assert(source == [[1, 2], []] and copy == [[9, 2], []])
     copy += [[3]]
     @assert(@len(source) == 2 and @len(copy) == 3)
@@ -137,7 +138,7 @@ let type_queries_are_effect_free: () = {
 @[test]
 let generic_callbacks_and_explicit_dereference: () = {
     @assert(cloneValue(@as(u8, 7)) == @as(u8, 7))
-    let mut records = std.array.map([Record.[], Record.[]], cloneValue)
+    let mut records = @clone(std.array.map([Record.[], Record.[]], cloneValue))
     records[0] = Record.[ label = "changed" ]
     @assert(records[1].label == "original")
     let mut owner = Record.[]

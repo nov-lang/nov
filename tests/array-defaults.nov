@@ -1,13 +1,13 @@
 let std = @import("std")
 
 let Settings = struct {
-    bytes: []u8 = [],
-    labels: []str = ["first", "second"],
-    rows: [][]int = [[1, 2], [], [3]],
+    bytes: []mut u8 = [],
+    labels: []mut str = ["first", "second"],
+    rows: []mut []int = [[1, 2], [], [3]],
 }
 
 let Buffer: (Element: type) -> type = struct {
-    values: []Element = [],
+    values: []mut Element = [],
 }
 
 let main: () = {
@@ -28,7 +28,7 @@ let constructions_have_independent_arrays: () = {
     let second: Settings = .[]
     first.bytes += [1]
     first.labels[0] = "changed"
-    let mut row = first.rows[0]
+    let mut row = @clone(first.rows[0])
     row[0] = 9
     first.rows[0] = row
     @assert(@len(second.bytes) == 0 and second.labels[0] == "first")

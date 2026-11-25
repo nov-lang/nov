@@ -25,27 +25,27 @@ let Row = struct {
 let echo: (value: Option([]int)) -> Option([]int) = value
 
 let advance: (value: Option([]int)) -> Option([]int) = {
-    let mut items = value.!
+    let mut items = @clone(value.!)
     items[0] += 1
     .some[items]
 }
 
 let forward: (value: Result([]int, []str)) -> Result([]int, []str) = {
-    let mut items = value.!
+    let mut items = @clone(value.!)
     items[0] += 1
     .ok[items]
 }
 
 @[test]
 let binding_assignment_arguments_and_returns: () = {
-    let mut source: []int = [1, 2]
+    let mut source: []mut int = [1, 2]
     let wrapped: Option([]int) = .some[source]
     let bound = wrapped
     let mut assigned: Option([]int) = .none[]
     assigned = wrapped
     let returned = echo(wrapped)
     source[0] = 9
-    let mut detached = returned.unwrapOr([])
+    let mut detached = @clone(returned.unwrapOr([]))
     detached[0] = 8
     @assert(wrapped.unwrapOr([])[0] == 1)
     @assert(bound.unwrapOr([])[0] == 1)
@@ -67,8 +67,8 @@ let match_and_success_error_propagation: () = {
     @assert(good.unwrapOr([])[0] == 5)
     let propagated = forward(bad)
     let mut errors = match propagated {
-        .ok => @as([]str, [])
-        .err[items] => items
+        .ok => @as([]mut str, [])
+        .err[items] => @clone(items)
     }
     errors[0] = "changed"
     @assert(match bad {
@@ -83,18 +83,19 @@ let match_and_success_error_propagation: () = {
 
 @[test]
 let nested_strings_and_arrays_of_unions: () = {
-    let mut words: [][]str = [["hel" + "lo"], []]
+    let mut words: []mut []str = [["hel" + "lo"], []]
     let mut payload: Payload = .words[words]
     let saved = payload
     let items: []Payload = [payload, .numbers[[1, 2]], .none[]]
     words[0] = ["source"]
     let mut extracted = match payload {
-        .words[rows] => rows
-        .numbers => @as([][]str, [])
-        .none => @as([][]str, [])
+        .words[rows] => @clone(rows)
+        .numbers => @as([]mut []str, [])
+        .none => @as([]mut []str, [])
     }
-    let first = &extracted[0]
-    first.*[0] = first.*[0] + "!"
+    let mut first = @clone(extracted[0])
+    first[0] = first[0] + "!"
+    extracted[0] = first
     payload = .words[extracted]
     @assert("{saved}" == "Payload.words[[[hello], []]]")
     @assert("{payload}" == "Payload.words[[[hello!], []]]")
@@ -114,7 +115,7 @@ let closure_snapshots_and_shared_cells: () = {
     update()
     update()
     @assert(read() == 3)
-    let mut detached = snapshot().unwrapOr([])
+    let mut detached = @clone(snapshot().unwrapOr([]))
     detached[0] = 9
     @assert(snapshot().unwrapOr([])[0] == 1)
     @assert(read() == 3)
@@ -124,7 +125,7 @@ let closure_snapshots_and_shared_cells: () = {
         count
     }]]
     let copied = functions
-    let mut first = functions.unwrapOr([])
+    let mut first = @clone(functions.unwrapOr([]))
     let second = copied.unwrapOr([])
     @assert(first[0]() == 1 and second[0]() == 2 and count == 2)
     first[0] = () -> int { 99 }
@@ -143,10 +144,10 @@ let mapping_and_finding_arrays: () = {
     let result: Result([]int, []str) = good.map((value) { [value] })
     @assert(result.unwrapOr([])[0] == 4)
     @assert(bad.map((value) -> []int { @panic("error must skip array callback") }).isErr())
-    let mut rows: [][]int = [[1], [2, 3]]
+    let mut rows: []mut []int = [[1], [2, 3]]
     let found: Option([]int) = std.array.find(rows, (row) { @len(row) == 2 })
     rows[1] = [9]
-    let mut detached = found.unwrapOr([])
+    let mut detached = @clone(found.unwrapOr([]))
     detached[0] = 8
     @assert(found.unwrapOr([])[0] == 2)
     let missing = std.array.find(rows, (row) { @len(row) == 0 })
@@ -165,7 +166,7 @@ let inactive_payloads_and_storable_elements: () = {
     let colors: Option([]Color) = .some[[.red, .blue]]
     @assert(Color.blue in colors.unwrapOr([]))
     let records: Option([]Row) = .some[[Row.[ values = [2] ]]]
-    let mut rows = records.unwrapOr([])
+    let mut rows = @clone(records.unwrapOr([]))
     rows[0] = Row.[ values = [9] ]
     @assert(records.unwrapOr([])[0].values[0] == 2)
     let start: int = 1

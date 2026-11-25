@@ -34,7 +34,7 @@ let main: () = {
     }
 
     ; Editing a copied ranking does not change the published results.
-    let mut preview = ranked
+    let mut preview = @clone(ranked)
     preview[0] = 0
     @println("Preview: {preview}")
     @println("Published ranking: {ranked}")

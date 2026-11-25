@@ -9,7 +9,7 @@
 let add: (p: &mut int, amount: int) = { p.* += amount }
 let sum: (a: &int, b: &int) -> int = a.* + b.*
 let swap: (a: &mut `T, b: &mut `T) = {
-    let saved = a.*
+    let saved: `T = a.*
     a.* = b.*
     b.* = saved
 }
@@ -22,17 +22,17 @@ let recurse: (p: &mut int, count: int) = {
     }
 }
 let apply: (f: (&mut int, int), p: &mut int, amount: int) = f(p, amount)
-let total: (values: &[]int) -> int = {
+let total: (values: &[]mut int) -> int = {
     let mut result: int = 0
     loop value in values.* {
         result += value
     }
     result
 }
-let append: (values: &mut []str, value: str) = { values.* += [value] }
+let append: (values: &mut []mut str, value: str) = { values.* += [value] }
 let Record = struct {
     name: str,
-    values: []str,
+    values: []mut str,
 }
 let update: (record: &mut Record) = {
     record.*.name += "!"
@@ -49,7 +49,7 @@ let main: () = {
     add(&a, 2)
     swap(&a, &b)
     @println("Swapped:", a, b, "Sum:", sum(&a, &b))
-    let mut words: []str = ["hello"]
+    let mut words: []mut str = ["hello"]
     append(&words, "world")
     suffix(&words[0], "!")
     @println("Words:", words)
@@ -62,7 +62,7 @@ let mutation_readonly_and_direct_borrows: () = {
     let p = &a
     add(p, 2)
     @assert(sum(p, &fixed) == 7)
-    let mut values: []int = [1, 2, 3]
+    let mut values: []mut int = [1, 2, 3]
     add(&values[-1], 5)
     @assert(total(&values) == 11)
     loop &item in values {
@@ -104,7 +104,7 @@ let callbacks_closures_forwarding_recursion_and_pipes: () = {
 
 @[test]
 let managed_arrays_records_and_strings: () = {
-    let mut words: []str = ["old"]
+    let mut words: []mut str = ["old"]
     let saved = words
     append(&words, "tail")
     suffix(&words[0], "!")
@@ -115,7 +115,7 @@ let managed_arrays_records_and_strings: () = {
     update(&record)
     @assert(record.name == "record!" and @len(record.values) == 2)
     @assert(snapshot.name == "record" and @len(snapshot.values) == 1)
-    let mut other: []str = ["other"]
+    let mut other: []mut str = ["other"]
     swap(&words, &other)
     @assert(words[0] == "other" and other[0] == "old!")
 }
@@ -131,7 +131,7 @@ let argument_order_snapshots_actual_target: () = {
     })
     @assert(p.* == 10 and a == 6)
     let mut index: int = 0
-    let mut values: []int = [2, 20]
+    let mut values: []mut int = [2, 20]
     add(&values[index], {
         index = 1
         3
@@ -145,8 +145,8 @@ let argument_order_snapshots_actual_target: () = {
         "!"
     })
     @assert(text.* == "right" and left == "left!")
-    let mut first: []str = ["first"]
-    let mut second: []str = ["second"]
+    let mut first: []mut str = ["first"]
+    let mut second: []mut str = ["second"]
     let snapshot = first
     let mut items = &first
     append(items, {

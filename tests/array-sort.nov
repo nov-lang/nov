@@ -6,7 +6,7 @@ let std = @import("std")
 let Row = struct {
     key: int,
     name: str,
-    values: [][]int,
+    values: []mut []int,
 }
 
 let Color = enum {
@@ -126,17 +126,18 @@ let bool_integer_enum_union_and_range_elements: () = {
 
 @[test]
 let nested_arrays_and_records_copy_independently: () = {
-    let mut source: [][]int = [[3, 4], [1]]
-    let mut sorted = std.array.sort(source, (a: []int, b: []int) -> bool { @len(a) < @len(b) })
-    let inner = &sorted[0]
-    inner.*[0] = 9
+    let mut source: []mut []int = [[3, 4], [1]]
+    let mut sorted = @clone(std.array.sort(source, (a: []int, b: []int) -> bool { @len(a) < @len(b) }))
+    let mut inner = @clone(sorted[0])
+    inner[0] = 9
+    sorted[0] = inner
     @assert(source[1][0] == 1 and source[0][0] == 3)
     source[0] = [8]
     @assert(sorted[1][0] == 3 and @len(sorted[1]) == 2)
     let mut rows = [Row.[ key = 2, name = "two", values = [[2]] ], Row.[ key = 1, name = "one", values = [[1]] ]]
-    let mut result = std.array.sort(rows, by_key)
+    let mut result = @clone(std.array.sort(rows, by_key))
     let mut row = result[0]
-    let mut values = row.values[0]
+    let mut values = @clone(row.values[0])
     values[0] = 7
     row.values[0] = values
     result[0] = row
@@ -165,7 +166,7 @@ let function_elements_share_closure_captures: () = {
 
 @[test]
 let comparator_capture_and_comparison_order: () = {
-    let mut seen: []int = []
+    let mut seen: []mut int = []
     let mut calls: uint = 0
     let reverse = false
     let sorted = std.array.sort(@as([]int, [3, 1, 2]), (a: int, b: int) -> bool {
@@ -181,7 +182,7 @@ let comparator_capture_and_comparison_order: () = {
 @[test]
 let arguments_once_left_to_right_and_source_snapshot: () = {
     let mut events: int = 0
-    let mut source: []int = [3, 1, 2]
+    let mut source: []mut int = [3, 1, 2]
     let sorted = std.array.sort({
         events = events * 10 + 1
         source

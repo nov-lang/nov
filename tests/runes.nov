@@ -56,7 +56,7 @@ let copies_and_borrows: () = {
     view.* = letter
     @assert(value == letter)
     @assert(original == 'a')
-    let mut letters: []rune = ['a', letter]
+    let mut letters: []mut rune = ['a', letter]
     let snapshot = letters
     let whole = &letters
     whole.*[0] = '😀'

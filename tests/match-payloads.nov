@@ -59,7 +59,7 @@ let payload_arrays_keep_value_copy_semantics: () = {
     let original = [1, 2]
     let payload: std.Option([]int) = .some[original]
     let mut extracted = match payload {
-        .some[values] => values
+        .some[values] => @clone(values)
         .none => []
     }
     extracted[0] = 9

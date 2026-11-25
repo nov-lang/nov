@@ -78,12 +78,12 @@ let constructors_updates_and_nested_paths: () = {
 
 @[test]
 let union_field_arrays_copy_across_calls: () = {
-    let mut source: []int = [1, 2]
+    let mut source: []mut int = [1, 2]
     let mut report = Report.[ outcome = .ok[source] ]
     let saved = report
     let returned = reportEcho(report)
     source[0] = 90
-    let mut extracted = values(report)
+    let mut extracted = @clone(values(report))
     extracted[0] = 7
     report.outcome = .ok[extracted]
     extracted[0] = 99
@@ -105,14 +105,14 @@ let escaping_closures_aliases_and_snapshots: () = {
     let alias = saved.run
     let roots = [Box(Processor).[ value = echo(saved) ]]
     owner = make()
-    let mut pressure: [][]int = []
+    let mut pressure: []mut []int = []
     loop n in @as(int, 0)..256 {
         pressure += [[n, n + 1]]
     }
     @assert(@len(pressure) == 256 and alias(1) == 1)
     @assert(saved.run(2) == 3 and roots[0].value.run(3) == 6)
     @assert(counter().run(1) == 1)
-    let mut items: []int = [2]
+    let mut items: []mut int = [2]
     let snapshot = items
     let captured = Processor.[ run = (n: int) -> int {
         snapshot[0] + n

@@ -147,7 +147,7 @@ let hook_order_shortcircuit_snapshots_and_queries: () = {
     }
     @assert(result and items == [2])
 
-    let mut candidates: []Probe = []
+    let mut candidates: []mut Probe = []
     let clear = () -> bool {
         @clear(candidates)
         true

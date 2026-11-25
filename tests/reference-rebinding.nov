@@ -187,8 +187,8 @@ let readonly_targets: () = {
 @[test]
 let array_elements_different_owners: () = {
     loop flag in [false, true] {
-        let mut a: []int = [1, 2, 3]
-        let mut b: []int = [10, 20, 30]
+        let mut a: []mut int = [1, 2, 3]
+        let mut b: []mut int = [10, 20, 30]
         let mut index: int = -1
         let mut p = &a[index]
         index = 0

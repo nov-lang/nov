@@ -142,7 +142,7 @@ let Probe = struct {
 
 @[test]
 let eager_arguments_comparison_order_and_shared_cells: () = {
-    let mut events: []int = []
+    let mut events: []mut int = []
     let compare = (left: int, right: int) -> bool {
         events += [left, right]
         true
@@ -167,7 +167,7 @@ let eager_arguments_comparison_order_and_shared_cells: () = {
 
 @[test]
 let snapshots_and_typeof_queries_are_pure: () = {
-    let mut source: []Probe = []
+    let mut source: []mut Probe = []
     let mut calls: uint = 0
     let mutate = (left: int, right: int) -> bool {
         calls += 1

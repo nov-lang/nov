@@ -1,6 +1,5 @@
 ; nov test tests/array-capabilities.nov
-; Incremental metadata/weakening coverage, not shared-array alias semantics.
-; Literal inference and binding-based mutation enforcement are unchanged.
+; Capability/inference coverage; shared-array runtime migration is still pending.
 
 let read: (items: []int) -> int = items[0]
 let weaken: (items: []mut int) -> []int = items
@@ -30,6 +29,17 @@ let readonly_parameters_accept_explicit_writable_handles: () = {
     @assert(read(@clone(writable)) == 7)
     let readonly: []int = writable
     @assert(read(readonly) == 7 and @len(writable) == 2)
+    writable[0] = 9
+    writable += [10]
+    @assert(writable[0] == 9 and @len(writable) == 3)
+    let grow = (items: []mut int) -> uint {
+        items[0] += 1
+        items += [11]
+        @len(items)
+    }
+    @assert(grow(writable) == 4)
+    @clear(writable)
+    @assert(@len(writable) == 0)
 }
 
 @[test]
@@ -104,6 +114,15 @@ let direct_readonly_bindings_and_expressions: () = {
     @assert(read(@default([]int) + [2]) == 2)
     @assert(rebound == readonly and selected == readonly)
     @assert(reversed == readonly and block == readonly)
+    let mut inferred = [1, 2]
+    inferred[0] = 3
+    let snapshot = inferred
+    let mut independent = @clone(snapshot)
+    independent[0] = 9
+    @assert(snapshot[0] == 3 and independent[0] == 9)
+    let mut joined = inferred + snapshot
+    joined[0] = 7
+    @assert(@len(joined) == 4 and inferred[0] == 3)
 }
 
 @[test]

@@ -28,7 +28,7 @@ let flatten_one_layer_and_recursive_independence: () = {
     let identity = (value: `T) -> `T { value }
     let mut source = [[1], [2, 3]]
     let flattened = std.array.flatMap(source, identity)
-    let mut duplicated = std.array.flatMap(source, (row) { [row, row] })
+    let mut duplicated = @clone(std.array.flatMap(source, (row) { [row, row] }))
     source[0] = [9]
     @assert(flattened[0] == 1 and flattened[-1] == 3)
     @assert(duplicated[0][0] == 1 and duplicated[1][0] == 1)

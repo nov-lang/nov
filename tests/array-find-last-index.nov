@@ -10,7 +10,7 @@ let main: () = {
 
 @[test]
 let reverse_order_short_circuit_and_boundaries: () = {
-    let mut trace: []int = []
+    let mut trace: []mut int = []
     let predicate = (value: int) -> bool {
         trace += [value]
         value == 4
@@ -31,7 +31,7 @@ let reverse_order_short_circuit_and_boundaries: () = {
 }
 
 let Row = struct {
-    values: [][]int,
+    values: []mut []int,
     @[public]
     @[operator(.equal)]
     let equal: (a: Row, b: Row) -> bool = @panic("findLastIndex needs no equality")
@@ -43,7 +43,7 @@ let Row = struct {
 @[test]
 let managed_snapshot_and_callback_copies: () = {
     let mut source = [Row.[ values = [[1]] ], Row.[ values = [[2]] ]]
-    let mut seen: []int = []
+    let mut seen: []mut int = []
     let result = findLastIndex(source, (row) {
         seen += [row.values[0][0]]
         source = [Row.[ values = [[99]] ]]

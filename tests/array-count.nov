@@ -10,7 +10,7 @@ let main: () = {
 
 @[test]
 let source_order_empty_and_once_per_element: () = {
-    let mut trace: []int = []
+    let mut trace: []mut int = []
     let predicate = (value: int) -> bool {
         trace += [value]
         value % 2 == 0
@@ -24,7 +24,7 @@ let source_order_empty_and_once_per_element: () = {
 }
 
 let Row = struct {
-    values: [][]int,
+    values: []mut []int,
     @[public]
     @[operator(.equal)]
     let equal: (a: Row, b: Row) -> bool = @panic("count needs no equality")
@@ -36,7 +36,7 @@ let Row = struct {
 @[test]
 let managed_snapshot_and_callback_copies: () = {
     let mut source = [Row.[ values = [[1]] ], Row.[ values = [[2]] ]]
-    let mut seen: []int = []
+    let mut seen: []mut int = []
     let result = count(source, (row) {
         seen += [row.values[0][0]]
         source = [Row.[ values = [[99]] ]]

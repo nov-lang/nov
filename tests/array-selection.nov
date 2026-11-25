@@ -4,7 +4,7 @@
 let std = @import("std")
 
 let Row = struct {
-    values: [][]int,
+    values: []mut []int,
 }
 
 let Color = enum {
@@ -111,11 +111,11 @@ let generic_storable_families: () = {
 @[test]
 let recursive_copies_in_both_directions: () = {
     let mut source = [Row.[ values = [[1, 2], [3]] ], Row.[ values = [[4]] ]]
-    let mut taken = std.array.take(source, 2)
-    let mut dropped = std.array.drop(source, 0)
+    let mut taken = @clone(std.array.take(source, 2))
+    let mut dropped = @clone(std.array.drop(source, 0))
     let found = std.array.findLast(source, (value: Row) -> bool { true })
     let mut row = taken[0]
-    let mut inner = row.values[0]
+    let mut inner = @clone(row.values[0])
     inner[0] = 8
     row.values[0] = inner
     taken[0] = row
@@ -125,11 +125,11 @@ let recursive_copies_in_both_directions: () = {
     @assert(found.unwrapOr(Row.[ values = [] ]).values[0][0] == 4)
     dropped[0] = Row.[ values = [[7]] ]
     @assert(source[0].values[0][0] == 1 and taken[0].values[0][0] == 8)
-    let mut nested: [][]int = [[5, 6]]
+    let mut nested: []mut []int = [[5, 6]]
     let nestedCopy = std.array.drop(nested, 0)
     nested[0] = [99]
     @assert(nestedCopy[0][0] == 5 and @len(nestedCopy[0]) == 2)
-    let mut payloads: []Payload = [.row[Row.[ values = [[10]] ]]]
+    let mut payloads: []mut Payload = [.row[Row.[ values = [[10]] ]]]
     let kept = std.array.take(payloads, 1)
     payloads[0] = .none[]
     @assert(match kept[0] {
@@ -140,7 +140,7 @@ let recursive_copies_in_both_directions: () = {
 
 @[test]
 let predicate_mutations_preserve_snapshot: () = {
-    let mut source: []int = [1, 2, 3]
+    let mut source: []mut int = [1, 2, 3]
     let mut seen: int = 0
     let found = std.array.findLast(source, (value: int) -> bool {
         seen = seen * 10 + value
@@ -170,7 +170,7 @@ let closures_share_capture_environments: () = {
 @[test]
 let eager_arguments_once_left_to_right: () = {
     let mut events: int = 0
-    let mut source: []int = [1, 2, 3]
+    let mut source: []mut int = [1, 2, 3]
     let taken = std.array.take({
         events = events * 10 + 1
         source

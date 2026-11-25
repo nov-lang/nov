@@ -15,7 +15,7 @@ let Message = union {
 }
 let Record = struct {
     label: str,
-    rows: []int,
+    rows: []mut int,
 }
 
 let base: int = 4

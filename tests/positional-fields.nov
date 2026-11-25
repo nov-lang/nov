@@ -29,22 +29,22 @@ let projections: () = {
 
 let snapshots: () = {
     let mut source = [[1, 2], [3]]
-    let mut record = .[ source, Payload.some[source] ]
+    let mut record = .[ @clone(source), Payload.some[@as([][]int, source)] ]
     let saved = identity(record)
     source[0] = [9]
-    let mut row = record.0[0]
+    let mut row = @clone(record.0[0])
     row[0] = 8
     record.0[0] = row
     record.0 += [[4]]
     @assert(saved.0[0][0] == 1 and @len(saved.0) == 2)
     @assert(record.0[0][0] == 8 and @len(record.0) == 3)
     let mut extracted = match record.1 {
-        .some[value] => value
+        .some[value] => @clone(value)
         .none => [[0]]
     }
     extracted[0] = [7]
     let again = match saved.1 {
-        .some[value] => value
+        .some[value] => @clone(value)
         .none => [[0]]
     }
     @assert(again[0][0] == 1 and again[0][1] == 2)
@@ -107,7 +107,7 @@ let mutation_and_type_queries: () = {
         readonly.0
     }) = 7
     @assert(queried == 7 and effects == 0 and readonly.0 == 15)
-    let mut arrays = .[ [1, 2], 3 ]
+    let mut arrays = .[ @as([]mut int, [1, 2]), 3 ]
     arrays.0[0] += {
         arrays.1 = 9
         4

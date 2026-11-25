@@ -60,21 +60,27 @@ results. See `tests/array-fields.nov`.
 
 ## Current delivered status
 
-Array capabilities are an **incremental metadata/weakening step**, not the full
+Array capabilities are an **incremental enforcement step**, not the full
 `MEMORY.md` migration. Explicit `[]mut T` and `[]T` remain distinct, and
 `BodyChecker` / `GenericFunctions` now support writable-to-readonly top-level
 value weakening with exact child types. `Ir.array_readonly` is a zero-copy
 conversion; surrounding ordinary transfers still copy as before. Reverse and
 nested conversions and function-signature variance reject. Bare generic `T`
 preserves the exact capability; a readonly `[]T` pattern accepts writable outer
-handles. Literal inference and existing binding-mutability enforcement are
-**unchanged**; runtime shared objects and alias-aware safety remain TODO.
+handles. Array access is now enforced independently of binding mutability:
+`[]mut T` permits element writes/append/clear even on immutable bindings and
+parameters; `let mut` permits rebinding. Unannotated `let` arrays infer readonly,
+`let mut` arrays infer writable without upgrading readonly sources. Fresh literals,
+clones and concatenations accept writable context. Element loans use array access;
+whole-handle loans use binding mutability. Runtime shared objects and alias-aware
+safety remain TODO. Library builders and regression fixtures use writable buffers
+and explicit clones where independent writable working storage is needed.
 `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
 readonly parameters, returns, `@as`, exact/pattern generics, invariant callbacks,
 effect-free `@TypeOf`, direct bindings/expressions and nested constructor fields.
 The gate runs actual Nov tests in default/debug/release plus semantic and emit-C
-negative cases. Mixed-capability conditional coverage currently exposes a compiler
-failure; retain coverage rather than weakening it. No alias visibility is asserted.
+negative cases, including capability inference and mutation rejection.
+Mixed-capability conditionals pass. No future alias visibility is asserted.
 
 `@clone(value)` is delivered incrementally: exactly one ordinary operand,
 evaluated once, recursively detaching arrays, struct fields and active union

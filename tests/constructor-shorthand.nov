@@ -69,14 +69,14 @@ let mixed_order_and_defaults: () = {
 
 @[test]
 let source_snapshots: () = {
-    let mut value: []int = [2, 4]
-    let mut saved = Box([]int).[ value ]
+    let mut value: []mut int = [2, 4]
+    let mut saved = Box([]mut int).[ value ]
     value[0] = 20
     value += [6]
     @assert(saved.value[0] == 2 and @len(saved.value) == 2)
     saved.value[1] = 40
     @assert(value[1] == 4)
-    let again = Box([]int).[ value ]
+    let again = Box([]mut int).[ value ]
     @assert(again.value[0] == 20 and @len(again.value) == 3)
 }
 

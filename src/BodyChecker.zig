@@ -163,7 +163,7 @@ fn globalInitializer(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, id: Mo
     const expected: ?Known = if (emitter != null) .{ .ty = types[tableIndex(module, id)].? } else if (full.type_node != 0) .{
         .ty = (try context.resolveType(full.type_node)) orelse return null,
         .annotation = module.tokenSpan(module.source.ast.firstToken(full.type_node)),
-    } else null;
+    } else try context.inferredArrayContext(full.init_node, full.is_mutable, 0);
     const ty = (try context.expression(full.init_node, expected, 0)) orelse return null;
     if (!Ir.isArrayElement(ir.getType(ty).?)) return context.fail(.unsupported_global_initializer, full.init_node, null);
     try context.copyNode(full.init_node, ty);
@@ -1055,6 +1055,8 @@ const Context = struct {
                     if (binding.mutable) {
                         emitter.instructions.items[@backingInt(value)].boxed = true;
                         binding.slot = value;
+                    } else if (try self.ir.needsArrayCopy(binding.known.ty)) {
+                        binding.slot = try emitter.append(binding.known.ty, binding.name_span, .{ .local_slot = value });
                     } else binding.value = value;
                 }
                 try child.capture_names.append(self.module.allocator, capture.name);
@@ -1193,7 +1195,7 @@ const Context = struct {
         if (self.emitter) |emitter| {
             if (binding.borrowed) {
                 binding.borrow = try emitter.append(try self.ir.internType(.void), name_span, .{ .reference_parameter = .{ .index = index, .ty = known.ty } });
-            } else if (self.borrowedName(name) and ty != .void) {
+            } else if ((self.borrowedName(name) or try self.ir.needsArrayCopy(known.ty)) and ty != .void) {
                 const value = try emitter.append(known.ty, name_span, .{ .parameter = index });
                 binding.slot = try emitter.append(known.ty, name_span, .{ .local_slot = value });
             }
@@ -1483,6 +1485,37 @@ const Context = struct {
         return null;
     }
 
+    fn arrayCapability(self: *Context, known: Known, mutable: bool) Error!Known {
+        const ty = self.ir.getType(known.ty).?;
+        if (ty != .array) return known;
+        return .{ .ty = try self.ir.internType(.{ .array = .{ .child = ty.array.child, .mutable = mutable } }), .annotation = known.annotation };
+    }
+
+    fn inferredArrayContext(self: *Context, node: Ast.Node.Index, mutable: bool, depth: usize) Error!?Known {
+        const known = (try self.probe(node, depth)) orelse (try self.probeDefault(node, depth)) orelse return null;
+        if (self.ir.getType(known.ty).? != .array) return null;
+        return try self.arrayCapability(known, mutable);
+    }
+
+    // Legacy append IR requires identical outer types. A readonly operand may
+    // supply a fresh writable copy, but never upgrade the original handle.
+    fn arrayOperand(self: *Context, node: Ast.Node.Index, expected: Known, project: bool, depth: usize) Error!?Ir.TypeId {
+        const known = try self.probe(node, depth);
+        const target = self.ir.getType(expected.ty).?;
+        const source = if (known) |k| self.ir.getType(k.ty).? else null;
+        if (source != null and source.? == .array and target == .array and
+            source.?.array.child == target.array.child and !source.?.array.mutable and target.array.mutable)
+        {
+            if (try self.expression(node, known, depth) == null) return null;
+            if (!self.terminated) if (self.emitter) |emitter| {
+                const copy = try emitter.append(expected.ty, self.irSpan(node), .{ .value_clone = try emitter.value(node) });
+                try emitter.values.put(emitter.allocator, node, copy);
+            };
+            return expected.ty;
+        }
+        return if (project) self.projection(node, expected, depth) else self.expression(node, expected, depth);
+    }
+
     fn local(self: *Context, node: Ast.Node.Index, depth: usize) Error!bool {
         const ast = &self.module.source.ast;
         const decl = ast.decl(node).ast;
@@ -1516,7 +1549,7 @@ const Context = struct {
         const annotation: ?Known = if (decl.type_node != 0) .{
             .ty = (try self.resolveType(decl.type_node)) orelse return false,
             .annotation = self.module.tokenSpan(ast.firstToken(decl.type_node)),
-        } else null;
+        } else try self.inferredArrayContext(decl.init_node, decl.is_mutable, depth + 1);
         if (annotation) |known| if (!try validateLocalType(self.module, self.ir, node, known.ty)) return false;
         // Publish only after checking/evaluating the initializer: no self or
         // forward local references, and initialization happens exactly once.
@@ -1528,7 +1561,7 @@ const Context = struct {
         if (!try validateLocalType(self.module, self.ir, node, ty)) return false;
         const known = annotation orelse Known{ .ty = ty };
         try self.copyNode(decl.init_node, ty);
-        const slot = if ((decl.is_mutable or self.ir.getType(ty).? == .array or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
+        const slot = if ((decl.is_mutable or try self.ir.needsArrayCopy(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
             try self.emitter.?.append(ty, self.irSpan(node), .{ .local_slot = try self.emitter.?.value(decl.init_node) })
         else
             null;
@@ -1545,7 +1578,9 @@ const Context = struct {
         if (owner.borrowed or owner.template != null) return null;
         const child = (try self.probe(operand, depth + 1)) orelse return null;
         if (!Ir.isArrayElement(self.ir.getType(child.ty).?)) return null;
-        return .{ .ty = try self.ir.internType(.{ .reference = .{ .child = child.ty, .mutable = owner.mutable } }) };
+        const owner_type = self.ir.getType(owner.known.ty).?;
+        const mutable = if (ast.nodes.items(.tag)[operand] == .array_access and owner_type == .array) owner_type.array.mutable else owner.mutable;
+        return .{ .ty = try self.ir.internType(.{ .reference = .{ .child = child.ty, .mutable = mutable } }) };
     }
 
     // A dereference exposes the child capability only for this operation; the
@@ -1666,10 +1701,11 @@ const Context = struct {
             return null;
         }
         const child = if (scalar) owner.known.ty else owner_type.array.child;
-        var reference = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = owner.mutable } });
+        const writable = if (scalar) owner.mutable else owner_type.array.mutable;
+        var reference = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = writable } });
         if (annotation) |type_id| {
             const annotated = self.ir.getType(type_id).?;
-            if (annotated != .reference or annotated.reference.child != child or (annotated.reference.mutable and !owner.mutable)) {
+            if (annotated != .reference or annotated.reference.child != child or (annotated.reference.mutable and !writable)) {
                 _ = try self.fail(.expression_type_mismatch, decl.init_node, name_span);
                 return null;
             }
@@ -1747,10 +1783,11 @@ const Context = struct {
             // Identifier probes never expose this placeholder as a concrete type.
             return .{ .known = .{ .ty = try self.ir.internType(.void) }, .template = template, .name_span = self.module.tokenSpan(token) };
         }
-        const known: Known = if (decl.type_node != 0)
+        var known: Known = if (decl.type_node != 0)
             .{ .ty = (try self.resolveType(decl.type_node)) orelse return null }
         else
             (try self.probe(decl.init_node, depth + 1)) orelse (try self.probeDefault(decl.init_node, depth + 1)) orelse return null;
+        if (decl.type_node == 0) known = (try self.arrayCapability(known, decl.is_mutable));
         return .{ .known = known, .initializer = decl.init_node, .name_span = self.module.tokenSpan(token), .mutable = decl.is_mutable, .borrowed = ast.nodes.items(.tag)[decl.init_node] == .ref_of };
     }
 
@@ -1899,7 +1936,10 @@ const Context = struct {
     fn iterationReference(self: *Context, source: Ast.Node.Index, child: Ir.TypeId) Error!Known {
         const ast = &self.module.source.ast;
         const owner = if (ast.nodes.items(.tag)[source] == .identifier) self.lookupBinding(ast.tokenSlice(ast.firstToken(source))) else null;
-        return .{ .ty = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = if (owner) |binding| binding.mutable else false } }) };
+        return .{ .ty = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = if (owner) |binding| switch (self.ir.getType(binding.known.ty).?) {
+            .array => |array| array.mutable,
+            else => false,
+        } else false } }) };
     }
 
     fn probeRange(self: *Context, node: Ast.Node.Index, depth: usize) Error!?Known {
@@ -2887,7 +2927,9 @@ const Context = struct {
             if (ast.nodes.items(.tag)[node] == .array_access) owner_node = ast.nodes.items(.data)[node].lhs;
             if (ast.nodes.items(.tag)[owner_node] == .identifier) {
                 if (self.lookupBinding(ast.tokenSlice(ast.firstToken(owner_node)))) |owner| {
-                    if (reference.mutable and !owner.mutable) {
+                    const owner_type = self.ir.getType(owner.known.ty).?;
+                    const writable = if (ast.nodes.items(.tag)[node] == .array_access and owner_type == .array) owner_type.array.mutable else owner.mutable;
+                    if (reference.mutable and !writable) {
                         _ = try self.fail(.immutable_assignment, node, owner.name_span);
                         return .failed;
                     }
@@ -3428,7 +3470,13 @@ const Context = struct {
     fn cloneExpression(self: *Context, node: Ast.Node.Index, call: Ast.full.Call, expected: ?Known, depth: usize) Error!?Ir.TypeId {
         if (call.ast.args.len != 1) return self.fail(.argument_count_mismatch, node, null);
         const argument = call.ast.args[0];
-        const hint = (try self.probe(argument, depth + 1)) orelse expected;
+        const hint = (try self.probe(argument, depth + 1)) orelse blk: {
+            if (expected) |want| {
+                const target = self.ir.getType(want.ty).?;
+                if (target == .array) break :blk Known{ .ty = try self.ir.internType(.{ .array = .{ .child = target.array.child } }), .annotation = want.annotation };
+            }
+            break :blk expected;
+        };
         if (hint) |known| if (self.ir.getType(known.ty).? == .reference) return self.fail(.unsupported_borrow, argument, null);
         const source = (try self.expression(argument, hint, depth + 1)) orelse return null;
         if (self.terminated) return if (expected) |want| want.ty else source;
@@ -3760,6 +3808,8 @@ const Context = struct {
                 const left_probe = try self.probeOperatorOperand(if (unary) data.rhs else data.lhs, depth);
                 const right_probe = if (unary) left_probe else try self.probeOperatorOperand(data.rhs, depth);
                 const left = left_probe orelse right_probe orelse break :blk (try self.probe(if (unary) data.rhs else data.lhs, depth + 1)) orelse (if (unary) null else try self.probe(data.rhs, depth + 1));
+                if (tag == .add and self.ir.getType(left.ty).? == .array and
+                    (right_probe == null or self.ir.getType(right_probe.?.ty).? == .array)) break :blk try self.arrayCapability(left, false);
                 if (tag == .bit_not) break :blk left;
                 const right = right_probe orelse try self.operatorRight(node, left, data.rhs, true, depth);
                 const actual_left = left_probe orelse try self.operatorRight(node, right, data.lhs, false, depth);
@@ -4201,10 +4251,6 @@ const Context = struct {
             _ = try self.fail(.unsupported_borrow, node, binding.name_span);
             return null;
         }
-        if (!binding.mutable) {
-            _ = try self.fail(.immutable_assignment, node, binding.name_span);
-            return null;
-        }
         if (self.mutationOrigin(binding)) |origin| {
             _ = try self.fail(.borrow_conflict, node, origin);
             return null;
@@ -4239,6 +4285,7 @@ const Context = struct {
             const array = self.ir.getType(place.ty).?;
             if (array != .array or self.ir.getType(array.array.child).? != .array)
                 return self.fail(.unsupported_assignment_target, operand, null);
+            if (!self.ir.getType(array.array.child).?.array.mutable) return self.fail(.immutable_assignment, operand, place.binding.name_span);
             if (place.binding.borrowed and place.len != 0)
                 return self.fail(.unsupported_assignment_target, operand, null);
             const reservation: Reservation = .{ .owner = if (place.binding.loan_owner) |loan| loan.owner else place.binding.name_span, .origin = self.irSpan(node), .parent = self.reservation };
@@ -4263,6 +4310,7 @@ const Context = struct {
         } else {
             const place = (try self.clearStorage(operand)) orelse return null;
             if (self.ir.getType(place.ty).? != .array) return self.fail(.expression_type_mismatch, operand, null);
+            if (!self.ir.getType(place.ty).?.array.mutable) return self.fail(.immutable_assignment, operand, place.binding.name_span);
             if (self.emitter) |emitter| try emitter.record(node, unit, self.irSpan(node), .{ .array_clear = .{
                 .target = if (place.binding.borrowed) .{ .borrow = place.binding.borrow.? } else .{ .slot = place.binding.slot.? },
                 .path = try emitter.allocator.dupe(u32, place.path[0..place.len]),
@@ -4288,7 +4336,6 @@ const Context = struct {
         const binding = (try self.fieldStorageBinding(root, root)) orelse return self.fail(if (ast.nodes.items(.tag)[root] == .identifier) .unknown_name else .unsupported_assignment_target, if (ast.nodes.items(.tag)[root] == .identifier) target.lhs else data.lhs, null);
         if (binding.borrowed and self.ir.getType(binding.known.ty).? == .reference) return self.fail(.unsupported_borrow, root, binding.name_span);
         if (self.mutationOrigin(binding)) |origin| return self.fail(.borrow_conflict, root, origin);
-        if (binding.global and !binding.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
         var record_id = binding.known.ty;
         var path: [Ir.max_record_depth]u32 = undefined;
         for (0..path_len) |p| {
@@ -4302,7 +4349,6 @@ const Context = struct {
         }
         const record = self.ir.getType(record_id).?;
         if (record != .record or record.record.tagged) return self.fail(.unsupported_assignment_target, data.lhs, null);
-        if (!binding.mutable) return self.fail(.immutable_assignment, root, binding.name_span);
         const index = self.fieldIndex(record_id, name) orelse return self.fail(.unknown_field, data.lhs, null);
         const field = record.record.fields[index];
         const reservation: Reservation = .{ .owner = if (binding.loan_owner) |loan| loan.owner else binding.name_span, .origin = if (binding.loan_owner) |loan| loan.origin else self.irSpan(node), .parent = self.reservation };
@@ -4312,6 +4358,9 @@ const Context = struct {
         const tag = ast.nodes.items(.tag)[node];
         const compound = tag != .assign;
         const ty = self.ir.getType(field.ty).?;
+        if (tag == .assign_add and ty == .array) {
+            if (!ty.array.mutable) return self.fail(.immutable_assignment, data.lhs, binding.name_span);
+        } else if (!binding.mutable) return self.fail(.immutable_assignment, root, binding.name_span);
         const nominal_compound = compound and (ty == .record or ty == .enumeration);
         const right = if (compound) try self.operatorRight(node, .{ .ty = field.ty }, data.rhs, true, depth) else Known{ .ty = field.ty };
         const mixed_compound = compound and (nominal_compound or self.ir.getType(right.ty).? == .record or self.ir.getType(right.ty).? == .enumeration);
@@ -4321,7 +4370,7 @@ const Context = struct {
         // Append consumes the RHS last without language callbacks. Only its
         // final read may project storage; internal effectful bases still snapshot.
         const rhs = if (compound and ty == .array and hook == null)
-            try self.projection(data.rhs, .{ .ty = field.ty }, depth + 1)
+            try self.arrayOperand(data.rhs, .{ .ty = field.ty }, true, depth + 1)
         else
             try self.expression(data.rhs, if (mixed_compound) right else Known{ .ty = field.ty }, depth + 1);
         if (rhs == null) return null;
@@ -4379,7 +4428,6 @@ const Context = struct {
         if (binding.borrowed) self.reservation = try self.borrowReservations(binding, &reservation);
         defer self.reservation = parent;
         if (self.mutationOrigin(binding)) |origin| return self.fail(.borrow_conflict, target.lhs, origin);
-        if (binding.global and !binding.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
         var array_id = binding.known.ty;
         var path: [Ir.max_record_depth]u32 = undefined;
         for (0..path_len) |p| {
@@ -4394,7 +4442,7 @@ const Context = struct {
         if (binding.borrowed and path_len != 0) return self.fail(.unsupported_assignment_target, data.lhs, null);
         const array = self.ir.getType(array_id).?;
         if (array != .array) return self.fail(.unsupported_assignment_target, data.lhs, null);
-        if (!binding.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
+        if (!array.array.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
         const element = self.ir.getType(array.array.child).?;
         const nominal_compound = compound and (element == .record or element == .enumeration);
         const right = if (compound) try self.operatorRight(node, .{ .ty = array.array.child }, data.rhs, true, depth) else Known{ .ty = array.array.child };
@@ -5391,7 +5439,7 @@ const Context = struct {
             else
                 index;
         }
-        if (!discard) try self.bindLocal(name, .{ .known = if (by_ref) .{ .ty = try self.ir.internType(.{ .reference = .{ .child = element_type, .mutable = owner.?.mutable } }) } else known.?, .name_span = self.module.tokenSpan(binding_token), .value = current, .borrowed = by_ref, .borrow = element_loan, .loan_owner = if (by_ref) .{ .owner = owner.?.name_span, .origin = self.irSpan(node) } else null });
+        if (!discard) try self.bindLocal(name, .{ .known = if (by_ref) .{ .ty = try self.ir.internType(.{ .reference = .{ .child = element_type, .mutable = source.array.mutable } }) } else known.?, .name_span = self.module.tokenSpan(binding_token), .value = current, .borrowed = by_ref, .borrow = element_loan, .loan_owner = if (by_ref) .{ .owner = owner.?.name_span, .origin = self.irSpan(node) } else null });
         if (source == .array and owner != null) self.reservation = &iteration_reservation;
         if (loop.else_expr != 0 and context.result == null) context.result = (try self.probeBreaks(loop.body, depth + 1)) orelse try self.probeBreaks(loop.continuation, depth + 1);
         if (try self.expression(loop.body, .{ .ty = unit }, depth + 1) == null) return null;
@@ -5480,7 +5528,12 @@ const Context = struct {
                 .block, .block_two, .block_newline, .block_two_newline, .@"if", .if_else, .match, .loop_range, .loop_condition, .loop_cont, .loop_else => true,
                 else => false,
             };
-            if (target == .array and !target.array.mutable and !contextual) {
+            const fresh = switch (self.module.source.ast.nodes.items(.tag)[node]) {
+                .array_init, .array_init_comma, .array_init_two, .array_init_two_comma, .add => true,
+                .call, .call_one => self.isClone(self.module.source.ast.fullCall(node).?.ast.fn_expr),
+                else => false,
+            };
+            if (target == .array and !target.array.mutable and !contextual and !fresh) {
                 if (try self.probe(node, depth + 1)) |known| {
                     const source = self.ir.getType(known.ty).?;
                     if (source == .array and source.array.mutable and source.array.child == target.array.child) {
@@ -5793,11 +5846,13 @@ const Context = struct {
                 const parent = self.reservation;
                 if (binding.borrowed) self.reservation = try self.borrowReservations(binding, &reservation);
                 defer self.reservation = parent;
-                if (!binding.mutable) return self.fail(.immutable_assignment, data.lhs, binding.name_span);
                 const tag = ast.nodes.items(.tag)[node];
                 const compound = tag != .assign;
                 const ty = self.ir.getType(binding.known.ty).?;
                 const array_append = tag == .assign_add and ty == .array;
+                if (array_append) {
+                    if (!ty.array.mutable) return self.fail(.immutable_assignment, data.lhs, binding.name_span);
+                } else if (!binding.mutable) return self.fail(.immutable_assignment, data.lhs, binding.name_span);
                 const string_concat = tag == .assign_add and ty == .string;
                 const nominal_compound = compound and (ty == .record or ty == .enumeration);
                 const right = if (compound) try self.operatorRight(node, .{ .ty = binding.known.ty }, data.rhs, true, depth) else Known{ .ty = binding.known.ty };
@@ -5808,7 +5863,7 @@ const Context = struct {
                 // arithmetic. A returning RHS never performs the final store.
                 if (compound and try self.expression(data.lhs, binding.known, depth + 1) == null) return null;
                 const rhs = if (array_append and hook == null)
-                    try self.projection(data.rhs, binding.known, depth + 1)
+                    try self.arrayOperand(data.rhs, binding.known, true, depth + 1)
                 else
                     try self.expression(data.rhs, if (mixed_compound) right else binding.known, depth + 1);
                 if (rhs == null) return null;
@@ -5891,6 +5946,17 @@ const Context = struct {
                     self.ir.getType(want.ty).? == .record or self.ir.getType(want.ty).? == .enumeration or
                     (tag == .add and self.ir.getType(want.ty).? == .array)) hint else null) else null;
                 const operand = (try self.probe(data.lhs, depth + 1)) orelse (try self.probe(data.rhs, depth + 1)) orelse operand_context orelse return self.missingOperandType(node, data.lhs, data.rhs, expected, depth);
+                const array_right = if (tag == .add and self.ir.getType(operand.ty).? == .array) try self.probeOperatorOperand(data.rhs, depth) else null;
+                if (tag == .add and self.ir.getType(operand.ty).? == .array and
+                    (array_right == null or self.ir.getType(array_right.?.ty).? == .array))
+                {
+                    const result = expected orelse try self.arrayCapability(operand, false);
+                    if (self.ir.getType(result.ty).? != .array or self.ir.getType(result.ty).?.array.child != self.ir.getType(operand.ty).?.array.child)
+                        return self.fail(.expression_type_mismatch, node, result.annotation);
+                    if (try self.arrayOperand(data.lhs, result, false, depth + 1) == null) return null;
+                    if (try self.arrayOperand(data.rhs, result, true, depth + 1) == null) return null;
+                    return result.ty;
+                }
                 const right = try self.operatorRight(node, operand, data.rhs, true, depth);
                 const left = if (try self.probeOperatorOperand(data.lhs, depth)) |known| known else try self.operatorRight(node, right, data.lhs, false, depth);
                 const nominal = self.ir.getType(left.ty).? == .record or self.ir.getType(left.ty).? == .enumeration or self.ir.getType(right.ty).? == .record or self.ir.getType(right.ty).? == .enumeration;
@@ -6216,6 +6282,116 @@ const Context = struct {
         }
     }
 };
+
+fn testArrayCapabilityEnforcement(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "array-capability-enforcement.nov",
+        \\let R=struct{a:[]mut int,}
+        \\let mut global=[1]
+        \\let fixed:[]mut int=[1]
+        \\let change:(a:[]mut int,r:R)={a[0]=2
+        \\a += [3]
+        \\loop &item in a {item.*=1}
+        \\let element=&a[0]
+        \\element.*=2
+        \\@clear(a)
+        \\r.a[0]=4
+        \\r.a += [5]
+        \\@clear(r.a)}
+        \\let f:()={let mut a=[1]
+        \\let ro=a
+        \\let writable:[]mut int=[2]
+        \\let mut inferred=writable
+        \\inferred[0]=3
+        \\writable[0]=3
+        \\let p=&writable[0]
+        \\p.*=4
+        \\let whole:&[]mut int=&writable
+        \\let mut copy=@clone(ro)
+        \\copy += ro
+        \\let mut sum=ro+writable
+        \\sum[0]=6
+        \\let mut reverse=writable+ro
+        \\@clear(reverse)
+        \\let nested:[][]mut int=[[1]]
+        \\@clear(nested[0])
+        \\let mut annotated:[]mut int=[1]
+        \\annotated[0]=2
+        \\annotated=[3]
+        \\let mut rebind:[]int=[1]
+        \\rebind=ro
+        \\let binding:&mut []int=&rebind
+        \\binding.*=ro
+        \\global[0]=7
+        \\fixed += ro
+        \\let r=R.[a=[1]]
+        \\change(writable,r)
+        \\loop &item in writable {item.*=8}
+        \\loop &item in ro {let value=item.*
+        \\}
+        \\let query:@TypeOf({let mut local=@clone(ro)
+        \\local})=[]
+        \\}
+    );
+    defer module.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+}
+
+test "array capability enforcement lowering and explicit clone under OOM" {
+    try testArrayCapabilityEnforcement(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayCapabilityEnforcement, .{});
+}
+
+test "array capability enforcement readonly and binding regression matrix" {
+    const prefixes = [_][]const u8{
+        "let a=[1]", "let mut a:[]int=[1]", "let a:[]int=[1]", "let writable:[]mut int=[1]\nlet a=writable",
+    };
+    const mutations = [_][]const u8{ "a[0]=2", "a += [2]", "@clear(a)", "let p=&a[0]\np.*=2", "loop &item in a {item.*=2}" };
+    for (prefixes) |prefix| for (mutations) |mutation| {
+        const source = try std.fmt.allocPrint(std.testing.allocator, "let f:()={{\n{s}\n{s}\n}}", .{ prefix, mutation });
+        defer std.testing.allocator.free(source);
+        var module = try Module.init(std.testing.allocator, "readonly-array-matrix.nov", source);
+        defer module.deinit();
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var result = try Lowering.lower(&module);
+        defer result.deinit();
+        try std.testing.expect(module.hasErrors());
+        try std.testing.expectEqual(Module.Diagnostic.Tag.immutable_assignment, module.diagnostics.items[0].tag);
+        try std.testing.expect(!result.lowering_complete);
+    };
+    for ([_][]const u8{
+        "let a=[1]\nlet f:()={a[0]=2}",
+        "let mut a:[]int=[1]\nlet f:()={a += [2]}",
+        "let f:()={let a=[1]\nlet mut b=a\n}",
+        "let f:(a:[]int)={a[0]=2}",
+        "let f:(a:[]int)={a += [2]}",
+        "let f:(a:[]int)={@clear(a)}",
+        "let f:()={let a:[]mut int=[1]\na=[2]}",
+        "let f:()={let a:[]mut int=[1]\nlet p=&a\np.*=[2]}",
+        "let R=struct{a:[]mut int,}\nlet f:(r:R)={r.a=[2]}",
+        "let R=struct{a:[]int,}\nlet f:()={let mut r=R.[a=[1]]\nr.a[0]=2}",
+        "let R=struct{a:[]int,}\nlet f:()={let mut r=R.[a=[1]]\nr.a += [2]}",
+        "let R=struct{a:[]int,}\nlet f:()={let mut r=R.[a=[1]]\n@clear(r.a)}",
+        "let source:()->[]int=[1]\nlet f:()={let mut a=source()\n}",
+        "let f:(a:[][]int,b:[][]mut int)={let c=a+b\n}",
+        "let f:(a:[][]int)={let b:[]mut []mut int=@clone(a)\n}",
+        "let f:()={let a=[1]\nlet x:@TypeOf({let mut b=a\nb})=[]\n}",
+    }) |source| {
+        var module = try Module.init(std.testing.allocator, "bad-array-capability.nov", source);
+        defer module.deinit();
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var result = try Lowering.lower(&module);
+        defer result.deinit();
+        try std.testing.expect(module.hasErrors());
+        try std.testing.expect(!result.lowering_complete);
+    }
+}
 
 fn testExtremumFrontend(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "extremum.nov",
@@ -6808,14 +6984,14 @@ test "field autoderef rejects readonly writes conflicts and reference expansion"
 
 fn testClearPlaces(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "clear-places.nov",
-        \\let R=struct{bytes:[]u8,}
+        \\let R=struct{bytes:[]mut u8,}
         \\let S=struct{inner:R,}
         \\let mut global=[1]
         \\let mutate:(self:&mut R)={@clear(self.*.bytes)}
-        \\let whole:(self:&mut []int)={@clear(self.*)}
+        \\let whole:(self:&mut []mut int)={@clear(self.*)}
         \\let f:()={let mut a=[1,2]
         \\let mut r=S.[inner=R.[bytes=[1]]]
-        \\let mut nested=[[1],[2]]
+        \\let mut nested:[]mut []mut int=[[1],[2]]
         \\@clear(a)
         \\@clear(global)
         \\@clear(r.inner.bytes)
@@ -6866,7 +7042,7 @@ test "clear TypeOf validates places without mutations index evaluation loans or 
         \\let mut global=[1]
         \\let index:()->int=0
         \\let f:()={let mut a=[1]
-        \\let mut nested=[[1]]
+        \\let mut nested:[]mut []mut int=[[1]]
         \\let p=&a[0]
         \\let query:@TypeOf(@clear(a))={}
         \\let other:@TypeOf(@clear(nested[index()]))={}
@@ -6936,7 +7112,7 @@ test "clear rejects immutable nonarray temporary and bare reference operands" {
 
 fn testGlobalStorage(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "global-storage.nov",
-        \\let R=struct{items:[]int,n:int,}
+        \\let R=struct{items:[]mut int,n:int,}
         \\let mut count=1
         \\let mut items=[1,2]
         \\let mut record=R.[items=[3],n=4]
@@ -7004,7 +7180,7 @@ fn testQualifiedGlobalStorage(allocator: std.mem.Allocator) !void {
         \\read()}
     );
     const library = try comp.addSource("/globals/lib.nov",
-        \\let R=struct{n:int,items:[]int,}
+        \\let R=struct{n:int,items:[]mut int,}
         \\@[public]
         \\let mut count=1
         \\@[public]
@@ -12158,10 +12334,10 @@ test "iteration validates copies scoped loans source protection and unsupported 
         .{ .body = "let a:[]int=[1,2]\nloop x in a {loop y in a {@println(x,y)}}" },
         .{ .body = "let mut a:[]int=[1]\nlet b=a\nloop x in a {let mut copy=x\ncopy+=1\n@println(copy,b[0])}" },
         .{ .body = "let mut s=\"é😀\"\nloop r in s {let n:rune=r\ns=\"other\"\n@println(n)}" },
-        .{ .body = "let mut a:[]int=[1]\nloop &x in a {x.* +=1\nlet copy=x.*\n@println(copy)}\na+=[3]" },
+        .{ .body = "let mut a:[]mut int=[1]\nloop &x in a {x.* +=1\nlet copy=x.*\n@println(copy)}\na+=[3]" },
         .{ .body = "let a:[]int=[1]\nloop &x in a {@println(x.*)}" },
         .{ .body = "let a:[]int=[]\nloop _ in a {} else {}\nloop &x in a {} else {@println(@len(a))}" },
-        .{ .body = "let mut a:[]int=[1]\nloop &x in a {x.* =loop _ in 0..1 {break x.*+1} else {x.*}}" },
+        .{ .body = "let mut a:[]mut int=[1]\nloop &x in a {x.* =loop _ in 0..1 {break x.*+1} else {x.*}}" },
         .{ .body = "let mut a:[]int=[1]\nlet r=&a\nloop x in r.* {@println(x)}" },
         .{ .body = "let a:[]int=[1]\nloop x in a {x=2}", .tag = .immutable_assignment },
         .{ .body = "let a:[]int=[1]\nloop &x in a {x.* +=2}", .tag = .immutable_assignment },
@@ -12189,15 +12365,15 @@ test "iteration validates copies scoped loans source protection and unsupported 
         .{ .body = "let mut a:[]int=[1]\nlet r=&a[0]\nloop x in a {r.* +=1}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]int=[1]\nlet r=&a\nloop &x in a {@println(r.*[0])}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]int=[1]\nloop x in a {let r=&x\n@println(r.*)}" },
-        .{ .body = "let mut a:[]int=[1]\nloop &x in a {let copy=x.*\n@println(copy)}\nlet r=&a[0]\nr.* =3" },
-        .{ .body = "let mut a:[]int=[1]\nloop &x in a {x.* +=1\n@println(a)}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nloop &x in a {let copy=x.*\n@println(copy)}\nlet r=&a[0]\nr.* =3" },
+        .{ .body = "let mut a:[]mut int=[1]\nloop &x in a {x.* +=1\n@println(a)}", .tag = .borrow_conflict },
         .{ .body = "loop x in [true] {break true}", .tag = .conditional_value_break },
         .{ .body = "let mut a:[]int=[1]\nloop x in a {let r=&a\n@println(r.*)}", .tag = .borrow_conflict },
-        .{ .body = "let mut a:[]int=[1]\nlet mutate=(){a[0]=2}\nloop x in a {mutate()}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nlet mutate=(){a[0]=2}\nloop x in a {mutate()}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]int=[1]\nloop x in a {let mutate=(){a=[2]}\nmutate()}", .tag = .borrow_conflict },
-        .{ .body = "let mut a:[]int=[1]\nlet mutate=(){a+=[2]}\nlet hidden=(){mutate()}\nloop x in a {hidden()}", .tag = .borrow_conflict },
-        .{ .body = "let mut a:[]int=[1]\nlet r=&a[0]\nloop x in a {@println(x)}\nr.* =2", .tag = .borrow_conflict },
-        .{ .body = "let mut a:[]int=[1]\nlet b=a\nloop x in a {let mut copy=b\ncopy[0]=2\n@println(a[0],x)}" },
+        .{ .body = "let mut a:[]mut int=[1]\nlet mutate=(){a+=[2]}\nlet hidden=(){mutate()}\nloop x in a {hidden()}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nlet r=&a[0]\nloop x in a {@println(x)}\nr.* =2", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]int=[1]\nlet b=a\nloop x in a {let mut copy=@clone(b)\ncopy[0]=2\n@println(a[0],x)}" },
         .{ .body = "let a:[]int=[1]\nloop x in a {let read=()->int {a[0]}\n@println(read(),x)}" },
     };
     for (cases) |case| {
@@ -12238,7 +12414,7 @@ const iteration_call_prelude =
     \\}
     \\let Alias=R
     \\let invoke:(cb:())=cb()
-    \\let main:()={let mut a:[]int=[1,2,3]
+    \\let main:()={let mut a:[]mut int=[1,2,3]
     \\    let mutate=(){let loan=&a[1]
     \\        loan.* =9}
     \\    let r=R.[]
@@ -12314,7 +12490,7 @@ test "iteration call protection uses final boxing across backedges and child bod
     }) |case| {
         const body = try std.fmt.allocPrint(
             std.testing.allocator,
-            "let mut a:[]int=[1,2,3]\nlet mut f:()=(){{}}\nlet r=R.[]\nlet g=G(int).[value=0]\nloop x in a {{{s}\n{s}\n@print(x)}}",
+            "let mut a:[]mut int=[1,2,3]\nlet mut f:()=(){{}}\nlet r=R.[]\nlet g=G(int).[value=0]\nloop x in a {{{s}\n{s}\n@print(x)}}",
             .{ case.call, case.capture },
         );
         defer std.testing.allocator.free(body);
@@ -12332,7 +12508,7 @@ test "iteration call protection uses final boxing across backedges and child bod
 
 test "iteration call protection retains spans and slots after loop scope restoration" {
     const source =
-        \\let main:()={let mut a:[]int=[1,2,3]
+        \\let main:()={let mut a:[]mut int=[1,2,3]
         \\    let mut f:()=(){}
         \\    loop _ in 0..2 {loop x in a {f()
         \\        @print(x)}

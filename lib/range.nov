@@ -1,6 +1,6 @@
 @[public]
 let toArray: (range: ..`T) -> []`T = {
-    let mut result: []`T = []
+    let mut result: []mut `T = []
     loop x in range {
         result += [x]
     }

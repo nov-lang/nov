@@ -3,7 +3,7 @@ let std = @import("std")
 let Entry = struct {
     key: int,
     name: str,
-    values: []int,
+    values: []mut int,
 
     @[operator(.less_than)]
     let lessThan: (left: Entry, right: Entry) -> bool = left.key < right.key
@@ -118,7 +118,7 @@ let Probe = struct {
 
 @[test]
 let arguments_are_eager_and_comparisons_run_afterwards: () = {
-    let mut events: []int = []
+    let mut events: []mut int = []
     let compare = () -> bool {
         events += [9]
         true
@@ -148,7 +148,7 @@ let arguments_are_eager_and_comparisons_run_afterwards: () = {
 
 @[test]
 let array_snapshot_survives_comparator_owner_mutation: () = {
-    let mut source: []Probe = []
+    let mut source: []mut Probe = []
     let mut calls: uint = 0
     let mutate = () -> bool {
         calls += 1

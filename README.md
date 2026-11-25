@@ -2169,20 +2169,30 @@ let readonly: []int = writable
 ; first(writable) and @as([]int, writable) are valid top-level weakening.
 ```
 
-This step does **not** change literal inference or existing binding-mutability
-checks: `let mut` does not yet infer `[]mut T`, and explicit capability metadata
-does not replace the existing mutable-local requirement for writes. It also does
-**not** introduce runtime shared array objects, alias visibility or alias-aware
-borrowing. Existing recursive-copy semantics below remain in force; readonly
-metadata is not yet the complete capability-enforcement model in
-[`MEMORY.md`](MEMORY.md).
+Array access and binding mutability are separate. `[]T` permits reads; `[]mut T`
+permits element writes, append and clear, even through an immutable binding or
+parameter. `let mut` permits rebinding. Thus `let mut a: []T` may replace its handle
+but not mutate its elements; `let a: []mut T` may mutate elements but not replace
+its handle. Array-valued fields follow their own capabilities; replacing a field
+still requires a writable record owner.
+
+Without an annotation, `let a = [1]` infers `[]int`, while `let mut a = [1]`
+infers `[]mut int`. An existing readonly source cannot become writable through
+`let mut b = a`; use `let mut b = @clone(a)`. Explicit types can preserve writable
+access in an immutable binding. Element-reference mutability follows the array
+capability; a reference to the handle itself follows binding mutability.
+
+This step does **not** introduce runtime shared array objects, alias visibility,
+or alias-aware borrowing. Existing recursive-copy semantics below remain in
+force until the remaining [`MEMORY.md`](MEMORY.md) migration is implemented.
 
 [`tests/array-capabilities.nov`](tests/array-capabilities.nov) and
 `zig build test-cli-array-capabilities` cover formatting, semantic analysis,
 C emission, actual Nov tests in default/debug/release (including relocated
 installs), reverse/nested conversions, exact generics and callback invariance.
-The gate intentionally retains mixed-capability conditional coverage even where
-current compiler analysis fails; it does not assert future alias visibility.
+The gate also checks capability inference, immutable writable handles, readonly
+parameters, mixed-capability conditionals and mutation rejection. It does not yet
+assert future alias visibility.
 
 Growable `[]T` arrays support every existing storable runtime type: `bool`,
 `rune`, integers, immutable `str`, nominal enums, finite acyclic records and

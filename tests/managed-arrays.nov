@@ -8,7 +8,7 @@ let Person = struct {
 }
 
 let main: () = {
-    let mut names: []str = ["Ada", "Grace"]
+    let mut names: []mut str = ["Ada", "Grace"]
     let originalNames = names
     names[0] = "Lin" + "us"
     names += ["Edsger"]

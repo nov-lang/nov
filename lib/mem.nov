@@ -1,13 +1,13 @@
 @[public]
 let swap: (a: &mut `T, b: &mut `T) = {
-    let tmp = a.*
+    let tmp: `T = a.*
     a.* = b.*
     b.* = tmp
 }
 
 @[public]
 let replace: (dst: &mut `T, src: `T) -> `T = {
-    let result = dst.*
+    let result: `T = dst.*
     dst.* = src
     result
 }

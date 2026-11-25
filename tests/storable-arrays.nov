@@ -8,7 +8,7 @@ let Color = enum {
 }
 
 let Row = struct {
-    values: []str,
+    values: []mut str,
 }
 
 let Payload = union {
@@ -33,7 +33,7 @@ let counters = () -> []() -> int {
 }
 
 let main: () = {
-    let mut rows = [["Ada"], ["Grace"]]
+    let mut rows: []mut []mut str = [["Ada"], ["Grace"]]
     let saved = rows
     let first = &rows[0]
     first.*[0] = first.*[0] + "!"
@@ -48,7 +48,7 @@ let main: () = {
 
 @[test]
 let enum_membership_and_refs: () = {
-    let mut colors: []Color = [.red]
+    let mut colors: []mut Color = [.red]
     let saved = colors
     colors += [.blue]
     let first = &colors[0]
@@ -68,9 +68,9 @@ let enum_membership_and_refs: () = {
 
 @[test]
 let nested_copies_and_iteration: () = {
-    let mut rows: [][]str = [["a" + "b"], ["c"]]
+    let mut rows: []mut []mut str = [["a" + "b"], ["c"]]
     let saved = rows
-    let mut assigned: [][]str = []
+    let mut assigned: []mut []mut str = []
     assigned = rows
     let first = &rows[0]
     first.*[0] = first.*[0] + "!"
@@ -78,7 +78,7 @@ let nested_copies_and_iteration: () = {
     @assert(saved[0][0] == "ab" and @len(saved[0]) == 1)
     @assert(assigned[0][0] == "ab")
     loop row in rows {
-        let mut detached = row
+        let mut detached = @clone(row)
         detached[0] = "copy"
     }
     loop &row in rows {
@@ -86,7 +86,7 @@ let nested_copies_and_iteration: () = {
     }
     @assert(rows[0][0] == "ab!" and @len(rows[0]) == 3)
     @assert(@len(rows[1]) == 2 and @len(saved[1]) == 1)
-    let mut indexed = rows[0]
+    let mut indexed = @clone(rows[0])
     indexed[0] = "independent"
     @assert(rows[0][0] == "ab!")
 }
@@ -94,7 +94,7 @@ let nested_copies_and_iteration: () = {
 @[test]
 let union_active_payload_copies: () = {
     let mut source = Row.[ values = ["old" + "!"] ]
-    let mut items: []Payload = [.row[source], .text["hel" + "lo"], .none[]]
+    let mut items: []mut Payload = [.row[source], .text["hel" + "lo"], .none[]]
     let saved = items
     source.values[0] = "source"
     let mut extracted = match items[0] {
@@ -129,7 +129,7 @@ let union_active_payload_copies: () = {
 
 @[test]
 let ordinary_function_arrays: () = {
-    let mut functions: [](int) -> int = [increment, double]
+    let mut functions: []mut (int) -> int = [increment, double]
     let saved = functions
     functions[0] = double
     functions += [increment]
@@ -144,7 +144,7 @@ let ordinary_function_arrays: () = {
 
 @[test]
 let escaping_closures_share_cells: () = {
-    let mut functions = counters()
+    let mut functions = @clone(counters())
     let saved = functions
     @assert(functions[0]() == 1)
     @assert(saved[0]() == 2)

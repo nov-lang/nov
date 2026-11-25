@@ -28,16 +28,16 @@ let swap_scalars: () = {
 }
 
 let Row = struct {
-    values: []int,
+    values: []mut int,
 }
 
 @[test]
 let swap_aggregates_preserves_independence: () = {
     let mut a = [[1], [2]]
-    let mut b: [][]int = []
+    let mut b: []mut []int = []
     let saved = a
     std.mem.swap(&a, &b)
-    @assert(a == [] and b == saved)
+    @assert(a == [] and @as([][]int, b) == saved)
     b[0] = [9]
     @assert(saved == [[1], [2]])
     let mut left = Row.[ values = [1] ]
@@ -73,8 +73,9 @@ let replace_scalars_preserves_exact_types: () = {
 let replace_nested_arrays_preserves_independent_storage: () = {
     let original = [[1], [2]]
     let replacement = [[3], [4]]
-    let mut value = original
-    let mut previous = std.mem.replace(&value, replacement)
+    let mut value = @clone(original)
+    let writableReplacement: []mut []int = @clone(replacement)
+    let mut previous: []mut []int = std.mem.replace(&value, writableReplacement)
     previous[0] = [8]
     value[1] = [9]
     @assert(previous == [[8], [2]] and value == [[3], [9]])
@@ -85,8 +86,8 @@ let replace_nested_arrays_preserves_independent_storage: () = {
 let replace_records_and_union_payloads: () = {
     let original = Row.[ values = [1, 2] ]
     let replacement = Row.[ values = [3, 4] ]
-    let mut value = original
-    let mut previous = std.mem.replace(&value, replacement)
+    let mut value = @clone(original)
+    let mut previous = @clone(std.mem.replace(&value, @clone(replacement)))
     previous.values[0] = 8
     value.values[1] = 9
     @assert(previous.values == [8, 2] and value.values == [3, 9])
@@ -121,7 +122,7 @@ let replaceThrough: (destination: &mut `T, replacement: `T) -> `T = std.mem.repl
 
 @[test]
 let replace_destinations_and_argument_order: () = {
-    let mut order: []int = []
+    let mut order: []mut int = []
     let index = () -> int {
         order += [1]
         return -1
@@ -130,9 +131,9 @@ let replace_destinations_and_argument_order: () = {
         order += [2]
         9
     }
-    let mut values: []uint = [1, 2]
+    let mut values: []mut uint = [1, 2]
     let previous = std.mem.replace(&values[index()], replacement())
-    @assert(previous == 2 and values == @as([]uint, [1, 9]))
+    @assert(previous == 2 and @as([]uint, values) == @as([]uint, [1, 9]))
     @assert(order == [1, 2])
     let mut number: uint = 3
     let reference = &number

@@ -72,12 +72,12 @@ let verifySnapshots: () = {
     let frozen: [][]int = [[4, 5], [6]]
     let read = (ignored: `T) -> int {
         let copy = frozen
-        let mut row = copy[0]
+        let mut row = @clone(copy[0])
         row[0] = 99
         frozen[0][0] + frozen[1][0]
     }
     let mutate = (items: [][]int) {
-        let mut row = items[0]
+        let mut row = @clone(items[0])
         row[0] = 80
     }
     mutate(frozen)

@@ -21,7 +21,7 @@ let Row = struct {
 @[test]
 let recursive_storage_independence: () = {
     let mut source = [Row.[ values = [1] ], Row.[ values = [2] ]]
-    let mut result = std.array.reverse(source)
+    let mut result = @clone(std.array.reverse(source))
     source[0] = Row.[ values = [9] ]
     @assert(result[1].values[0] == 1)
     result[0] = Row.[ values = [8] ]

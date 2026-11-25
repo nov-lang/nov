@@ -569,10 +569,10 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     _ = fixtures.add("membership-width.nov", "let f: (n: i16, a: []i8) -> bool = n in a\n");
     _ = fixtures.add("membership-string.nov", "let main: () -> void = @println(\"a\" in \"abc\")\n");
     _ = fixtures.add("array-bounds.nov", "let main: () -> void = {let a: []bool = [true]\n@println(a[-2])}\n");
-    _ = fixtures.add("array-compound.nov", "let main: () -> void = {\n    let mut a: []i8 = [127, 10]\n    a[0] += 1\n    a[0] -= 1\n    a[0] *= 2\n    a[0] /= -1\n    a[0] %= 3\n    a[-1] += {\n        a = []\n        5\n    }\n    @println(a[0], a[-1], @len(a))\n}\n");
-    _ = fixtures.add("array-bool-compound.nov", "let main: () -> void = {let mut a: []bool = [true]\na[0] += false}\n");
-    _ = fixtures.add("array-compound-bounds.nov", "let main: () -> void = {let mut a: []int = []\na[-1] += {@print(true)\nreturn}}\n");
-    _ = fixtures.add("array-length-write.nov", "let main: () -> void = {let mut a: []int = []\na.len = 1}\n");
+    _ = fixtures.add("array-compound.nov", "let main: () -> void = {\n    let mut a: []mut i8 = [127, 10]\n    a[0] += 1\n    a[0] -= 1\n    a[0] *= 2\n    a[0] /= -1\n    a[0] %= 3\n    a[-1] += {\n        a = []\n        5\n    }\n    @println(a[0], a[-1], @len(a))\n}\n");
+    _ = fixtures.add("array-bool-compound.nov", "let main: () -> void = {let mut a: []mut bool = [true]\na[0] += false}\n");
+    _ = fixtures.add("array-compound-bounds.nov", "let main: () -> void = {let mut a: []mut int = []\na[-1] += {@print(true)\nreturn}}\n");
+    _ = fixtures.add("array-length-write.nov", "let main: () -> void = {let mut a: []mut int = []\na.len = 1}\n");
     _ = fixtures.add("if-program.nov", "let divide: (n: int) -> int = 1 / n\nlet main: () -> void = {\nlet n: int = if false {divide(0)} else if true {42} else {divide(0)}\nif n == 42 {@println(n)}\n}\n");
     _ = fixtures.add("return-program.nov", "let f: (c: bool) -> int = {if c {{return 42}}\n1 / 0}\nlet main: () -> void = {let b: bool = false and {return}\n@println(f(true), b)\nreturn}\n");
     _ = fixtures.add("mutable-program.nov", "let f: (c: bool) -> int = {let mut n: int = 1\nn += if c {return 42} else {2}\nn}\nlet main: () -> void = {let mut n: int = 1\nif true {n += 2}\nlet b: bool = false and {n = 99\ntrue}\n@println(n, b, f(true), f(false))}\n");
@@ -1512,6 +1512,16 @@ fn addArrayCapabilityCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_
     const mismatch = "expression does not match the expected type";
     const generic_mismatch = "generic function and inferred closure constraints require exactly identical types";
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
+        .{ .name = "readonly-element", .source = "let main:()={let a=[1]\na[0]=2\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "rebind-only-element", .source = "let main:()={let mut a:[]int=[1]\na[0]=2\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "readonly-append", .source = "let main:()={let mut a:[]int=[1]\na+=[2]\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "readonly-clear", .source = "let main:()={let mut a:[]int=[1]\n@clear(a)\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "readonly-parameter", .source = "let f:(a:[]int)={a[0]=2}\nlet main:()={}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "readonly-reference-element", .source = "let main:()={let mut a:[]int=[1]\nlet p=&a[0]\np.*=2\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "immutable-writable-rebind", .source = "let main:()={let a:[]mut int=[1]\na=[2]\n}", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "inferred-upgrade", .source = "let main:()={let a=[1]\nlet mut b=a\n}", .diagnostic = mismatch },
+        .{ .name = "inferred-weakening-upgrade", .source = "let main:()={let mut a=[1]\nlet b=a\nlet mut c=b\n}", .diagnostic = mismatch },
+        .{ .name = "query-readonly-element", .source = "let main:()={let mut a:[]int=[1]\nlet q:@TypeOf({a[0]=2})={}\n}", .diagnostic = "assignment requires a mutable local" },
         .{ .name = "reverse-binding", .source = "let main:()={let a:[]int=[1]\nlet b:[]mut int=a\n}", .diagnostic = mismatch },
         .{ .name = "reverse-as", .source = "let main:()={let a:[]int=[1]\nlet b=@as([]mut int,a)\n}", .diagnostic = mismatch },
         .{ .name = "reverse-parameter", .source = "let f:(a:[]mut int)= {}\nlet main:()={let a:[]int=[1]\nf(a)}", .diagnostic = mismatch },
@@ -4761,7 +4771,7 @@ fn addArrayHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\    @assert(direct.map([true, false], identity)[0])
         \\    @assert(api.array.map(["public"], identity)[0] == "public")
         \\    let mut events: int = 0
-        \\    let mut source: []int = [1, 2]
+        \\    let mut source: []mut int = [1, 2]
         \\    let getFilter = () -> ([]int, (int) -> bool) -> []int {
         \\        events = events * 10 + 1
         \\        array.filter
@@ -5730,7 +5740,7 @@ fn addArrayDefaultCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_ste
     const fixtures = b.addWriteFiles();
     const library = fixtures.addCopyDirectory(b.path("lib"), "lib", .{});
     _ = fixtures.add("array-defaults.nov", @embedFile("tests/array-defaults.nov"));
-    _ = fixtures.add("defaults.nov", "@[public]\nlet R=struct{values:[][]str=[[\"é\\0\"],[]],}\n@[public]\nlet Buffer:(T:type)->type=struct{values:[]T=[],}\n");
+    _ = fixtures.add("defaults.nov", "@[public]\nlet R=struct{values:[]mut []str=[[\"é\\0\"],[]],}\n@[public]\nlet Buffer:(T:type)->type=struct{values:[]T=[],}\n");
     _ = fixtures.add("imported.nov",
         \\let api=@import("defaults.nov")
         \\let alias=@import("./defaults.nov")
@@ -6893,7 +6903,7 @@ fn addConstructorLayoutCliTests(b: *std.Build, exe: *std.Build.Step.Compile, tes
         \\    let arrayCopy = array
         \\    input[0] = 9
         \\    let contextualArray: U = .items[[1, 2],]
-        \\    let mut extracted = items(arrayCopy)
+        \\    let mut extracted = @clone(items(arrayCopy))
         \\    extracted[0] = 8
         \\    @assert(items(array) == items(plain))
         \\    @assert(items(arrayCopy) == items(contextualArray))
@@ -8136,7 +8146,7 @@ fn addReferenceRebindingCliTests(b: *std.Build, exe: *std.Build.Step.Compile, te
     const mismatch = "expression does not match the expected type";
     for ([_]struct { name: []const u8, body: []const u8, diagnostic: []const u8 }{
         .{ .name = "unused-inner-owner", .body = "let mut p=&a\n{let mut inner:int=0\np=&inner}", .diagnostic = unsupported },
-        .{ .name = "inner-array-owner", .body = "let mut xs:[]int=[1]\nlet mut p=&xs[0]\nif flag {let mut ys:[]int=[2]\np=&ys[0]}", .diagnostic = unsupported },
+        .{ .name = "inner-array-owner", .body = "let mut xs:[]mut int=[1]\nlet mut p=&xs[0]\nif flag {let mut ys:[]mut int=[2]\np=&ys[0]}", .diagnostic = unsupported },
         .{ .name = "match-inner-owner", .body = "let mut p=&a\nmatch flag {true=>{let mut inner:int=0\np=&inner}\nfalse=>{p=&b}}", .diagnostic = unsupported },
         .{ .name = "possible-initial-owner", .body = "let mut p=&a\nif flag {p=&b}\na=3\np.* += 1", .diagnostic = conflict },
         .{ .name = "possible-new-owner", .body = "let mut p=&a\nif flag {p=&b}\nb=3\np.* += 1", .diagnostic = conflict },
@@ -8148,8 +8158,8 @@ fn addReferenceRebindingCliTests(b: *std.Build, exe: *std.Build.Step.Compile, te
         .{ .name = "different-child-type", .body = "let mut other:u8=0\nlet mut p=&a\nif flag {p=&other}", .diagnostic = mismatch },
         .{ .name = "readonly-stays-readonly", .body = "let mut p:&int=&a\nif flag {p=&b}\np.* = 3", .diagnostic = "assignment requires a mutable local" },
         .{ .name = "immutable-binding", .body = "let p=&a\nif flag {p=&b}", .diagnostic = "assignment requires a mutable local" },
-        .{ .name = "exclusive-array-elements", .body = "let mut xs:[]int=[1,2]\nlet mut p=&xs[0]\np.* += {p=&xs[1]\n1}", .diagnostic = conflict },
-        .{ .name = "conditional-exclusive-array", .body = "let mut xs:[]int=[1,2]\nlet mut ys:[]int=[3,4]\nlet mut p=&xs[0]\nif flag {p=&ys[0]}\nlet q=&xs[1]\np.* += 1\n@println(q.*)", .diagnostic = conflict },
+        .{ .name = "exclusive-array-elements", .body = "let mut xs:[]mut int=[1,2]\nlet mut p=&xs[0]\np.* += {p=&xs[1]\n1}", .diagnostic = conflict },
+        .{ .name = "conditional-exclusive-array", .body = "let mut xs:[]mut int=[1,2]\nlet mut ys:[]mut int=[3,4]\nlet mut p=&xs[0]\nif flag {p=&ys[0]}\nlet q=&xs[1]\np.* += 1\n@println(q.*)", .diagnostic = conflict },
     }) |case| {
         const source = fixtures.add(b.fmt("reference-rebinding-{s}.nov", .{case.name}), b.fmt("let verify:(flag:bool,count:int)={{let mut a:int=0\nlet mut b:int=0\n{s}\n}}\nlet main:()=verify(true,1)\n", .{case.body}));
         for ([_]bool{ false, true }) |emit| {
@@ -8276,16 +8286,16 @@ fn addIterationCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: 
     for ([_]struct { name: []const u8, body: []const u8, diagnostic: []const u8 }{
         .{ .name = "copy-assignment", .body = "let a:[]int=[1]\nloop x in a {x=2}", .diagnostic = immutable },
         .{ .name = "copy-field", .body = "let a=[R.[n=1]]\nloop x in a {x.n+=1}", .diagnostic = immutable },
-        .{ .name = "source-element", .body = "let mut a:[]int=[1]\nloop x in a {a[0]=2}", .diagnostic = conflict },
-        .{ .name = "source-compound", .body = "let mut a:[]int=[1]\nloop x in a {a[0]+=2}", .diagnostic = conflict },
-        .{ .name = "source-replacement", .body = "let mut a:[]int=[1]\nloop x in a {a=[2]}", .diagnostic = conflict },
-        .{ .name = "source-growth", .body = "let mut a:[]int=[1]\nloop x in a {a+=[2]}", .diagnostic = conflict },
-        .{ .name = "new-loan", .body = "let mut a:[]int=[1]\nloop x in a {let r=&a[0]\nr.* = 2}", .diagnostic = conflict },
-        .{ .name = "nested-exclusive", .body = "let mut a:[]int=[1]\nloop x in a {loop &y in a {}}", .diagnostic = conflict },
-        .{ .name = "prior-loan", .body = "let mut a:[]int=[1]\nlet r=&a\nloop &x in a {@println(r.*[0])}", .diagnostic = conflict },
-        .{ .name = "loan-source-read", .body = "let mut a:[]int=[1]\nloop &x in a {@println(a[0])}", .diagnostic = conflict },
-        .{ .name = "loan-source-growth", .body = "let mut a:[]int=[1]\nloop &x in a {a+=[2]}", .diagnostic = conflict },
-        .{ .name = "loan-new-loan", .body = "let mut a:[]int=[1]\nloop &x in a {let r=&a[0]\n}", .diagnostic = conflict },
+        .{ .name = "source-element", .body = "let mut a:[]mut int=[1]\nloop x in a {a[0]=2}", .diagnostic = conflict },
+        .{ .name = "source-compound", .body = "let mut a:[]mut int=[1]\nloop x in a {a[0]+=2}", .diagnostic = conflict },
+        .{ .name = "source-replacement", .body = "let mut a:[]mut int=[1]\nloop x in a {a=[2]}", .diagnostic = conflict },
+        .{ .name = "source-growth", .body = "let mut a:[]mut int=[1]\nloop x in a {a+=[2]}", .diagnostic = conflict },
+        .{ .name = "new-loan", .body = "let mut a:[]mut int=[1]\nloop x in a {let r=&a[0]\nr.* = 2}", .diagnostic = conflict },
+        .{ .name = "nested-exclusive", .body = "let mut a:[]mut int=[1]\nloop x in a {loop &y in a {}}", .diagnostic = conflict },
+        .{ .name = "prior-loan", .body = "let mut a:[]mut int=[1]\nlet r=&a\nloop &x in a {@println(r.*[0])}", .diagnostic = conflict },
+        .{ .name = "loan-source-read", .body = "let mut a:[]mut int=[1]\nloop &x in a {@println(a[0])}", .diagnostic = conflict },
+        .{ .name = "loan-source-growth", .body = "let mut a:[]mut int=[1]\nloop &x in a {a+=[2]}", .diagnostic = conflict },
+        .{ .name = "loan-new-loan", .body = "let mut a:[]mut int=[1]\nloop &x in a {let r=&a[0]\n}", .diagnostic = conflict },
         .{ .name = "reference-string", .body = "let a=\"é😀\"\nloop &x in a {}", .diagnostic = unsupported },
         .{ .name = "reference-range", .body = "loop &x in 0..2 {}", .diagnostic = unsupported },
         .{ .name = "reference-temporary", .body = "loop &x in [true] {}", .diagnostic = unsupported },
@@ -8293,9 +8303,9 @@ fn addIterationCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: 
         .{ .name = "readonly-assignment", .body = "let a:[]int=[1]\nloop &x in a {x.* = 2}", .diagnostic = immutable },
         .{ .name = "readonly-compound", .body = "let a:[]int=[1]\nloop &x in a {x.* += 2}", .diagnostic = immutable },
         .{ .name = "readonly-field", .body = "let a=[R.[n=1]]\nloop &x in a {x.*.n += 1}", .diagnostic = immutable },
-        .{ .name = "escape-return", .body = "let mut a:[]int=[1]\nloop &x in a {return &x.*}", .diagnostic = reborrow },
-        .{ .name = "escape-array", .body = "let mut a:[]int=[1]\nloop &x in a {let escaped=[&x.*]\n}", .diagnostic = reborrow },
-        .{ .name = "escape-binding", .body = "let mut a:[]int=[1]\nloop &x in a {let r=&x.*\n}", .diagnostic = reborrow },
+        .{ .name = "escape-return", .body = "let mut a:[]mut int=[1]\nloop &x in a {return &x.*}", .diagnostic = reborrow },
+        .{ .name = "escape-array", .body = "let mut a:[]mut int=[1]\nloop &x in a {let escaped=[&x.*]\n}", .diagnostic = reborrow },
+        .{ .name = "escape-binding", .body = "let mut a:[]mut int=[1]\nloop &x in a {let r=&x.*\n}", .diagnostic = reborrow },
         .{ .name = "escape-scope", .body = "let a:[]int=[1]\nloop &x in a {}\n@println(x)", .diagnostic = "unknown name" },
     }) |case| {
         const source = b.fmt("invalid-{s}.nov", .{case.name});
@@ -8341,7 +8351,7 @@ fn addIterationContinuationCliTests(b: *std.Build, exe: *std.Build.Step.Compile,
         \\    @println("")
         \\    loop n in 2..=4 : @print(n) {} else { @println(" range") }
         \\    loop x, r, i in [7, 8], "é😀", 9.. : @println(x, r, i) { continue }
-        \\    let mut a: []int = [1, 2]
+        \\    let mut a: []mut int = [1, 2]
         \\    loop &x in a : x.* += 10 { x.* *= 2 }
         \\    @println(a[0], a[1])
         \\    loop &x, i in a, @as(int, 0).. : {

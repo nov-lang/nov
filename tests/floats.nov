@@ -72,7 +72,7 @@ let mutation_copies_and_generic_containers: () = {
         sample.*.value *= 2
     }
     @assert(saved[0].value == 1.5 and samples[0].value == 3)
-    let mut numbers: []f32 = [1, 2]
+    let mut numbers: []mut f32 = [1, 2]
     let first = &numbers[0]
     first.* += step
     first.* /= 2

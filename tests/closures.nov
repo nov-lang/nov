@@ -67,7 +67,7 @@ let outer_updates = () {
 
 @[test]
 let array_copies = () {
-    let mut items: []int = [1]
+    let mut items: []mut int = [1]
     let saved = items
     let snapshot = () -> int { saved[0] }
     let update = () { items[0] += 1 }

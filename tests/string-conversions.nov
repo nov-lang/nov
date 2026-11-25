@@ -37,7 +37,7 @@ let expectInvalid: (bytes: []u8) = {
 let empty_ascii_and_nul: () = {
     expectValid([], "")
     expectValid([0, 1, 0x41, 0x7F, 0], "\0\u{1}A\u{7F}\0")
-    let mut ascii: []u8 = []
+    let mut ascii: []mut u8 = []
     let mut byte: u8 = 0
     loop {
         ascii += [byte]
@@ -135,15 +135,15 @@ let invalid_continuations_and_truncation: () = {
 let exact_bytes_no_normalization_and_copy_isolation: () = {
     let mut source = "prefix:é😀\0:suffix"
     let view = source[7..10]
-    let mut bytes = std.string.toBytes(view)
+    let mut bytes = @clone(std.string.toBytes(view))
     let original = std.string.fromBytes(bytes).unwrapOr("bad")
-    let mut second = std.string.toBytes(view)
+    let mut second = @clone(std.string.toBytes(view))
     bytes[0] = 0xFF
     second[0] = 0
     source = "replacement"
     @assert(source == "replacement" and view == "é😀\0" and original == view)
     expectInvalid(bytes)
-    let mut input: []u8 = [0x41, 0, 0xC3, 0xA9]
+    let mut input: []mut u8 = [0x41, 0, 0xC3, 0xA9]
     let snapshot = std.string.fromBytes(input).unwrapOr("bad")
     @assert(input[0] == 0x41 and input[2] == 0xC3)
     input[0] = 0xFF
@@ -202,7 +202,7 @@ let propagation_error_matching_and_first_class_wrappers: () = {
 }
 
 let main: () = {
-    let mut bytes = std.string.toBytes("Aé😀")
+    let mut bytes = @clone(std.string.toBytes("Aé😀"))
     @println("UTF-8 bytes:", bytes)
     let text = std.string.fromBytes(bytes).unwrapOr("bad")
     @println("Round trip:", text)

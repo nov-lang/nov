@@ -59,7 +59,7 @@ let mixed_ordering_resolves_reversed_signatures: () = {
     @assert(vector < 3.0 and vector > 1.0)
     @assert(1.0 < vector and 3.0 > vector)
     @assert(vector <= 2.0 and 2.0 >= vector)
-    let mut seen: []int = []
+    let mut seen: []mut int = []
     let left = () -> Vector {
         seen += [1]
         vector

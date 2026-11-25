@@ -113,7 +113,7 @@ let Probe = struct {
 
 @[test]
 let eager_arguments_and_bounds_first_comparison_order: () = {
-    let mut events: []int = []
+    let mut events: []mut int = []
     let compare = (a: int, b: int) -> bool {
         events += [a, b]
         true
@@ -139,7 +139,7 @@ let eager_arguments_and_bounds_first_comparison_order: () = {
 
 @[test]
 let snapshots_shared_cells_and_unevaluated_queries: () = {
-    let mut source: []Probe = []
+    let mut source: []mut Probe = []
     let mut calls = 0
     let mutate = (a: int, b: int) -> bool {
         calls += 1

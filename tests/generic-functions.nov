@@ -101,7 +101,7 @@ let stored_contextual_callbacks: () = {
     @assert(slot(4) == 4)
     let branch: Callback = if true { identity } else { identityAlias }
     @assert(branch(5) == 5)
-    let mut callbacks: []Callback = [identity, increment, identityAlias]
+    let mut callbacks: []mut Callback = [identity, increment, identityAlias]
     let saved = callbacks
     callbacks[0] = increment
     callbacks += [identity]
@@ -118,7 +118,7 @@ let nominal_box: () = {
 
 @[test]
 let returned_closures_and_array_copies: () = {
-    let mut values: []str = ["before"]
+    let mut values: []mut str = ["before"]
     let saved = snapshot(values)
     let copied = saved()
     values[0] = "after"

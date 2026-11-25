@@ -1172,7 +1172,7 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
         .{ .name = "contains", .argument = mutable, .second = integer, .result = boolean },
         .{ .name = "minimum", .argument = mutable, .result = integer },
         .{ .name = "literal", .argument = integer, .result = readonly },
-        .{ .name = "mutableLiteral", .argument = integer, .result = null },
+        .{ .name = "mutableLiteral", .argument = integer, .result = mutable },
     }) |case| {
         const ref: Ref = .{ .module = &module, .id = module.lookup(case.name).? };
         const arguments = [_]Argument{
@@ -1425,7 +1425,7 @@ fn testReferenceFieldQueries(allocator: std.mem.Allocator) !void {
         .{ .expression = "@clear(p.*.items)" },
         .{ .expression = "p.inner.n=2", .mutable = false, .diagnostic = .immutable_assignment },
         .{ .expression = "p.inner.n+=2", .mutable = false, .diagnostic = .immutable_assignment },
-        .{ .expression = "@clear(p.items)", .mutable = false, .diagnostic = .immutable_assignment },
+        .{ .expression = "@clear(p.items)", .mutable = false },
         .{ .expression = "@clear(p.rows[0])", .diagnostic = .unsupported_assignment_target },
         .{ .expression = "p.items[0]=4", .diagnostic = .unsupported_assignment_target },
         .{ .expression = "p.items[0]+=4", .diagnostic = .unsupported_assignment_target },
@@ -1441,7 +1441,7 @@ fn testReferenceFieldQueries(allocator: std.mem.Allocator) !void {
     for (cases) |case| {
         const source = try std.fmt.allocPrint(
             allocator,
-            "let Inner=struct{{n:int,}}\nlet R=struct{{inner:Inner,items:[]int,rows:[][]int,}}\n" ++
+            "let Inner=struct{{n:int,}}\nlet R=struct{{inner:Inner,items:[]mut int,rows:[]mut []mut int,}}\n" ++
                 "let read:(p:&`T)->int=p.inner.n\n" ++
                 "let query=@TypeOf({{let {s}r=R.[inner=Inner.[n=1],items=[1],rows=[[1]]]\nlet p=&r\n{s}}})",
             .{ if (case.mutable) "mut " else "", case.expression },
@@ -1511,14 +1511,14 @@ test "reference field indexed assignment storage shapes match executable access"
         .{ .params = "p:&mut R", .place = "p.*.items[0]", .supported = false },
         .{ .params = "p:&mut R", .place = "p.inner.items[0]", .supported = false },
         .{ .params = "p:&mut R", .place = "p.*.inner.items[0]", .supported = false },
-        .{ .params = "p:&mut []int", .place = "p.*[0]", .supported = true },
+        .{ .params = "p:&mut []mut int", .place = "p.*[0]", .supported = true },
         .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]]]\n", .place = "r.items[0]", .supported = true },
         .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]]]\n", .place = "r.inner.items[0]", .supported = true },
     };
     for (cases) |case| for ([_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=" }) |op| for ([_]bool{ false, true }) |query| {
         const source = try std.fmt.allocPrint(
             std.testing.allocator,
-            "let Inner=struct{{items:[]int,}}\nlet R=struct{{items:[]int,inner:Inner,}}\n" ++
+            "let Inner=struct{{items:[]mut int,}}\nlet R=struct{{items:[]mut int,inner:Inner,}}\n" ++
                 "let f:({s})={{\n{s}{s}{{{s}{s}4}}{s}\n}}\n",
             .{ case.params, case.setup, if (query) "let q:@TypeOf(" else "", case.place, op, if (query) ")={}" else "" },
         );
@@ -1552,7 +1552,7 @@ test "reference field indexed assignment storage shapes match executable access"
 
 fn testReferenceFieldInference(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "reference-field-inference.nov",
-        \\let Box:(T:type)->type=struct{n:T,items:[]T,}
+        \\let Box:(T:type)->type=struct{n:T,items:[]mut T,}
         \\let read:(p:&`R)->@TypeOf(p.n)=p.n
         \\let put:(p:&mut `R,v:@TypeOf(p.n))={p.n=v
         \\p.n+=v}
@@ -1630,7 +1630,7 @@ test "structural equality solver readonly aggregate inference and hooks under OO
         "let query=[] == @as([][]int,[])",
         "let query=[] in @as([][][]int,[])",
         "let query=@as([]int,[]) in [[]]",
-        "let query={let mut a=[1]\nlet p=&a\np.* == []}",
+        "let query={let mut a:[]int=[1]\nlet p=&a\np.* == []}",
         "let query=.[items=[1], flag=true] == .[items=[1], flag=false]",
         "let S=struct{items:[]int,}\nlet query=.[items=[]] == S.[items=[1]]",
         "let S=struct{items:[]int,}\nlet query=S.[items=[1]] != .[items=[]]",
@@ -1760,11 +1760,11 @@ test "structural equality solver generic equality and membership inference under
 
 fn testClearInference(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "clear-inference.nov",
-        \\let R=struct{items:[]int,}
+        \\let R=struct{items:[]mut int,}
         \\let index:()->int=0
         \\let clear:(p:&mut `T)=@clear(p.*)
         \\let f:()={let mut r=R.[items=[1]]
-        \\let mut nested=[[1]]
+        \\let mut nested:[]mut []mut int=[[1]]
         \\let q:@TypeOf(@clear(r.items))={}
         \\let n:@TypeOf(@clear(nested[index()]))={}
         \\let read=(){let t:@TypeOf(@clear(r.items))={}
@@ -1804,7 +1804,7 @@ test "clear generic inference and field TypeOf are metadata only under OOM" {
 
 test "clear query validates mutable array places without executable effects" {
     var module = try Module.init(std.testing.allocator, "clear-query-engine.nov",
-        \\let mut items:[]int=[1]
+        \\let mut items:[]mut int=[1]
         \\let query=@TypeOf(@clear(items))
     );
     defer module.deinit();
@@ -1829,12 +1829,12 @@ test "clear query and executable storage shapes agree" {
         .{ .setup = "let mut rows=[R.[a=[[1]]]]\n", .place = "rows[0].a", .supported = false },
         .{ .setup = "let mut rows=[R.[a=[[1]]]]\n", .place = "rows[0].a[0]", .supported = false },
         .{ .params = "p:&mut R", .place = "p.*.a", .supported = true },
-        .{ .params = "p:&mut [][]int", .place = "p.*[0]", .supported = true },
+        .{ .params = "p:&mut []mut []mut int", .place = "p.*[0]", .supported = true },
     };
     for (cases) |case| for ([_]bool{ false, true }) |query| {
         const expression = try std.fmt.allocPrint(std.testing.allocator, "{s}@clear({s}){s}\n", .{ if (query) "let q:@TypeOf(" else "", case.place, if (query) ")={}" else "" });
         defer std.testing.allocator.free(expression);
-        const source = try std.fmt.allocPrint(std.testing.allocator, "let R=struct{{a:[][]int,}}\nlet f:({s})={{\n{s}{s}}}\n", .{ case.params, case.setup, expression });
+        const source = try std.fmt.allocPrint(std.testing.allocator, "let R=struct{{a:[]mut []mut int,}}\nlet f:({s})={{\n{s}{s}}}\n", .{ case.params, case.setup, expression });
         defer std.testing.allocator.free(source);
         var module = try Module.init(std.testing.allocator, "clear-shape-parity.nov", source);
         defer module.deinit();
@@ -2239,11 +2239,11 @@ test "mixed operator review empty array callback inputs diagnose callsite ambigu
     const helpers =
         \\let identity:(x:`T)->`T=x
         \\let map:(items:[]`T,convert:(`T)->`U)->[]`U={
-        \\let mut result:[]`U=[]
+        \\let mut result:[]mut `U=[]
         \\loop item in items{result += [convert(item)]}
         \\result}
         \\let filter:(items:[]`T,predicate:(`T)->bool)->[]`T={
-        \\let mut result:[]`T=[]
+        \\let mut result:[]mut `T=[]
         \\loop item in items{if predicate(item){result += [item]}}
         \\result}
         \\
@@ -2930,6 +2930,91 @@ test "array weakening top-level values preserve source and invariant substitutio
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayWeakening, .{});
 }
 
+fn testArrayMutationCapabilities(allocator: std.mem.Allocator) !void {
+    for ([_]struct { body: []const u8, writable: bool = false, valid: bool = true }{
+        .{ .body = "xs[0]=1", .valid = false },
+        .{ .body = "xs += [1]", .valid = false },
+        .{ .body = "@clear(xs)", .valid = false },
+        .{ .body = "xs[0]=1", .writable = true },
+        .{ .body = "xs += [1]", .writable = true },
+        .{ .body = "@clear(xs)", .writable = true },
+        .{ .body = "xs=[1]", .writable = true, .valid = false },
+        .{ .body = "let a=[1]\na[0]=1", .valid = false },
+        .{ .body = "let mut a=[1]\na[0]=1\na += [1]\n@clear(a)" },
+        .{ .body = "let mut a:[]int=[1]\na[0]=1", .valid = false },
+        .{ .body = "let mut a:[]int=xs\na=[1]" },
+        .{ .body = "let a:[]mut int=[1]\na[0]=1\na += [1]\n@clear(a)" },
+        .{ .body = "let a:[]mut int=[1]\na=[1]", .valid = false },
+        .{ .body = "let mut a=xs\na[0]=1", .valid = false },
+        .{ .body = "let a=xs\na[0]=1", .writable = true, .valid = false },
+        .{ .body = "let mut a=@clone(xs)\na[0]=1" },
+        .{ .body = "let a:[]mut int=@clone(xs)\na[0]=1" },
+        .{ .body = "let mut a=xs+[1]\na[0]=1" },
+        .{ .body = "let a:[]mut int=xs+[1]\na[0]=1" },
+        .{ .body = "let a:[]mut int=xs\na[0]=1", .valid = false },
+        .{ .body = "let a:[]mut int=[1]\nlet p:&mut int=&a[0]\np.*=1" },
+        .{ .body = "let a:[]mut int=[1]\nlet p=&a\n@clear(p.*)" },
+        .{ .body = "let mut a:[]int=[1]\nlet p:&mut int=&a[0]\np.*=1", .valid = false },
+        .{ .body = "let a:[]mut int=[1]\nlet p:&mut []mut int=&a\n@clear(p.*)", .valid = false },
+        .{ .body = "let a:[]mut int=[1]\nloop &p in a {p.*=1}" },
+        .{ .body = "let mut a:[]int=[1]\nloop &p in a {p.*=1}", .valid = false },
+        .{ .body = "let r=.[a=@as([]mut int,[1])]\nr.a[0]=1\nr.a += [1]\n@clear(r.a)" },
+        .{ .body = "let r=.[a=@as([]mut int,[1])]\nr.a=[1]", .valid = false },
+    }) |case| {
+        const source = try std.fmt.allocPrint(allocator, "let R=struct{{a:[]mut int,}}\nlet f=(xs:[]{s}int){{{s}\n}}", .{ if (case.writable) "mut " else "", case.body });
+        defer allocator.free(source);
+        for ([_]bool{ false, true }) |query| {
+            var module = try Module.init(allocator, "array-mutation-capabilities.nov", source);
+            defer module.deinit();
+            var ir = Ir.init(allocator);
+            defer ir.deinit();
+            ir.source_len = @intCast(source.len);
+            const ref: Ref = .{ .module = &module, .id = module.lookup("f").? };
+            const result = if (query) try queryExpression(&module, &ir, ref.function().body, &.{}, &.{.{ .name = "xs", .ty = try ir.internType(.{ .array = .{ .child = try BodyChecker.defaultIntegerType(&ir), .mutable = case.writable } }) }}, &.{}) else try inferClosure(&module, &ir, ref, null, ref.span());
+            errdefer std.debug.print("array capability case (query={}): {s}\n{any}\n", .{ query, source, module.diagnostics.items });
+            try std.testing.expectEqual(case.valid, result != null);
+            if (result) |ty| try std.testing.expectEqual(try ir.internType(.void), if (query) ty else ir.getType(ty).?.function.result);
+            try std.testing.expectEqual(@as(usize, if (case.valid) 0 else 1), module.diagnostics.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+        }
+    }
+}
+
+fn testArrayMutationProbes(allocator: std.mem.Allocator) !void {
+    for ([_]bool{ false, true }) |mutable| for ([_][]const u8{ "xs[0]=x", "xs += [x]", "@clear(xs)" }) |body| {
+        const source = try std.fmt.allocPrint(allocator, "let f:(xs:[]{s}`T,x:`T)={{{s}}}", .{ if (mutable) "mut " else "", body });
+        defer allocator.free(source);
+        var module = try Module.init(allocator, "array-mutation-probes.nov", source);
+        defer module.deinit();
+        var ir = Ir.init(allocator);
+        defer ir.deinit();
+        const integer = try BodyChecker.defaultIntegerType(&ir);
+        const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = mutable } });
+        const ref: Ref = .{ .module = &module, .id = module.lookup("f").? };
+        const args = [_]Argument{ .{ .ty = array, .span = ref.span() }, .{ .ty = integer, .span = ref.span() } };
+        const expected: ?Ir.TypeId = if (mutable) try ir.internType(.void) else null;
+        try std.testing.expectEqual(expected, try probeResult(&module, &ir, ref, &args, ref.span()));
+        try std.testing.expectEqual(expected, try probeDefaultResult(&module, &ir, ref, &args, ref.span()));
+        const bindings = try infer(&module, &ir, ref, &args, null, ref.span());
+        if (bindings) |values| allocator.free(values);
+        try std.testing.expectEqual(mutable, bindings != null);
+        try std.testing.expectEqual(@as(usize, if (mutable) 0 else 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+    };
+}
+
+test "array mutation probes validate capabilities without publishing under OOM" {
+    try testArrayMutationProbes(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayMutationProbes, .{});
+}
+
+test "array mutation capabilities separate referents bindings and fresh inference under OOM" {
+    try testArrayMutationCapabilities(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayMutationCapabilities, .{});
+}
+
 const Solver = struct {
     allocator: std.mem.Allocator,
     caller: *Module,
@@ -2958,17 +3043,63 @@ const Solver = struct {
     slices: std.ArrayList(struct { base: *Term, span: Module.Span }) = .empty,
     clones: std.ArrayList(struct { operand: *Term, result: *Term, span: Module.Span }) = .empty,
     query_statements: std.ArrayList(struct { operand: *Term, span: Module.Span }) = .empty,
-    query_places: std.ArrayList(struct { operand: *Term, kind: enum { array, record, mutable_reference, borrow_array, clear_array }, span: Module.Span }) = .empty,
+    query_places: std.ArrayList(struct { operand: *Term, kind: enum { array, record, mutable_reference, borrow_array, clear_array, writable_array }, span: Module.Span }) = .empty,
+    array_bindings: std.ArrayList(struct { source: *Term, result: *Term, mutable: bool, fresh: bool, span: Module.Span }) = .empty,
     analysis: ?*const Sema = null,
     types: []const ?Ir.TypeId = &.{},
     unsupported: ?Module.Span = null,
     pending_bodies: std.ArrayList(struct { frame: Frame, depth: usize, querying: bool }) = .empty,
-    projections: std.ArrayList(struct { base: *Term, result: *Term, name: ?[]const u8, span: Module.Span, iteration: bool = false, indexing: bool = false }) = .empty,
+    projections: std.ArrayList(struct { base: *Term, result: *Term, name: ?[]const u8, span: Module.Span, iteration: bool = false, indexing: bool = false, reference: bool = false }) = .empty,
     parameters: []const *Term = &.{},
     defaults: std.ArrayList(struct { term: *Term, ty: Ir.TypeId }) = .empty,
     float_defaults_only: bool = false,
 
     const Operation = struct { tag: Ast.Node.Tag, lhs: *Term, rhs: ?*Term, result: *Term, span: Module.Span, module: *Module, node: Ast.Node.Index };
+
+    fn freshArray(ast: *const Ast, node: Ast.Node.Index) bool {
+        return switch (ast.nodes.items(.tag)[node]) {
+            .array_init, .array_init_comma, .array_init_two, .array_init_two_comma, .add => true,
+            .call, .call_one => blk: {
+                const call = ast.fullCall(node).?;
+                break :blk std.mem.eql(u8, ast.tokenSlice(ast.firstToken(call.ast.fn_expr)), "@clone");
+            },
+            .block, .block_two, .block_newline, .block_two_newline => blk: {
+                var buffer: [2]Ast.Node.Index = undefined;
+                const block = ast.fullBlock(&buffer, node).?;
+                break :blk ast.firstToken(node) == block.ast.lbrace and block.ast.statements.len == 1 and freshArray(ast, block.ast.statements[0]);
+            },
+            else => false,
+        };
+    }
+
+    fn arrayBinding(self: *Solver, source: *Term, mutable: bool, fresh: bool, span: Module.Span) Ir.BuildError!*Term {
+        const value = root(source);
+        if (value.value == .unknown) {
+            const result = try self.term(.unknown, span);
+            try self.array_bindings.append(self.allocator, .{ .source = source, .result = result, .mutable = mutable, .fresh = fresh, .span = span });
+            return result;
+        }
+        if (value.value != .array) return source;
+        const result = try self.term(.{ .array = .{ .child = value.value.array.child, .mutable = mutable } }, span);
+        if (!fresh) try self.unifyValue(result, source, span);
+        return result;
+    }
+
+    fn writableArray(self: *Solver, source: *Term, span: Module.Span) Ir.BuildError!void {
+        const value = root(source);
+        if (value.value == .array and !value.value.array.mutable) return self.fail(.immutable_assignment, span, null);
+        try self.query_places.append(self.allocator, .{ .operand = source, .kind = .writable_array, .span = span });
+    }
+
+    fn arrayReference(self: *Solver, source: *Term, span: Module.Span) Ir.BuildError!*Term {
+        const value = root(source);
+        if (value.value == .array) return self.term(.{ .reference = .{ .child = value.value.array.child, .mutable = value.value.array.mutable } }, span);
+        const result = try self.term(.unknown, span);
+        if (value.value == .unknown) {
+            try self.projections.append(self.allocator, .{ .base = source, .result = result, .name = null, .span = span, .reference = true });
+        } else try self.fail(.unsupported_borrow, span, null);
+        return result;
+    }
 
     fn constrainClone(self: *Solver, input: *Term, output: *Term, span: Module.Span) Ir.BuildError!bool {
         const operand = root(input);
@@ -3008,6 +3139,21 @@ const Solver = struct {
         var progress = true;
         while (progress and !self.failed) {
             progress = try self.resolveOperations();
+            var binding_index: usize = 0;
+            while (binding_index < self.array_bindings.items.len and !self.failed) {
+                const binding = self.array_bindings.items[binding_index];
+                if (root(binding.source).value == .unknown) {
+                    const result = root(binding.result);
+                    if (result.value == .unknown) {
+                        binding_index += 1;
+                        continue;
+                    }
+                    try self.unify(binding.source, binding.result, binding.span, 0);
+                }
+                try self.unify(binding.result, try self.arrayBinding(binding.source, binding.mutable, binding.fresh, binding.span), binding.span, 0);
+                _ = self.array_bindings.swapRemove(binding_index);
+                progress = true;
+            }
             var clone_index: usize = 0;
             while (clone_index < self.clones.items.len and !self.failed) {
                 const clone = self.clones.items[clone_index];
@@ -3038,7 +3184,14 @@ const Solver = struct {
                     i += 1;
                     continue;
                 }
-                const value = if (projection.indexing) blk: {
+                const value = if (projection.reference) blk: {
+                    const base = root(projection.base).value;
+                    if (base != .array) {
+                        try self.fail(.unsupported_borrow, projection.span, null);
+                        break :blk try self.term(.unknown, projection.span);
+                    }
+                    break :blk try self.term(.{ .reference = .{ .child = base.array.child, .mutable = base.array.mutable } }, projection.span);
+                } else if (projection.indexing) blk: {
                     const base = root(projection.base).value;
                     if (base == .array) break :blk base.array.child;
                     if (base == .known and self.ir.getType(base.known).? == .string)
@@ -3219,6 +3372,18 @@ const Solver = struct {
         var i: usize = 0;
         while (i < self.operations.items.len and !self.failed) {
             const operation = self.operations.items[i];
+            const left = root(operation.lhs);
+            if ((operation.tag == .add or operation.tag == .assign_add) and left.value == .array and operation.rhs != null and root(operation.rhs.?).value == .array) {
+                try self.unify(left.value.array.child, root(operation.rhs.?).value.array.child, operation.span, 0);
+                const result = root(operation.result);
+                if (result.value == .array) {
+                    try self.unify(result.value.array.child, left.value.array.child, operation.span, 0);
+                } else try self.unify(operation.result, try self.term(.{ .array = .{ .child = left.value.array.child } }, operation.span), operation.span, 0);
+                try self.query_operations.append(self.allocator, .{ .tag = operation.tag, .operand = operation.lhs, .span = operation.span, .module = operation.module, .node = operation.node });
+                _ = self.operations.swapRemove(i);
+                progress = true;
+                continue;
+            }
             if (operation.rhs) |rhs| {
                 if (root(rhs).value == .unknown) {
                     if (try self.operatorParameter(operation.module, operation.tag, operation.lhs, true)) |param| try self.unify(rhs, param, operation.span, 0);
@@ -3226,6 +3391,13 @@ const Solver = struct {
                 if (root(operation.lhs).value == .unknown) {
                     if (try self.operatorParameter(operation.module, operation.tag, rhs, false)) |param| try self.unify(operation.lhs, param, operation.span, 0);
                 }
+            }
+            if (operation.rhs) |rhs| {
+                const x = root(operation.lhs).value;
+                const y = root(rhs).value;
+                if ((x == .known and !self.nominalOperand(operation.lhs) and y == .unknown) or
+                    (y == .known and !self.nominalOperand(rhs) and x == .unknown))
+                    try self.unify(operation.lhs, rhs, operation.span, 0);
             }
             if (self.scalarOperand(operation.lhs) and (if (operation.rhs) |rhs| self.scalarOperand(rhs) else true)) {
                 if (operation.rhs) |rhs| try self.unify(operation.lhs, rhs, operation.span, 0);
@@ -3378,11 +3550,12 @@ const Solver = struct {
                 .array, .borrow_array, .clear_array => operand.value == .array,
                 .record => operand.value == .structural or (operand.value == .nominal and !self.tagged(operand)) or (operand.value == .known and self.ir.getType(operand.value.known).? == .record and !self.ir.getType(operand.value.known).?.record.tagged),
                 .mutable_reference => operand.value == .reference and operand.value.reference.mutable,
+                .writable_array => operand.value == .array and operand.value.array.mutable,
             };
             if (!valid) try self.fail(switch (place.kind) {
                 .borrow_array => .unsupported_borrow,
                 .clear_array => .expression_type_mismatch,
-                .mutable_reference => .immutable_assignment,
+                .mutable_reference, .writable_array => .immutable_assignment,
                 .array => .unsupported_assignment_target,
                 .record => .unsupported_assignment_target,
             }, place.span, null);
@@ -4349,23 +4522,16 @@ const Solver = struct {
         const parent = frame.loop;
         frame.loop = &context;
         defer frame.loop = parent;
-        for (bindings, sources, values) |binding, source, value| {
+        for (bindings, values) |binding, value| {
             const by_ref = ast.nodes.items(.tag)[binding] == .ref_of;
             const capture = if (by_ref) ast.nodes.items(.data)[binding].rhs else binding;
             const element = try self.iterationElement(value, span);
-            var mutable = false;
-            if (by_ref and ast.nodes.items(.tag)[source] == .identifier) {
-                const name = ast.tokenSlice(ast.firstToken(source));
-                // Consult only owners, never bindings introduced by this zip.
-                for (frame.locals.items[0..scope]) |local| {
-                    if (std.mem.eql(u8, local.name, name)) mutable = local.mutable;
-                }
-            }
+
             const token = ast.firstToken(capture);
             const name = ast.tokenSlice(token);
             if (!std.mem.eql(u8, name, "_")) try self.validateBindingName(frame, token, scope);
             const term_value = if (by_ref)
-                try self.term(.{ .reference = .{ .child = element, .mutable = mutable } }, span)
+                try self.arrayReference(value, span)
             else
                 element;
             if (!std.mem.eql(u8, name, "_")) try frame.locals.append(self.allocator, .{ .name = name, .term = term_value });
@@ -4508,18 +4674,20 @@ const Solver = struct {
 
         if (ast.nodes.items(.tag)[base] != .identifier and ast.nodes.items(.tag)[base] != .deref)
             return self.fail(.unsupported_assignment_target, span, null);
-        try self.writablePlace(frame, node, depth + 1);
+        try self.writablePlace(frame, node, true, depth + 1);
     }
 
-    fn writablePlace(self: *Solver, frame: *Frame, node: Ast.Node.Index, depth: usize) Ir.BuildError!void {
+    fn writablePlace(self: *Solver, frame: *Frame, node: Ast.Node.Index, content: bool, depth: usize) Ir.BuildError!void {
         const module = frame.ref.module;
         const ast = &module.source.ast;
         const span = module.tokenSpan(ast.firstToken(node));
         if (depth >= max_depth) return self.fail(.generic_function_limit, span, null);
         const data = ast.nodes.items(.data)[node];
+        const referent = content and root(try self.expression(frame, node, depth + 1)).value == .array;
+        if (referent) try self.writableArray(try self.expression(frame, node, depth + 1), span);
         if (globalReference(frame, node)) |ref| {
             const decl = ref.module.getDeclaration(ref.id).?;
-            if (!ref.module.source.ast.decl(decl.node).ast.is_mutable) try self.fail(.immutable_assignment, span, decl.name_span);
+            if (!referent and !ref.module.source.ast.decl(decl.node).ast.is_mutable) try self.fail(.immutable_assignment, span, decl.name_span);
             return;
         }
         switch (ast.nodes.items(.tag)[node]) {
@@ -4530,7 +4698,7 @@ const Solver = struct {
                     i -= 1;
                     const local = frame.locals.items[i];
                     if (!std.mem.eql(u8, local.name, name)) continue;
-                    if (!local.mutable) try self.fail(.immutable_assignment, span, null);
+                    if (!referent and !local.mutable) try self.fail(.immutable_assignment, span, null);
                     return;
                 }
                 try self.fail(.immutable_assignment, span, null);
@@ -4538,8 +4706,10 @@ const Solver = struct {
             .deref => {
                 if (ast.nodes.items(.tag)[data.lhs] != .identifier) return self.fail(.unsupported_assignment_target, span, null);
                 const reference = root(try self.expression(frame, data.lhs, depth + 1));
-                if (reference.value == .reference and !reference.value.reference.mutable) return self.fail(.immutable_assignment, span, null);
-                try self.query_places.append(self.allocator, .{ .operand = reference, .kind = .mutable_reference, .span = span });
+                if (!referent) {
+                    if (reference.value == .reference and !reference.value.reference.mutable) return self.fail(.immutable_assignment, span, null);
+                    try self.query_places.append(self.allocator, .{ .operand = reference, .kind = .mutable_reference, .span = span });
+                }
             },
             .field_access, .array_access => {
                 if (ast.nodes.items(.tag)[node] == .array_access and ast.hasTrailingComma(node))
@@ -4571,10 +4741,14 @@ const Solver = struct {
                     }
                 }
                 try self.query_places.append(self.allocator, .{ .operand = base, .kind = if (ast.nodes.items(.tag)[node] == .field_access) .record else .array, .span = span });
-                if (implicit) {
-                    if (!source.value.reference.mutable) return self.fail(.immutable_assignment, span, null);
-                    try self.query_places.append(self.allocator, .{ .operand = source, .kind = .mutable_reference, .span = span });
-                } else try self.writablePlace(frame, data.lhs, depth + 1);
+                if (!referent and ast.nodes.items(.tag)[node] == .array_access) {
+                    try self.writableArray(base, span);
+                } else if (!referent) {
+                    if (implicit) {
+                        if (!source.value.reference.mutable) return self.fail(.immutable_assignment, span, null);
+                        try self.query_places.append(self.allocator, .{ .operand = source, .kind = .mutable_reference, .span = span });
+                    } else try self.writablePlace(frame, data.lhs, false, depth + 1);
+                }
             },
             else => try self.fail(.unsupported_assignment_target, span, null),
         }
@@ -4808,6 +4982,10 @@ const Solver = struct {
                     }
                     if (ast.nodes.items(.tag)[operand] == .array_access) try self.query_places.append(self.allocator, .{ .operand = try self.expression(frame, owner, depth + 1), .kind = .borrow_array, .span = span });
                 }
+                if (ast.nodes.items(.tag)[operand] == .array_access) {
+                    _ = try self.expression(frame, operand, depth + 1);
+                    return self.arrayReference(try self.expression(frame, owner, depth + 1), span);
+                }
                 return self.term(.{ .reference = .{ .child = try self.expression(frame, operand, depth + 1), .mutable = mutable } }, span);
             },
             .deref => {
@@ -4836,11 +5014,11 @@ const Solver = struct {
             .assign, .assign_add, .assign_sub, .assign_mul, .assign_div, .assign_mod => {
                 const lhs = try self.expression(frame, data.lhs, depth + 1);
                 if (root(lhs).value == .never) return lhs;
-                if (self.querying) {
-                    try self.writablePlace(frame, data.lhs, depth + 1);
-                    try self.query_assignments.append(self.allocator, .{ .operand = lhs, .module = module, .node = node });
+                if (self.querying or root(lhs).value == .array or ast.nodes.items(.tag)[data.lhs] == .array_access or ast.nodes.items(.tag)[data.lhs] == .deref) {
+                    try self.writablePlace(frame, data.lhs, ast.nodes.items(.tag)[node] == .assign_add, depth + 1);
                 }
-                const rhs = try self.expression(frame, data.rhs, depth + 1);
+                if (self.querying) try self.query_assignments.append(self.allocator, .{ .operand = lhs, .module = module, .node = node });
+                const rhs = try self.expressionExpected(frame, data.rhs, if (ast.nodes.items(.tag)[node] == .assign and root(lhs).value == .array) lhs else null, depth + 1);
                 if (root(rhs).value == .never) return rhs;
                 if (ast.nodes.items(.tag)[node] == .assign) {
                     if (root(lhs).value == .array)
@@ -4889,6 +5067,8 @@ const Solver = struct {
                 const rhs = if (reverse) first else second;
                 const result = if (operatorHook(ast.nodes.items(.tag)[node]).?.returnsBool())
                     try self.fromType(try self.ir.internType(.boolean), span, 0)
+                else if (ast.nodes.items(.tag)[node] == .add and (root(lhs).value == .array or root(rhs).value == .array))
+                    try self.term(.{ .array = .{ .child = if (root(lhs).value == .array) root(lhs).value.array.child else root(rhs).value.array.child, .mutable = expected != null and root(expected.?).value == .array and root(expected.?).value.array.mutable } }, span)
                 else
                     try self.term(.unknown, span);
                 try self.operations.append(self.allocator, .{ .tag = ast.nodes.items(.tag)[node], .lhs = lhs, .rhs = rhs, .result = result, .span = span, .module = module, .node = node });
@@ -5150,7 +5330,7 @@ const Solver = struct {
                     if (root(value).value == .never) return value;
                     try self.unify(element, value, span, 0);
                 }
-                return self.term(.{ .array = .{ .child = element } }, span);
+                return self.term(.{ .array = .{ .child = element, .mutable = context != null and context.?.value == .array and context.?.value.array.mutable } }, span);
             },
             .block, .block_two, .block_newline, .block_two_newline => {
                 const scope = frame.locals.items.len;
@@ -5214,11 +5394,12 @@ const Solver = struct {
                                 }
                             }
                         }
+                        if (decl.ast.type_node == 0) value = try self.arrayBinding(value, decl.ast.is_mutable, freshArray(ast, decl.ast.init_node), module.tokenSpan(ast.firstToken(statement)));
                         if (self.querying) try self.query_locals.append(self.allocator, .{ .operand = value, .module = module, .node = statement });
                         try frame.locals.append(self.allocator, .{ .name = ast.tokenSlice(decl.ast.let_token + 1 + @intFromBool(decl.ast.is_mutable)), .term = value, .mutable = decl.ast.is_mutable });
                         result = try self.fromType(try self.ir.internType(.void), span, 0);
                     } else {
-                        result = try self.expressionExpected(frame, statement, if (!self.querying or statement_index + 1 == statements.len) expected else null, depth + 1);
+                        result = try self.expressionExpected(frame, statement, if (statement_index + 1 == statements.len) expected else null, depth + 1);
                         if (self.querying and statement_index + 1 < statements.len) try self.query_statements.append(self.allocator, .{ .operand = result, .span = module.tokenSpan(ast.firstToken(statement)) });
                     }
                     if (root(result).value == .never) {
@@ -5446,7 +5627,7 @@ const Solver = struct {
                                             if (!reference.value.reference.mutable) try self.fail(.immutable_assignment, span, null);
                                             if (self.querying) try self.query_places.append(self.allocator, .{ .operand = reference, .kind = .mutable_reference, .span = span });
                                         }
-                                    } else if (formal.value.reference.mutable) try self.writablePlace(frame, place, depth + 1);
+                                    } else if (formal.value.reference.mutable) try self.writablePlace(frame, place, false, depth + 1);
                                     try self.unify(formal.value.reference.child, receiver, span, 0);
                                 } else try self.unifyArgument(f.params[0], receiver, span);
                             }
@@ -5587,7 +5768,7 @@ fn testReferenceParameterInference(allocator: std.mem.Allocator) !void {
         \\R.put(p,6)
         \\let receiver=R.[]
         \\let e:u8=receiver.get(p)
-        \\let mut items:[]u8=[0]
+        \\let mut items:[]mut u8=[0]
         \\set(&items[0],7)
         \\@println(a,b,c,d,e,read(p),gets(&items[0]))
         \\}

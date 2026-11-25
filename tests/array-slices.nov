@@ -32,7 +32,7 @@ let omitted_negative_inclusive_and_empty_bounds: () = {
 let recursive_storage_is_independent: () = {
     let mut source = [[1], [2], [3]]
     let mut selected = source[1..]
-    let mut copied = selected
+    let mut copied = @clone(selected)
     selected[0] = [9]
     copied[1] = [8]
     source[1] = [7]
@@ -40,7 +40,7 @@ let recursive_storage_is_independent: () = {
     @assert(selected == [[9], [3]] and copied == [[2], [8]])
     let payloads: []std.Option([]int) = [.some[[1]], .some[[2]]]
     let sliced = payloads[..=0]
-    let mut payload = sliced[0].unwrapOr([])
+    let mut payload = @clone(sliced[0].unwrapOr([]))
     payload[0] = 9
     @assert(payloads[0].unwrapOr([]) == [1] and sliced[0].unwrapOr([]) == [1])
 }
@@ -93,7 +93,7 @@ let exact_types_generic_callbacks_and_storable_elements: () = {
 @[test]
 let base_precedes_bounds_and_queries_have_no_effects: () = {
     let mut source = [1, 2, 3, 4]
-    let mut events: []int = []
+    let mut events: []mut int = []
     let base = () -> []int {
         events += [1]
         source

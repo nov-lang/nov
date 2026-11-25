@@ -7,22 +7,27 @@ and full capability/alias-safety model below still need implementation.
 ## Incremental implementation progress
 
 - Array capability parser/AST and canonical type metadata distinguish `[]T` and
-  `[]mut T`; this is not full runtime capability enforcement or shared storage.
+  `[]mut T`. Referent capability checks and independent binding mutability are
+  enforced; shared runtime storage is not implemented yet.
 - Explicit writable-to-readonly **top-level value** weakening is implemented in
   `BodyChecker` and `GenericFunctions`, lowering via zero-copy `Ir.array_readonly`.
   Child types remain exact; nested conversions, function-signature variance and
   readonly-to-writable upgrades reject. Bare generic `T` preserves the entire
   capability; readonly `[]T` patterns may accept writable outer handles.
-- Literal inference and existing binding-mutability enforcement are **unchanged**.
-  The binding/capability table and shared-alias examples below describe the approved
-  destination, not current enforcement. Runtime shared array objects are not yet
-  implemented; ordinary transfers still use their old recursive-copy semantics.
+- The binding/capability table below is enforced. Unannotated `let` arrays infer
+  readonly, `let mut` arrays writable; readonly sources cannot be upgraded. Fresh
+  literals, clones and concatenations accept writable context. Ordinary `[]T`
+  parameters are readonly; `[]mut T` permits mutation independently of rebinding.
+  Array element references follow the array capability, whole-handle references
+  follow binding mutability. Library builders and fixtures have been migrated.
+  Runtime shared array objects are not yet implemented; ordinary transfers still
+  use their old recursive-copy semantics.
 - `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
   readonly arguments, returns, `@as`, exact/pattern generics, callback invariance,
   effect-free queries, direct bindings/expressions and nested constructor fields.
   The gate includes actual default/debug/release Nov tests, semantic and emit-C
-  rejection checks, without asserting future alias visibility. Mixed-capability
-  conditional coverage currently exposes a compiler failure and is retained.
+  rejection checks, capability inference and mutation restrictions, without
+  asserting future alias visibility. Mixed-capability conditionals pass.
 - `@clone(value)` is implemented separately from the shared-array migration:
   exactly one ordinary operand, recursive array/struct/active-union detachment,
   shared immutable string bytes and closure environments, and void forwarding.

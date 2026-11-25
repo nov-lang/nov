@@ -2,7 +2,7 @@ let std = @import("std")
 
 let Config = struct {
     count: uint = 3,
-    names: []str = ["Ada"],
+    names: []mut str = ["Ada"],
 }
 let Holder = struct {
     config: @TypeOf(@default(Config)),
@@ -150,7 +150,7 @@ let generic_default_inference_and_reference_places: () = {
     @assert(defaultLike(Override.[ value = 3 ]).value == 9)
     let defaults = std.array.map([Config.[ count = 8 ], Config.[ count = 9 ]], defaultLike)
     @assert(defaults == [Config.[], Config.[]])
-    let mut values: []uint = [1, 2]
+    let mut values: []mut uint = [1, 2]
     @assert(std.mem.take(&values[-1]) == 2)
-    @assert(values == @as([]uint, [1, 0]))
+    @assert(@as([]uint, values) == @as([]uint, [1, 0]))
 }
