@@ -1737,7 +1737,8 @@ pub const Node = struct {
         /// lhs is the `mut` token index if any.
         ref_type,
 
-        /// `[]rhs`. lhs is unused.
+        /// `[]rhs` or `[]mut rhs`. main_token is the `[`.
+        /// lhs is the optional `mut` token index (0 for readonly); rhs is the child type.
         array_type,
         /// `lhs[rhs]`.
         /// rhs is the `range` node index.

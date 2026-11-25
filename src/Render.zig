@@ -593,6 +593,9 @@ fn renderExpressionContext(self: *Render, node: Ast.Node.Index, space: Space, co
         .array_type => {
             try self.renderToken(main_tokens[node], .none); // [
             try self.renderToken(main_tokens[node] + 1, .none); // ]
+            if (datas[node].lhs != 0) {
+                try self.renderToken(datas[node].lhs, .space); // mut
+            }
             return self.renderExpression(datas[node].rhs, space);
         },
 

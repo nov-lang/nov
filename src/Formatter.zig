@@ -299,8 +299,8 @@ fn sameStructure(a: Ast, b: Ast) bool {
             .attr_one => if (!std.mem.eql(u8, a.tokenSlice(x.lhs), b.tokenSlice(y.lhs)) or x.rhs != y.rhs) return false,
             .identifier, .inferred_type, .type_variable, .number_literal, .char_literal, .string_literal, .builtin_literal, .enum_literal => {},
             // The parser leaves unused node data undefined; never read it.
-            .ref_of, .negation, .bool_not, .bit_not, .@"return", .array_type => if (x.rhs != y.rhs) return false,
-            .ref_type => if ((x.lhs == 0) != (y.lhs == 0) or x.rhs != y.rhs) return false,
+            .ref_of, .negation, .bool_not, .bit_not, .@"return" => if (x.rhs != y.rhs) return false,
+            .array_type, .ref_type => if ((x.lhs == 0) != (y.lhs == 0) or x.rhs != y.rhs) return false,
             .field_access, .unwrap, .deref => if (x.lhs != y.lhs or !std.mem.eql(u8, a.tokenSlice(x.rhs), b.tokenSlice(y.rhs))) return false,
             .@"continue" => if ((x.lhs == 0) != (y.lhs == 0)) return false,
             else => if (x.lhs != y.lhs or x.rhs != y.rhs) return false,
@@ -880,6 +880,45 @@ test "executable local blocks round trip" {
         defer std.testing.allocator.free(formatted);
         try expectFormatted(source, formatted);
     }
+}
+
+test "array capability syntax formats nested types refs signatures and trailing lists under OOM" {
+    for ([_][2][:0]const u8{
+        .{ "let A=[]mut   int", "let A = []mut int\n" },
+        .{ "let A=[]mut []int\nlet B=[] []mut int", "let A = []mut []int\nlet B = [][]mut int\n" },
+        .{ "let A=[]\nmut\nint\nlet B=[]\nint", "let A = []mut int\nlet B = []int\n" },
+        .{ "let f:(a:&mut []mut `T)->[]mut `T=a.*", "let f: (a: &mut []mut `T) -> []mut `T = a.*\n" },
+        .{ "let A=[]mut &mut int\nlet B=[]mut (int)->[]mut int", "let A = []mut &mut int\nlet B = []mut (int) -> []mut int\n" },
+        .{ "let x=@as([]mut @TypeOf(n),[])", "let x = @as([]mut @TypeOf(n), [])\n" },
+        .{ "let x=Option([]mut []int,[] []mut int,)", "let x = Option(\n    []mut []int,\n    [][]mut int,\n)\n" },
+        .{ "let T=@TypeOf(@as([]mut int,[],))", "let T = @TypeOf(@as(\n    []mut int,\n    [],\n))\n" },
+    }) |fixture| {
+        errdefer std.debug.print("array capability formatter fixture: {s}\n", .{fixture[0]});
+        try expectFormatted(fixture[0], fixture[1]);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchFormatAllocationFailures, .{fixture[0]});
+    }
+    for ([_][:0]const u8{
+        "let f:()={let a:[]mut int=[]\nlet mut b:[]int=[]\nlet c:&[]mut int=&a\n}",
+        "let f:(a:[]mut `T,)->[]mut `T=a\nlet A=[]mut Option([]mut int,)",
+        "let A=[] ; capability\nmut ; element\nint",
+        "let T=@TypeOf(@as([]mut []int,[],))\nlet s=\"{@as([]mut int, [])}\"",
+    }) |source| {
+        const result = try format(std.testing.allocator, source);
+        defer std.testing.allocator.free(result);
+        try expectFormatted(source, result);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchFormatAllocationFailures, .{source});
+    }
+}
+
+test "array capability syntax structure compares mutability not token indices" {
+    var readonly = try Parser.parse(std.testing.allocator, "let A=[]int");
+    defer readonly.deinit(std.testing.allocator);
+    var writable = try Parser.parse(std.testing.allocator, "let A=[]mut int");
+    defer writable.deinit(std.testing.allocator);
+    var multiline = try Parser.parse(std.testing.allocator, "let A=[]\nmut\nint");
+    defer multiline.deinit(std.testing.allocator);
+    try std.testing.expect(!sameStructure(readonly, writable));
+    try std.testing.expect(sameStructure(writable, multiline));
 }
 
 test "local reference annotations format independently of binding mutability and survive OOM" {

@@ -378,12 +378,7 @@ fn parseDecl(self: *Parser) Error!Node.Index {
     const initializer = if (self.eatToken(.equal) != null) blk: {
         // []T is unambiguous here; [] and [values] remain runtime literals.
         // Keep this restricted to declaration RHSs, not general expressions.
-        if (type_expr == null_node and self.token_tags[self.tok_i] == .l_bracket and
-            self.token_tags[self.tok_i + 1] == .r_bracket and
-            (self.token_tags[self.tok_i + 2] == .identifier or
-                self.token_tags[self.tok_i + 2] == .l_bracket or
-                self.token_tags[self.tok_i + 2] == .l_paren or
-                self.token_tags[self.tok_i + 2] == .period_period))
+        if (type_expr == null_node and self.startsArrayType())
             break :blk try self.expectTypeExpr();
         break :blk try self.expectExpr();
     } else null_node;
@@ -1288,7 +1283,7 @@ fn parseCurlySuffixExpr(self: *Parser) Error!Node.Index {
 
 /// TypeExpr <- PrefixTypeOp* SuffixExpr
 /// PrefixTypeOp <- AMPERSAND KEYWORD_mut? / ArrayTypeStart
-/// ArrayTypeStart <- LBRACKET RBRACKET
+/// ArrayTypeStart <- LBRACKET RBRACKET KEYWORD_mut?
 fn parseTypeExpr(self: *Parser) Error!Node.Index {
     switch (self.token_tags[self.tok_i]) {
         .period_period => {
@@ -1318,11 +1313,14 @@ fn parseTypeExpr(self: *Parser) Error!Node.Index {
             // TODO: probably try to have []T and if it's fail fallback to parseSuffixExpr
             const lbracket = self.nextToken();
             _ = try self.expectToken(.r_bracket);
+            self.eatNewLines();
+            const mutable = self.eatToken(.keyword_mut) orelse 0;
+            self.eatNewLines();
             return self.addNode(.{
                 .tag = .array_type,
                 .main_token = lbracket,
                 .data = .{
-                    .lhs = undefined,
+                    .lhs = mutable,
                     .rhs = try self.expectTypeExpr(),
                 },
             });
@@ -1339,12 +1337,20 @@ fn expectTypeExpr(self: *Parser) Error!Node.Index {
     return node;
 }
 
+fn startsArrayType(self: *Parser) bool {
+    if (self.token_tags[self.tok_i] != .l_bracket or self.token_tags[self.tok_i + 1] != .r_bracket) return false;
+    var next = self.tok_i + 2;
+    while (self.token_tags[next] == .newline) : (next += 1) {}
+    return switch (self.token_tags[next]) {
+        .keyword_mut, .identifier, .type_variable, .builtin, .l_bracket, .l_paren, .ampersand, .period_period => true,
+        else => false,
+    };
+}
+
 fn expectCallArg(self: *Parser) Error!Node.Index {
-    // []T is unambiguous in an argument; [] alone remains an array literal.
+    // []T and []mut T are unambiguous; [] alone remains an array literal.
     // The semantic callee decides whether this argument is a type or a value.
-    if (self.token_tags[self.tok_i] == .l_bracket and self.token_tags[self.tok_i + 1] == .r_bracket and
-        (self.token_tags[self.tok_i + 2] == .identifier or self.token_tags[self.tok_i + 2] == .l_bracket or self.token_tags[self.tok_i + 2] == .l_paren or self.token_tags[self.tok_i + 2] == .period_period))
-        return self.expectTypeExpr();
+    if (self.startsArrayType()) return self.expectTypeExpr();
     return self.expectExpr();
 }
 
@@ -2745,6 +2751,51 @@ test "parser ownership survives allocation failures" {
         "let a =\nlet b =\nlet c =\nlet d =\nlet e =\nlet f =\nlet g =\nlet h =",
     };
     for (sources) |source| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+    }
+}
+
+test "array capability syntax owns optional mut tokens and nested child types" {
+    for ([_][:0]const u8{ "[]int", "[]mut int", "[]mut []int", "[] []mut int", "[]\nmut\nint" }, 0..) |syntax, i| {
+        const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "let A = {s}", .{syntax}, 0);
+        defer std.testing.allocator.free(source);
+        var ast = try parse(std.testing.allocator, source);
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+        const node = ast.decl(ast.rootDecls()[0]).ast.init_node;
+        try std.testing.expectEqual(Node.Tag.array_type, ast.nodes.items(.tag)[node]);
+        const data = ast.nodes.items(.data)[node];
+        try std.testing.expectEqual(i == 1 or i == 2 or i == 4, data.lhs != 0);
+        if (data.lhs != 0) try std.testing.expectEqualStrings("mut", ast.tokenSlice(data.lhs));
+        try std.testing.expectEqualStrings("[", ast.tokenSlice(ast.firstToken(node)));
+        try std.testing.expectEqual(ast.lastToken(data.rhs), ast.lastToken(node));
+        if (i == 2 or i == 3) {
+            try std.testing.expectEqual(Node.Tag.array_type, ast.nodes.items(.tag)[data.rhs]);
+            try std.testing.expectEqual(i == 3, ast.nodes.items(.data)[data.rhs].lhs != 0);
+        }
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+    }
+}
+
+test "array capability syntax parses signatures generics refs builtins and trailing lists" {
+    for ([_][:0]const u8{
+        "let f: (a: []mut `T, b: &mut []mut `T,) -> []mut `T = a",
+        "let A = []mut &mut int\nlet B = []mut (int) -> []mut int",
+        "let A = []mut Option([]mut int,)\nlet B = Option([]mut []int, [] []mut int,)",
+        "let x = @as([]\nmut\n[]int, [],)\nlet T = @TypeOf(@as([]mut int, [],))",
+        "let A = []mut @TypeOf(x)\nlet f: () = {let a: &[]mut int = &x\nlet mut b: []int = []\n}",
+        "let x = f([]mut &int, []`T, []@TypeOf(x), [], [1, 2,],)",
+    }) |source| {
+        var ast = try parse(std.testing.allocator, source);
+        defer ast.deinit(std.testing.allocator);
+        errdefer std.debug.print("array capability parser fixture: {s}\n", .{source});
+        try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+    }
+    for ([_][:0]const u8{ "let A = []mut", "let A: []mut = []", "let A = f([]mut,)", "let A = []mut mut int" }) |source| {
+        var ast = try parse(std.testing.allocator, source);
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expect(ast.errors.len != 0);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
     }
 }

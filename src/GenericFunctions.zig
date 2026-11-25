@@ -3544,7 +3544,13 @@ const Solver = struct {
             },
             .range => if (ast.nodes.items(.data)[node].lhs == 0 and ast.tokens.items(.tag)[ast.nodes.items(.main_token)[node]] == .period_period)
                 return self.term(.{ .range = try self.typeNode(frame, ast.nodes.items(.data)[node].rhs, depth + 1) }, span),
-            .array_type => return self.term(.{ .array = try self.typeNode(frame, ast.nodes.items(.data)[node].rhs, depth + 1) }, span),
+            .array_type => {
+                if (ast.nodes.items(.data)[node].lhs != 0) {
+                    try self.fail(.unsupported_type, span, null);
+                    return self.term(.unknown, span);
+                }
+                return self.term(.{ .array = try self.typeNode(frame, ast.nodes.items(.data)[node].rhs, depth + 1) }, span);
+            },
             .ref_type => {
                 const data = ast.nodes.items(.data)[node];
                 return self.term(.{ .reference = .{ .child = try self.typeNode(frame, data.rhs, depth + 1), .mutable = data.lhs != 0 } }, span);

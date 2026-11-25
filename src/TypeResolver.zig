@@ -299,6 +299,7 @@ fn resolveDepth(module: *Module, ir: *Ir, node: Ast.Node.Index, depth: usize, al
         return try ir.internType(.{ .range = element });
     }
     if (ast.nodes.items(.tag)[node] == .array_type) {
+        if (ast.nodes.items(.data)[node].lhs != 0) return diagnose(module, node, .unsupported_type);
         const element = (try resolveDepth(module, ir, ast.nodes.items(.data)[node].rhs, depth + 1, aliases, env)) orelse return null;
         if (ir.getType(element).? == .reference) return diagnose(module, node, .borrow_escape);
         if (!Ir.isArrayElement(ir.getType(element).?)) return diagnose(module, node, .unsupported_type);
