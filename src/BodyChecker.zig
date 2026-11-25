@@ -3478,7 +3478,7 @@ const Context = struct {
             break :blk expected;
         };
         if (hint) |known| if (self.ir.getType(known.ty).? == .reference) return self.fail(.unsupported_borrow, argument, null);
-        const source = (try self.expression(argument, hint, depth + 1)) orelse return null;
+        const source = (try self.projection(argument, hint, depth + 1)) orelse return null;
         if (self.terminated) return if (expected) |want| want.ty else source;
         if (self.ir.getType(source).? == .reference) return self.fail(.unsupported_borrow, argument, null);
         var result = source;
@@ -3980,8 +3980,11 @@ const Context = struct {
         if (self.emitter) |emitter| {
             // These operations already produce independent storage. Their result
             // is an expression temporary, not another read of its eventual binding.
-            switch (emitter.instructions.items[@backingInt(try emitter.value(node))].op) {
-                .array_clone, .array_literal, .array_slice, .array_set, .array_append, .record_init, .union_init, .call, .branch, .loop => return,
+            var value = try emitter.value(node);
+            while (emitter.instructions.items[@backingInt(value)].op == .array_readonly)
+                value = emitter.instructions.items[@backingInt(value)].op.array_readonly;
+            switch (emitter.instructions.items[@backingInt(value)].op) {
+                .array_clone, .value_clone, .array_literal, .array_slice, .array_set, .array_append, .record_init, .union_init, .call, .branch, .loop => return,
                 else => {},
             }
         }
@@ -6341,6 +6344,37 @@ fn testArrayCapabilityEnforcement(allocator: std.mem.Allocator) !void {
     try std.testing.expect(!module.hasErrors());
     try std.testing.expect(result.lowering_complete);
     try result.ir.verify();
+}
+
+fn testExplicitCloneBoundaries(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "clone-boundaries.nov",
+        \\let R=struct{first:[]mut int,second:[]mut int,}
+        \\let freeze:(items:[]mut []mut int)->[][]mut int=@clone(items)
+        \\let copyRecord:(value:R)->R=@clone(value)
+        \\let locals:(items:[]mut []mut int)={let readonly:[][]mut int=@clone(items)
+        \\let writable:[]mut []mut int=@clone(items)
+        \\@println(@len(readonly),@len(writable))}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    var clones: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions) |instruction| {
+            if (instruction.op == .value_clone) clones += 1;
+            try std.testing.expect(instruction.op != .array_clone);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), clones);
+    try result.ir.verify();
+}
+
+test "explicit clone boundaries do not insert topology destroying implicit copies under OOM" {
+    try testExplicitCloneBoundaries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExplicitCloneBoundaries, .{});
 }
 
 test "array capability enforcement lowering and explicit clone under OOM" {

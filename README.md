@@ -4146,6 +4146,14 @@ values; strings share immutable bytes, and functions/closures keep the same
 identity and shared captured environment. A void operand is evaluated and
 forwarded as void. Cloning a closure does not snapshot its mutable captures.
 
+An explicit clone preserves repeated array aliases within its result: two source
+paths to one array become two paths to one cloned array, independent of the
+source. Separate clone calls create separate graphs. The backend uses one memo
+for the whole clone, including arrays reached through readonly/writable handles,
+struct fields and active union payloads. Ordinary Nov transfers still copy during
+the runtime migration described below, so they can detach aliases before a clone;
+this does not yet enable shared-array assignment semantics.
+
 ```nov
 let source: []int = [1, 2]
 let mut detached: []mut int = @clone(source)

@@ -352,7 +352,7 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
     }
     const copy_types = try allocator.alloc(bool, ir.types.items.len);
     defer allocator.free(copy_types);
-    try markCopyTypes(allocator, ir, copy_types);
+    try markCopyTypes(allocator, ir, copy_types, .all);
     for (ir.types.items, 0..) |_, t| {
         const element: Ir.TypeId = @fromBackingInt(@intCast(t));
         var copy_element = false;
@@ -375,7 +375,23 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
         try w.writeAll(" };\n");
     }
     try writePayloadChecks(allocator, ir, copy_types, w);
-    try writeCopyHelpers(ir, copy_types, root_counts, w);
+    const implicit_copies = try allocator.alloc(bool, ir.types.items.len);
+    defer allocator.free(implicit_copies);
+    try markCopyTypes(allocator, ir, implicit_copies, .implicit);
+    try writeCopyHelpers(ir, implicit_copies, root_counts, w);
+    var graph_clones = false;
+    for (ir.functions.items) |function| {
+        if (function.body) |body| for (body.instructions) |instruction| {
+            if (instruction.op == .value_clone and try ir.needsArrayCopy(instruction.ty)) graph_clones = true;
+        };
+    }
+    if (graph_clones) {
+        try w.writeAll(@embedFile("runtime/clone.h"));
+        const explicit_copies = try allocator.alloc(bool, ir.types.items.len);
+        defer allocator.free(explicit_copies);
+        try markCopyTypes(allocator, ir, explicit_copies, .explicit);
+        try writeGraphCloneHelpers(ir, explicit_copies, root_counts, w);
+    }
     if (ir.functions.items.len == 0) return;
     try w.writeByte('\n');
     for (ir.functions.items) |function| {
@@ -2640,7 +2656,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             const value = instruction.op.value_clone;
             try w.print("    v{d} = ", .{i});
             if (try ir.needsArrayCopy(instruction.ty))
-                try w.print("nov_copy_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(value) })
+                try w.print("nov_value_clone_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(value) })
             else
                 try w.print("v{d}", .{@backingInt(value)});
             try w.print(";\n    (void)v{d};\n", .{i});
@@ -2942,40 +2958,44 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
     };
 }
 
-fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool) std.mem.Allocator.Error!void {
+fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool, mode: enum { all, implicit, explicit }) std.mem.Allocator.Error!void {
     @memset(copied, false);
     for (ir.functions.items) |function| {
         const body = function.body orelse continue;
         const transfers = try ArrayTransfers.init(allocator, ir, body);
         defer transfers.deinit(allocator);
-        for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-            .extremum, .value_clone => if (try ir.needsArrayCopy(instruction.ty)) {
-                copied[@backingInt(instruction.ty)] = true;
-            },
-            .array_clone => |value| if (!transfers.canElideClone(body, value, i)) {
-                copied[@backingInt(instruction.ty)] = true;
-            },
-            .array_slice => {
-                const element = ir.getType(instruction.ty).?.array.child;
-                if (try ir.needsArrayCopy(element)) copied[@backingInt(element)] = true;
-            },
-            .array_set => |update| {
-                if (!transfers.canTake(body, update.array, i)) copied[@backingInt(instruction.ty)] = true;
-                const element = ir.getType(instruction.ty).?.array.child;
-                if (try ir.needsArrayCopy(element) and !transfers.canTake(body, update.value, i)) copied[@backingInt(element)] = true;
-            },
-            .array_append => |append| {
-                const element = ir.getType(instruction.ty).?.array.child;
-                if (try ir.needsArrayCopy(element) and (!transfers.canTake(body, append.lhs, i) or !transfers.canTake(body, append.rhs, i))) copied[@backingInt(element)] = true;
-            },
-            .array_literal => |elements| {
-                const element = ir.getType(instruction.ty).?.array.child;
-                if (try ir.needsArrayCopy(element)) for (elements) |value| {
-                    if (!transfers.canTake(body, value, i)) copied[@backingInt(element)] = true;
-                };
-            },
-            else => {},
-        };
+        for (body.instructions, 0..) |instruction, i| {
+            if (mode == .explicit and instruction.op != .value_clone) continue;
+            if (mode == .implicit and instruction.op == .value_clone) continue;
+            switch (instruction.op) {
+                .extremum, .value_clone => if (try ir.needsArrayCopy(instruction.ty)) {
+                    copied[@backingInt(instruction.ty)] = true;
+                },
+                .array_clone => |value| if (!transfers.canElideClone(body, value, i)) {
+                    copied[@backingInt(instruction.ty)] = true;
+                },
+                .array_slice => {
+                    const element = ir.getType(instruction.ty).?.array.child;
+                    if (try ir.needsArrayCopy(element)) copied[@backingInt(element)] = true;
+                },
+                .array_set => |update| {
+                    if (!transfers.canTake(body, update.array, i)) copied[@backingInt(instruction.ty)] = true;
+                    const element = ir.getType(instruction.ty).?.array.child;
+                    if (try ir.needsArrayCopy(element) and !transfers.canTake(body, update.value, i)) copied[@backingInt(element)] = true;
+                },
+                .array_append => |append| {
+                    const element = ir.getType(instruction.ty).?.array.child;
+                    if (try ir.needsArrayCopy(element) and (!transfers.canTake(body, append.lhs, i) or !transfers.canTake(body, append.rhs, i))) copied[@backingInt(element)] = true;
+                },
+                .array_literal => |elements| {
+                    const element = ir.getType(instruction.ty).?.array.child;
+                    if (try ir.needsArrayCopy(element)) for (elements) |value| {
+                        if (!transfers.canTake(body, value, i)) copied[@backingInt(element)] = true;
+                    };
+                },
+                else => {},
+            }
+        }
     }
     const formatted = try allocator.alloc(bool, ir.types.items.len);
     defer allocator.free(formatted);
@@ -2984,14 +3004,14 @@ fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool) st
     _ = markFormattingTypes(ir, formatted, converted);
     for (formatted, 0..) |used, t| {
         const id: Ir.TypeId = @fromBackingInt(@intCast(t));
-        if (used and formatHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
+        if (mode != .explicit and used and formatHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
     }
     const equal = try allocator.alloc(bool, ir.types.items.len);
     defer allocator.free(equal);
     markEqualityTypes(ir, equal);
     for (equal, 0..) |used, t| {
         const id: Ir.TypeId = @fromBackingInt(@intCast(t));
-        if (used and equalityHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
+        if (mode != .explicit and used and equalityHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
     }
     var changed = true;
     while (changed) {
@@ -3210,6 +3230,70 @@ fn writeCopyHelpers(ir: *const Ir, copy_types: []const bool, counts: []const usi
             }
         }
         try w.writeAll("    nov_gc_pop(&nov_rt_heap, &frame);\n    return v0;\n}\n");
+    }
+}
+
+fn writeGraphCloneHelpers(ir: *const Ir, copy_types: []const bool, counts: []const usize, w: *std.Io.Writer) WriteError!void {
+    for (copy_types, 0..) |copied, i| {
+        if (!copied) continue;
+        const id: Ir.TypeId = @fromBackingInt(@intCast(i));
+        try w.writeAll("static inline ");
+        try writeType(ir, w, id);
+        try w.print(" nov_clone_{d}(nov_clone_context *context, ", .{i});
+        try writeType(ir, w, id);
+        try w.writeAll(" p0);\n");
+    }
+    for (ir.types.items, copy_types, 0..) |ty, copied, i| {
+        if (!copied) continue;
+        const id: Ir.TypeId = @fromBackingInt(@intCast(i));
+        try w.writeAll("static inline ");
+        try writeType(ir, w, id);
+        try w.print(" nov_clone_{d}(nov_clone_context *context, ", .{i});
+        try writeType(ir, w, id);
+        try w.print(" p0) {{\n    p0 = nov_check_{d}(p0);\n    ", .{i});
+        try writeType(ir, w, id);
+        try w.writeAll(" v0 = p0;\n    void **roots[] = {");
+        try writeRoots(ir, counts, w, id, "p", 0);
+        try writeRoots(ir, counts, w, id, "v", 0);
+        try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n", .{counts[i] * 2});
+        if (ty == .array) {
+            try w.print("    bool fresh;\n    v0 = nov_clone_array(context, p0, &nov_element_{d}, &fresh);\n    if (fresh) {{\n", .{@backingInt(ty.array.child)});
+            if (try ir.needsArrayCopy(ty.array.child)) {
+                try w.writeAll("        for (uintptr_t j = 0; j < v0.len; ++j) {\n            ");
+                try writeType(ir, w, ty.array.child);
+                try w.writeAll(" *data = v0.data;\n");
+                try w.print("            data[j] = nov_clone_{d}(context, data[j]);\n        }}\n", .{@backingInt(ty.array.child)});
+            } else if (ir.getType(ty.array.child).? == .record) {
+                try w.writeAll("        for (uintptr_t j = 0; j < v0.len; ++j) ((");
+                try writeType(ir, w, ty.array.child);
+                try w.print(" *)v0.data)[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
+                try writeType(ir, w, ty.array.child);
+                try w.writeAll(" *)v0.data)[j]);\n");
+            }
+            try w.writeAll("    }\n");
+        } else {
+            for (ty.record.fields, 0..) |field, f| {
+                if (!try ir.needsArrayCopy(field.ty)) continue;
+                if (ty.record.tagged) try w.print("    if (p0.tag == {d}) ", .{f}) else try w.writeAll("    ");
+                try w.print("v0.f{d} = nov_clone_{d}(context, p0.f{d});\n", .{ f, @backingInt(field.ty), f });
+            }
+        }
+        try w.writeAll("    nov_gc_pop(&nov_rt_heap, &frame);\n    return v0;\n}\n");
+        var root = false;
+        for (ir.functions.items) |function| {
+            if (function.body) |body| for (body.instructions) |instruction| {
+                if (instruction.op == .value_clone and instruction.ty == id) root = true;
+            };
+        }
+        if (!root) continue;
+        try w.writeAll("static inline ");
+        try writeType(ir, w, id);
+        try w.print(" nov_value_clone_{d}(", .{i});
+        try writeType(ir, w, id);
+        try w.writeAll(" p0) {\n    nov_clone_context context = {0};\n    ");
+        try writeType(ir, w, id);
+        try w.print(" result = nov_clone_{d}(&context, p0);\n", .{i});
+        try w.writeAll("    nov_clone_dispose(&context);\n    return result;\n}\n");
     }
 }
 
@@ -8711,9 +8795,16 @@ fn explicitCloneTestLibrary(allocator: std.mem.Allocator) ![]u8 {
     const range = try ir.internType(.{ .range = integer });
     const plain = try ir.internType(.{ .record = .{ .identity = 1502, .fields = &.{} } });
     try ir.setRecordFields(plain, &.{ .{ .name = "text", .ty = text, .span = span }, .{ .name = "callback", .ty = callable, .span = span }, .{ .name = "bounds", .ty = range, .span = span } });
+    const graph = try ir.internType(.{ .record = .{ .identity = 1503, .fields = &.{} } });
+    try ir.setRecordFields(graph, &.{
+        .{ .name = "readonly", .ty = array, .span = span },
+        .{ .name = "writable", .ty = mutable, .span = span },
+        .{ .name = "children", .ty = nested, .span = span },
+        .{ .name = "payload", .ty = choice, .span = span },
+    });
     var aliases = std.Io.Writer.Allocating.init(allocator);
     defer aliases.deinit();
-    for ([_]Ir.TypeId{ array, mutable, nested, record, choice, text, callable, range, plain, integer }, [_][]const u8{ "clonearray", "clonemutable", "clonenested", "clonerecord", "clonechoice", "clonetext", "clonefn", "clonerange", "cloneplain", "cloneint" }) |ty, name| {
+    for ([_]Ir.TypeId{ array, mutable, nested, record, choice, text, callable, range, plain, integer, graph }, [_][]const u8{ "clonearray", "clonemutable", "clonenested", "clonerecord", "clonechoice", "clonetext", "clonefn", "clonerange", "cloneplain", "cloneint", "clonegraph" }) |ty, name| {
         const source = if (ty == mutable) array else ty;
         const sig = try ir.internType(.{ .function = .{ .params = &.{source}, .result = ty } });
         const f = try ir.addFunction(name, sig, span);
@@ -8724,7 +8815,7 @@ fn explicitCloneTestLibrary(allocator: std.mem.Allocator) ![]u8 {
             .{ .ty = ty, .span = span, .op = .{ .value_clone = @fromBackingInt(1) } },
         }, @fromBackingInt(2));
     }
-    for ([_]Ir.TypeId{ record, choice, plain }, [_][]const u8{ "CloneRecord", "CloneChoice", "ClonePlain" }) |ty, name| {
+    for ([_]Ir.TypeId{ record, choice, plain, graph }, [_][]const u8{ "CloneRecord", "CloneChoice", "ClonePlain", "CloneGraph" }) |ty, name| {
         try aliases.writer.writeAll("typedef ");
         try writeType(&ir, &aliases.writer, ty);
         try aliases.writer.print(" {s};\n", .{name});
@@ -8739,7 +8830,7 @@ test "value_clone source free detached recursive arrays shared closure no alloca
     const library = try explicitCloneTestLibrary(test_gpa);
     defer test_gpa.free(library);
     // Both explicit copies survive even when the first result is a last use.
-    try std.testing.expect(std.mem.indexOf(u8, library, "nov_copy_1(v1)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library, "nov_value_clone_1(v1)") != null);
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;
@@ -8766,6 +8857,84 @@ test "value_clone source free detached recursive arrays shared closure no alloca
     try runApprovedHelperHarness(library,
         \\int main(void){nov_array a=nov_array_new(1,1,&CLONE_INT);fail_allocations=1;(void)nov_clonearray(a);return 99;}
     , true);
+}
+
+test "value_clone preserves repeated aliases across capabilities records unions and calls under forced GC" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    const allocator_source =
+        \\#include <stdlib.h>
+        \\static size_t allocations, releases;
+        \\static void *count_malloc(size_t n) { void *p=malloc(n);if(p)++allocations;return p; }
+        \\static void count_free(void *p) { if(p)++releases;free(p); }
+        \\#define NOV_GC_MALLOC count_malloc
+        \\#define NOV_GC_FREE count_free
+        \\
+    ;
+    const harness =
+        \\int main(void) {
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array row={0},rows={0};CloneGraph result={0},again={0};
+        \\ void **roots[]={&row.data,&rows.data,&result.f0.data,&result.f1.data,&result.f2.data,&result.f3.f0.f0.data,&again.f0.data,&again.f1.data,&again.f2.data,&again.f3.f0.f0.data};
+        \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,10);
+        \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)row.data)[0]=1;
+        \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)rows.data)[0]=row;((nov_array*)rows.data)[1]=row;
+        \\ CloneGraph source={.f0=row,.f1=row,.f2=rows,.f3={.tag=0,.f0={.f0=rows}}};
+        \\ size_t before=allocations;result=nov_clonegraph(source);
+        \\ if(allocations-before!=8 || nov_rt_heap.globals)return 1;
+        \\ if(result.f0.data==row.data || result.f2.data==rows.data)return 2;
+        \\ if(result.f0.data!=result.f1.data || result.f2.data!=result.f3.f0.f0.data)return 3;
+        \\ nov_array *children=result.f2.data;
+        \\ if(children[0].data!=result.f0.data || children[1].data!=result.f0.data)return 4;
+        \\ ((int64_t*)result.f1.data)[0]=9;
+        \\ if(((int64_t*)children[1].data)[0]!=9 || ((int64_t*)row.data)[0]!=1)return 5;
+        \\ again=nov_clonegraph(source);
+        \\ if(again.f0.data==result.f0.data || again.f2.data==result.f2.data || ((int64_t*)again.f0.data)[0]!=1)return 6;
+        \\ ((int64_t*)row.data)[0]=3;nov_gc_collect(&nov_rt_heap);
+        \\ if(((int64_t*)result.f0.data)[0]!=9 || ((int64_t*)again.f0.data)[0]!=1 || nov_rt_heap.globals)return 7;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects || nov_rt_heap.frames || nov_rt_heap.globals || allocations!=releases)return 8;
+        \\ nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}
+        \\
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ allocator_source, library, harness });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
+test "value_clone memo and backing OOM fail consistently at early and recursive allocations" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    const allocator_source =
+        \\#include <stdlib.h>
+        \\#include <stdint.h>
+        \\static size_t remaining=SIZE_MAX;
+        \\static void *budget_malloc(size_t n) { if(!remaining)return NULL;--remaining;return malloc(n); }
+        \\#define NOV_GC_MALLOC budget_malloc
+        \\#define NOV_GC_FREE free
+        \\
+    ;
+    for ([_]usize{ 0, 1, 3, 7 }) |budget| {
+        const harness = try std.fmt.allocPrint(test_gpa,
+            \\int main(void) {{
+            \\ nov_rt_heap.collect_every_allocation=1;
+            \\ nov_array row={{0}},rows={{0}};void **roots[]={{&row.data,&rows.data}};
+            \\ nov_gc_roots frame={{0}};nov_gc_push(&nov_rt_heap,&frame,roots,2);
+            \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)row.data)[0]=1;
+            \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)rows.data)[0]=row;((nov_array*)rows.data)[1]=row;
+            \\ CloneGraph source={{.f0=row,.f1=row,.f2=rows,.f3={{.tag=0,.f0={{.f0=rows}}}}}};
+            \\ remaining={d};(void)nov_clonegraph(source);return 99;
+            \\}}
+            \\
+        , .{budget});
+        defer test_gpa.free(harness);
+        const c = try std.mem.concat(test_gpa, u8, &.{ allocator_source, library, harness });
+        defer test_gpa.free(c);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 1, "", "panic: GC allocation failed\n", mode);
+    }
 }
 
 test "value_clone source free scalar enum range void introduces no GC runtime O0 O3" {

@@ -51,6 +51,23 @@ Empty arrays, including NULL-backed arrays, require no memory access. The elemen
 descriptor must match the backing layout; clearing does not construct defaults,
 resize storage or change append's existing allocation behavior.
 
+## Explicit clone memo
+
+On-demand `clone.h` supplies one memo per explicit `@clone`, shared across the
+whole recursive array/struct/active-union walk. Repeated array identities reuse
+one cloned target; readonly/writable handles share memo entries when their child
+layout matches. The current descriptor-backed runtime keys entries by backing
+identity, length and element layout. Null-backed empty arrays have no observable
+identity yet; the shared-object migration must give empty arrays identity too.
+
+Memo entries use `NOV_GC_MALLOC` / `NOV_GC_FREE` for stable scratch addresses.
+Their source and target slots temporarily use the arbitrary-removal root registry,
+not the LIFO frame stack, so recursive helper frames can pop normally. All memo
+registrations and scratch entries are removed before the clone returns. Cloned
+backing remains GC-managed. Allocation failure uses the standard panic contract.
+Scalar/string/closure-only clones need no memo allocation. Implicit legacy copies
+remain separate and do not use this graph memo.
+
 ## Root discipline and C boundaries
 
 All root slots must be real, initialized, address-stable `void *` variables.

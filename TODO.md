@@ -85,7 +85,11 @@ Mixed-capability conditionals pass. No future alias visibility is asserted.
 `@clone(value)` is delivered incrementally: exactly one ordinary operand,
 evaluated once, recursively detaching arrays, struct fields and active union
 payloads. Scalars/enums/ranges retain their values; strings share immutable bytes,
-and closures share their existing environment. Void is forwarded. References
+and closures share their existing environment. Explicit cloning preserves repeated
+array aliases within the detached result using an operation-local memo, including
+cross-capability handles and aggregate payloads; separate calls remain independent.
+Forced-GC/sourcefree tests cover topology, scratch cleanup and memo/backing OOM.
+Void is forwarded. References
 reject with `unsupported_borrow`; use `@clone(p.*)`, including in generic code.
 Unevaluated `@TypeOf` validates cloning without executing operand effects.
 Expected `[]mut T` / `[]T` annotations can select a fresh top-level array clone's
@@ -94,9 +98,9 @@ and `zig build test-cli-clone` (default/debug/release, formatting, semantic chec
 C emission and rejection cases, including generic callbacks/type queries).
 This does **not** deliver shared-array runtime semantics: existing assignments,
 arguments, returns and aggregate construction still implicitly copy recursively.
-Shared objects, full capability enforcement and alias-aware borrowing remain
-migration work described in `MEMORY.md`; metadata, top-level weakening and clone
-are partial steps.
+Shared objects and alias-aware borrowing remain migration work described in
+`MEMORY.md`; capability enforcement, top-level weakening and explicit clone are
+incremental delivered steps.
 
 Lexical shadowing selects the nearest local/parameter/loop/match binding and
 restores outer user names on scope exit, including types and import namespaces.

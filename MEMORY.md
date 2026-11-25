@@ -31,6 +31,9 @@ and full capability/alias-safety model below still need implementation.
 - `@clone(value)` is implemented separately from the shared-array migration:
   exactly one ordinary operand, recursive array/struct/active-union detachment,
   shared immutable string bytes and closure environments, and void forwarding.
+  Backend cloning now memoizes array identities across the entire operation,
+  preserving repeated aliases within the detached result (including across
+  readonly/writable handles and active aggregate payloads).
 - Expected annotations may select a fresh clone's top-level array capability;
   nested child types remain invariant. Reference rejection is approved below.
 - `tests/clone.nov` and `zig build test-cli-clone` cover default/debug/release,
@@ -126,6 +129,11 @@ a = [99]
 `@clone(value)` (implemented as an incremental step):
 
 - Arrays get independent storage, recursively cloning their elements.
+- Preserve internal alias relationships: if two source paths point to the same
+  array, their cloned paths point to one cloned array, not two independent clones.
+  Distinct `@clone` calls use separate memos and do not share cloned objects.
+  This is an approved observable rule, not an optional optimization. Strings and
+  closure environments remain the intentional sharing exceptions listed below.
 - Structs and unions recursively clone fields or the active payload.
 - Scalars, enums, and ranges retain the same values.
 - Strings may share immutable bytes; redundant byte allocation is unnecessary.
