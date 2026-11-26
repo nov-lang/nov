@@ -68,7 +68,10 @@ pub const Operation = union(enum) {
     // Capabilities are unit-typed, never ordinary runtime values.
     borrow_reserve: ValueId,
     // Null index denotes the whole owner; a nonnull index selects an array element.
-    borrow_start: struct { reservation: ValueId, index: ?ValueId, mutable: bool = true },
+    borrow_start: struct { reservation: ValueId, index: ?ValueId, mutable: bool = true, iteration: ?ValueId = null },
+    /// Logical traversal permission; neither operation has a runtime value.
+    array_loan: struct { array: ValueId, mutable: bool },
+    loan_use: ValueId,
     // Reference slots hold raw loans; loads snapshot the target before RHS evaluation.
     reference_slot: ValueId,
     reference_rebind: struct { slot: ValueId, borrow: ValueId },
@@ -996,7 +999,7 @@ fn operandType(body: Body, id: ValueId, before: usize) VerifyError!TypeId {
     const ty = try regionOperandType(body, id, before, null);
     if (isSlot(body.instructions[@backingInt(id)])) return error.InvalidValueId;
     const op = body.instructions[@backingInt(id)].op;
-    if (op == .reference_slot or op == .reference_load or op == .reference_parameter or op == .reference_argument) return error.InvalidOperation;
+    if (op == .reference_slot or op == .reference_load or op == .reference_parameter or op == .reference_argument or op == .array_loan or op == .loan_use) return error.InvalidOperation;
     return ty;
 }
 
@@ -1007,7 +1010,7 @@ const Yield = struct { owner: usize, start: usize };
 fn regionOperandType(body: Body, id: ValueId, before: usize, yielding: ?Yield) VerifyError!TypeId {
     const index = @backingInt(id);
     if (index >= before or index >= body.instructions.len) return error.InvalidValueId;
-    if (yielding != null and (isSlot(body.instructions[index]) or isCapability(body.instructions[index]))) return error.InvalidValueId;
+    if (yielding != null and (isSlot(body.instructions[index]) or isCapability(body.instructions[index]) or body.instructions[index].op == .loan_use)) return error.InvalidValueId;
     for (body.instructions, 0..) |instruction, owner| {
         var buffer: [4]Region = undefined;
         for (regions(instruction.op, owner, &buffer)) |region| {
@@ -1135,7 +1138,7 @@ pub fn borrowOwner(body: Body, borrow: ValueId) ValueId {
 
 fn isCapability(instruction: Instruction) bool {
     return switch (instruction.op) {
-        .borrow_reserve, .borrow_start, .reference_slot, .reference_load, .reference_parameter, .reference_argument => true,
+        .array_loan, .borrow_reserve, .borrow_start, .reference_slot, .reference_load, .reference_parameter, .reference_argument => true,
         else => false,
     };
 }
@@ -1175,7 +1178,52 @@ fn borrowRoot(self: *const Ir, body: Body, borrow: ValueId, before: usize) Verif
         },
         else => return error.InvalidOperation,
     }
+    _ = try iterationLoan(body, raw, before);
     return raw;
+}
+
+/// Resolve traversal provenance, including a reference slot's initial loan.
+/// Checks structure and visibility without requiring a type table.
+pub fn iterationLoan(body: Body, borrow: ValueId, before: usize) VerifyError!?ValueId {
+    _ = try regionOperandType(body, borrow, before, null);
+    var raw = borrow;
+    if (body.instructions[@backingInt(raw)].op == .reference_load) {
+        const slot = body.instructions[@backingInt(raw)].op.reference_load;
+        _ = try regionOperandType(body, slot, @backingInt(raw), null);
+        if (body.instructions[@backingInt(slot)].op != .reference_slot) return error.InvalidOperation;
+        raw = body.instructions[@backingInt(slot)].op.reference_slot;
+        _ = try regionOperandType(body, raw, @backingInt(slot), null);
+        if (body.instructions[@backingInt(raw)].op != .borrow_start) return error.InvalidOperation;
+    }
+    const op = body.instructions[@backingInt(raw)].op;
+    if (op == .reference_parameter) return null;
+    if (op != .borrow_start) return error.InvalidOperation;
+    const start = op.borrow_start;
+    _ = try regionOperandType(body, start.reservation, @backingInt(raw), null);
+    const reservation = body.instructions[@backingInt(start.reservation)].op;
+    if (reservation != .borrow_reserve) return error.InvalidOperation;
+    _ = try slotType(body, reservation.borrow_reserve, @backingInt(start.reservation));
+    const loan = start.iteration orelse return null;
+    _ = try regionOperandType(body, loan, @backingInt(raw), null);
+    const parent = body.instructions[@backingInt(loan)].op;
+    if (parent != .array_loan or start.index == null) return error.InvalidOperation;
+    _ = try operandType(body, start.index.?, @backingInt(raw));
+    if (start.mutable and !parent.array_loan.mutable) return error.InvalidOperation;
+    var source = parent.array_loan.array;
+    var limit: usize = @backingInt(loan);
+    while (true) {
+        _ = try operandType(body, source, limit);
+        limit = @backingInt(source);
+        switch (body.instructions[limit].op) {
+            .array_readonly => |base| source = base,
+            .local_load => |slot| {
+                _ = try slotType(body, slot, limit);
+                if (slot != reservation.borrow_reserve) return error.InvalidOperation;
+                return loan;
+            },
+            else => return error.InvalidOperation,
+        }
+    }
 }
 
 /// Resolves raw loans and immutable snapshots, never a dynamic reference slot.
@@ -1328,6 +1376,16 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 if (descriptor.reference.child != try self.borrowElement(body, argument.borrow, i)) return error.OperandTypeMismatch;
                 if (descriptor.reference.mutable and !try self.borrowMutable(body, argument.borrow, i)) return error.InvalidOperation;
             },
+            .array_loan => |loan| {
+                if (ty != .void) return error.InvalidOperation;
+                const source = self.getType(try operandType(body, loan.array, i)) orelse return error.InvalidTypeId;
+                if (source != .array or (loan.mutable and !source.array.mutable)) return error.InvalidOperation;
+            },
+            .loan_use => |loan| {
+                if (ty != .void) return error.InvalidOperation;
+                _ = try regionOperandType(body, loan, i, null);
+                if (body.instructions[@backingInt(loan)].op != .array_loan) return error.InvalidOperation;
+            },
             .borrow_reserve => |slot| {
                 if (ty != .void) return error.InvalidOperation;
                 const owner = self.getType(try slotType(body, slot, i)).?;
@@ -1343,6 +1401,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     if (owner != .array) return error.InvalidOperation;
                     if (!isNativeInteger(self.getType(try operandType(body, index, i)).?, .signed)) return error.OperandTypeMismatch;
                 }
+                _ = try iterationLoan(body, @fromBackingInt(@intCast(i)), i + 1);
                 // One normalized index per reservation; capabilities cannot be forked.
                 for (body.instructions[0..i]) |previous| {
                     if (previous.op == .borrow_start and previous.op.borrow_start.reservation == start.reservation) return error.InvalidOperation;
@@ -6424,6 +6483,130 @@ test "iteration equal length source free verifier accepts mixed finite sources a
     try std.testing.expectError(error.OperandTypeMismatch, ir.verify());
     owned[8] = instructions[8];
     try ir.verify();
+}
+
+test "traversal loan metadata validates operands permissions and unrelated roots" {
+    var t = try ReferenceTests.init(std.testing.allocator);
+    defer t.ir.deinit();
+    const ins = ReferenceTests.ins;
+    const id = ReferenceTests.id;
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer, .mutable = true } });
+    const readonly = try t.ir.internType(.{ .array = .{ .child = t.integer } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{array}, .result = t.unit } });
+    const function = try t.ir.addFunction("traverse", signature, .{ .start = 0, .end = 0 });
+    try t.ir.setFunctionBody(t.function, &.{ins(t.unit, .{ .constant = t.empty })}, id(0));
+    const good = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(array, .{ .local_load = id(1) }),
+        ins(readonly, .{ .array_readonly = id(3) }),
+        ins(t.unit, .{ .array_loan = .{ .array = id(3), .mutable = true } }),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(t.unit, .{ .borrow_reserve = id(1) }),
+        ins(t.unit, .{ .borrow_start = .{ .reservation = id(7), .index = id(6), .iteration = id(5) } }),
+        ins(t.unit, .{ .reference_slot = id(8) }),
+        ins(t.unit, .{ .reference_load = id(9) }),
+        ins(t.integer, .{ .borrow_read = id(10) }),
+        ins(t.unit, .{ .loan_use = id(5) }),
+        ins(t.unit, .{ .constant = t.empty }),
+    };
+    try t.ir.setFunctionBody(function, &good, id(13));
+    const body = t.ir.getFunction(function).?.body.?;
+    const code = @constCast(body.instructions);
+    try t.ir.verify();
+    for ([_]ValueId{ id(8), id(10) }) |borrow| {
+        try std.testing.expectEqual(@as(?ValueId, id(5)), try iterationLoan(body, borrow, 12));
+        try std.testing.expect(try t.ir.borrowMutable(body, borrow, 12));
+    }
+    try std.testing.expect(isCapability(code[5]));
+    try std.testing.expect(!isCapability(code[12]));
+    for ([_]usize{ 5, 12 }) |i| {
+        code[i].ty = t.integer;
+        try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+        code[i] = good[i];
+        code[13].op = .{ .local_slot = id(@intCast(i)) };
+        try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+        code[13] = good[13];
+        t.ir.functions.items[@backingInt(function)].body.?.result = id(@intCast(i));
+        try std.testing.expectError(error.InvalidValueId, t.ir.verify());
+        t.ir.functions.items[@backingInt(function)].body.?.result = id(13);
+    }
+    for ([_]u32{ 1, 5, 12, 99 }) |bad| {
+        code[5].op.array_loan.array = id(bad);
+        try std.testing.expectError(if (bad == 1 or bad >= 5) error.InvalidValueId else error.InvalidOperation, t.ir.verify());
+        code[5] = good[5];
+    }
+    for ([_]u32{ 5, 6, 12 }) |bad| {
+        code[12].op = .{ .array_loan = .{ .array = id(bad), .mutable = false } };
+        try std.testing.expectError(if (bad == 12) error.InvalidValueId else error.InvalidOperation, t.ir.verify());
+        code[12] = good[12];
+    }
+    for ([_]u32{ 3, 8, 12, 99 }) |bad| {
+        code[12].op.loan_use = id(bad);
+        try std.testing.expectError(if (bad >= 12) error.InvalidValueId else error.InvalidOperation, t.ir.verify());
+        code[12] = good[12];
+        code[8].op.borrow_start.iteration = id(bad);
+        try std.testing.expectError(if (bad >= 8) error.InvalidValueId else error.InvalidOperation, t.ir.verify());
+        code[8] = good[8];
+    }
+    code[8].op.borrow_start.index = null;
+    try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+    code[8] = good[8];
+    code[7].op.borrow_reserve = id(2);
+    try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+    try std.testing.expectError(error.InvalidOperation, iterationLoan(body, id(10), 12));
+    code[7] = good[7];
+    code[5].op.array_loan.array = id(4);
+    try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+    code[5].op.array_loan.mutable = false;
+    try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+    code[8].op.borrow_start.mutable = false;
+    try t.ir.verify();
+    try std.testing.expectEqual(@as(?ValueId, id(5)), try iterationLoan(body, id(10), 12));
+    try std.testing.expect(!try t.ir.borrowMutable(body, id(10), 12));
+    code[13].op = .{ .borrow_store = .{ .borrow = id(10), .value = id(6), .path = &.{} } };
+    try std.testing.expectError(error.InvalidOperation, t.ir.verify());
+    code[13] = good[13];
+    code[8].op.borrow_start.iteration = null;
+    try std.testing.expectEqual(@as(?ValueId, null), try iterationLoan(body, id(10), 12));
+    try t.ir.verify();
+}
+
+test "traversal loan metadata respects private region visibility" {
+    var t = try ReferenceTests.init(std.testing.allocator);
+    defer t.ir.deinit();
+    const ins = ReferenceTests.ins;
+    const id = ReferenceTests.id;
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{array}, .result = t.unit } });
+    const function = try t.ir.addFunction("regions", signature, .{ .start = 0, .end = 0 });
+    const truth = try t.ir.internConstant(.{ .ty = t.boolean, .value = .{ .boolean = true } });
+    const good = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(t.unit, .{ .array_loan = .{ .array = id(0), .mutable = false } }),
+        ins(t.boolean, .{ .constant = truth }),
+        ins(array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_loan = .{ .array = id(3), .mutable = false } }),
+        ins(t.unit, .{ .constant = t.empty }),
+        ins(t.unit, .{ .loan_use = id(1) }),
+        ins(t.unit, .{ .constant = t.empty }),
+        ins(t.unit, .{ .branch = .{ .condition = id(2), .then_start = 3, .else_start = 6, .then_value = id(5), .else_value = id(7) } }),
+    };
+    try t.ir.setFunctionBody(function, &good, id(8));
+    const body = t.ir.getFunction(function).?.body.?;
+    const code = @constCast(body.instructions);
+    try t.ir.verifyBodyStructure(function, body);
+    code[6].op.loan_use = id(4);
+    try std.testing.expectError(error.InvalidValueId, t.ir.verifyBodyStructure(function, body));
+    code[6].op = .{ .array_loan = .{ .array = id(3), .mutable = false } };
+    try std.testing.expectError(error.InvalidValueId, t.ir.verifyBodyStructure(function, body));
+    code[6] = good[6];
+    code[8].op.branch.then_value = id(4);
+    try std.testing.expectError(error.InvalidValueId, t.ir.verifyBodyStructure(function, body));
+    code[8].op.branch.else_value = id(6);
+    code[8].op.branch.then_value = id(5);
+    try std.testing.expectError(error.InvalidValueId, t.ir.verifyBodyStructure(function, body));
 }
 
 test "iteration IR verifies cursor types limits visible values and nonescaping capabilities" {

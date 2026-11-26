@@ -5001,6 +5001,7 @@ const Context = struct {
         done: ?Ir.ValueId = null,
         pending_overflow: ?Ir.ValueId = null,
         loan: ?Ir.ValueId = null,
+        traversal_loan: ?Ir.ValueId = null,
     };
 
     fn zipCondition(self: *Context, source: ZipSource, node: Ast.Node.Index) Error!Ir.ValueId {
@@ -5087,7 +5088,7 @@ const Context = struct {
         if (source.by_ref) {
             const unit = try self.ir.internType(.void);
             const reservation = try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = source.owner.?.slot.? });
-            binding.borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(source.ty).?.array.mutable } });
+            binding.borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(source.ty).?.array.mutable, .iteration = source.traversal_loan } });
         } else binding.value = switch (self.ir.getType(source.ty).?) {
             .array => try emitter.append(source.element, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(source.node), .index = index } }),
             .string => try emitter.append(source.element, self.irSpan(node), .{ .string_decode = .{ .array = try emitter.value(source.node), .index = index } }),
@@ -5176,6 +5177,12 @@ const Context = struct {
                 const equal = try emitter.append(boolean, location_span, .{ .iteration_equal_length = .{ .lhs = try emitter.value(states[driver_index].node), .rhs = try emitter.value(state.node) } });
                 try self.iterationAssertion(node, equal, "zip iteration length mismatch");
             }
+            // Length checks precede every traversal loan, so all sources are
+            // evaluated and validated before any whole-array capability exists.
+            for (states) |*state| {
+                const source = self.ir.getType(state.ty).?;
+                if (source == .array) state.traversal_loan = try emitter.append(unit, location_span, .{ .array_loan = .{ .array = try emitter.value(state.node), .mutable = state.by_ref and source.array.mutable } });
+            }
             for (states, 0..) |*state, i| {
                 const source = self.ir.getType(state.ty).?;
                 const start = if (state.open)
@@ -5212,6 +5219,11 @@ const Context = struct {
         self.loop_context = &context;
         defer self.loop_context = parent;
         const condition_start: u32 = if (self.emitter) |emitter| @intCast(emitter.instructions.items.len) else 0;
+        // A condition use keeps each loan live across backedges, but not into
+        // exhaustion or the merge (including zero-iteration traversals).
+        if (self.emitter) |emitter| for (states) |state| {
+            if (state.traversal_loan) |loan| _ = try emitter.append(unit, location_span, .{ .loan_use = loan });
+        };
         // A terminal user continuation does not request another element. Keep
         // MAX intact and diagnose its pending successor only on the next test.
         if (self.emitter) |emitter| for (states) |state| {
@@ -5240,7 +5252,7 @@ const Context = struct {
                 const index = try emitter.append(state.index_type, location_span, .{ .local_load = state.counter });
                 if (state.by_ref) {
                     const reservation = if (loop.continuation != 0) try emitter.append(unit, location_span, .{ .borrow_reserve = state.owner.?.slot.? }) else state.loan.?;
-                    loan = try emitter.append(unit, location_span, .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(state.ty).?.array.mutable } });
+                    loan = try emitter.append(unit, location_span, .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(state.ty).?.array.mutable, .iteration = state.traversal_loan } });
                 } else value = switch (self.ir.getType(state.ty).?) {
                     .array => try emitter.append(state.element, location_span, .{ .array_index = .{ .array = try emitter.value(state.node), .index = index } }),
                     .string => try emitter.append(state.element, location_span, .{ .string_decode = .{ .array = try emitter.value(state.node), .index = index } }),
@@ -5359,6 +5371,10 @@ const Context = struct {
         var iteration_reservation: Reservation = .{ .owner = if (owner) |binding| if (binding.loan_owner) |loan| loan.owner else binding.name_span else self.irSpan(node), .origin = self.irSpan(node), .parent = self.reservation, .reads_allowed = !by_ref, .iteration = true };
         const parent_reservation = self.reservation;
         defer self.reservation = parent_reservation;
+        var traversal_loan: ?Ir.ValueId = null;
+        if (source == .array) if (self.emitter) |emitter| {
+            traversal_loan = try emitter.append(unit, self.irSpan(node), .{ .array_loan = .{ .array = try emitter.value(loop.source), .mutable = by_ref and source.array.mutable } });
+        };
         var loan: ?Ir.ValueId = null;
         if (by_ref and loop.continuation == 0) if (self.emitter) |emitter| {
             loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = owner.?.slot.? });
@@ -5413,6 +5429,7 @@ const Context = struct {
                 done = try emitter.append(boolean, self.irSpan(node), .{ .local_slot = initial });
             }
             condition_start = @intCast(emitter.instructions.items.len);
+            if (traversal_loan) |id| _ = try emitter.append(unit, self.irSpan(node), .{ .loan_use = id });
             const active = if (done) |slot| active: {
                 const loaded = try emitter.append(boolean, self.irSpan(node), .{ .local_load = slot });
                 break :active try emitter.append(boolean, self.irSpan(node), .{ .unary = .{ .op = .bool_not, .operand = loaded } });
@@ -5434,7 +5451,7 @@ const Context = struct {
             const index = try emitter.append(index_type, self.irSpan(node), .{ .local_load = counter });
             if (by_ref) {
                 const reservation = if (loop.continuation != 0) try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = owner.?.slot.? }) else loan.?;
-                element_loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = source.array.mutable } });
+                element_loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = source.array.mutable, .iteration = traversal_loan } });
             } else current = if (source == .array)
                 try emitter.append(element_type, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(loop.source), .index = index } })
             else if (source == .string)
@@ -5451,7 +5468,7 @@ const Context = struct {
         var continuation: ?Ir.ValueId = null;
         if (self.emitter) |emitter| {
             continuation_start = @intCast(emitter.instructions.items.len);
-            if (loop.continuation != 0) try self.continuationBinding(.{ .node = loop.source, .binding = loop.binding, .ty = source_type, .element = element_type, .index_type = index_type, .open = false, .by_ref = by_ref, .owner = owner, .counter = counter, .loan = loan }, node);
+            if (loop.continuation != 0) try self.continuationBinding(.{ .node = loop.source, .binding = loop.binding, .ty = source_type, .element = element_type, .index_type = index_type, .open = false, .by_ref = by_ref, .owner = owner, .counter = counter, .loan = loan, .traversal_loan = traversal_loan }, node);
             const old = try emitter.append(index_type, self.irSpan(node), .{ .local_load = counter });
             var at_end: ?Ir.ValueId = null;
             var then_start: u32 = 0;
@@ -6403,6 +6420,150 @@ fn testBorrowPermissionMetadata(allocator: std.mem.Allocator) !void {
         loans += count;
     }
     try std.testing.expectEqual(@as(usize, 19), loans);
+}
+
+const TraversalMetadataCase = struct {
+    body: []const u8,
+    permissions: []const bool,
+    children: []const usize,
+    assertions: usize = 0,
+    calls: usize = 0,
+};
+
+fn testTraversalMetadata(allocator: std.mem.Allocator, case: TraversalMetadataCase) !void {
+    const source = try std.fmt.allocPrint(allocator, "let make:()->[]mut int=[1]\nlet f:()={{\n{s}\n}}", .{case.body});
+    defer allocator.free(source);
+    var module = try Module.init(allocator, "traversal-metadata.nov", source);
+    defer module.deinit();
+    errdefer if (module.hasErrors() or module.source.ast.errors.len != 0) std.debug.print("traversal fixture: {s}\ndiagnostics: {any}\n", .{ case.body, module.diagnostics.items });
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var loops: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions, 0..) |instruction, merge| {
+            if (instruction.op != .loop) continue;
+            loops += 1;
+            const loop = instruction.op.loop;
+            var ids: [4]Ir.ValueId = undefined;
+            var child_counts = [_]usize{ 0, 0, 0, 0 };
+            var loans: usize = 0;
+            var uses: usize = 0;
+            var assertions: usize = 0;
+            var calls: usize = 0;
+            for (body.instructions, 0..) |operation, index| switch (operation.op) {
+                .array_loan => |loan| {
+                    try std.testing.expect(loans < case.permissions.len);
+                    ids[loans] = @fromBackingInt(@intCast(index));
+                    try std.testing.expectEqual(case.permissions[loans], loan.mutable);
+                    try std.testing.expect(result.ir.getType(operation.ty).? == .void);
+                    try std.testing.expect(@backingInt(loan.array) < index);
+                    try std.testing.expect(result.ir.getType(body.instructions[@backingInt(loan.array)].ty).? == .array);
+                    try std.testing.expect(index < loop.condition_start);
+                    loans += 1;
+                },
+                .loan_use => |loan| {
+                    try std.testing.expect(uses < loans);
+                    try std.testing.expectEqual(ids[uses], loan);
+                    try std.testing.expect(result.ir.getType(operation.ty).? == .void);
+                    // All and only traversal uses form the condition prefix.
+                    // None may extend the loan into exhaustion or the merge.
+                    try std.testing.expectEqual(@as(usize, loop.condition_start) + uses, index);
+                    try std.testing.expect(index < @backingInt(loop.condition));
+                    try std.testing.expect(index < loop.body_start);
+                    uses += 1;
+                },
+                .borrow_start => |borrow| {
+                    const parent = borrow.iteration orelse return error.MissingTraversalParent;
+                    const parent_index = for (ids[0..loans], 0..) |id, i| {
+                        if (id == parent) break i;
+                    } else return error.UnknownTraversalParent;
+                    child_counts[parent_index] += 1;
+                    try std.testing.expect(!borrow.mutable or case.permissions[parent_index]);
+                    try std.testing.expectEqual(case.permissions[parent_index], borrow.mutable);
+                    try std.testing.expect(borrow.index != null);
+                    try std.testing.expect(index >= loop.body_start);
+                    try std.testing.expect(index < (loop.else_start orelse merge));
+                    // Element references still reserve the raw owner slot, not
+                    // the logical capability or a copied descriptor.
+                    const reserve = body.instructions[@backingInt(borrow.reservation)].op;
+                    try std.testing.expect(reserve == .borrow_reserve);
+                    const array = body.instructions[@backingInt(parent)].op.array_loan.array;
+                    try std.testing.expectEqual(reserve.borrow_reserve, body.instructions[@backingInt(array)].op.local_load);
+                },
+                .assertion => |assertion| {
+                    const message = body.instructions[@backingInt(assertion.message.?)].op.constant;
+                    const text = result.ir.getConstant(message).?.value.string;
+                    if (std.mem.eql(u8, text, "zip iteration length mismatch")) {
+                        try std.testing.expectEqual(@as(usize, 0), loans);
+                        try std.testing.expect(index < loop.condition_start);
+                        assertions += 1;
+                    } else {
+                        try std.testing.expectEqualStrings("open range iteration overflow", text);
+                        try std.testing.expect(index >= loop.condition_start);
+                        try std.testing.expectEqual(loans, uses);
+                    }
+                },
+                .call => {
+                    try std.testing.expectEqual(@as(usize, 0), loans);
+                    try std.testing.expect(index < loop.condition_start);
+                    calls += 1;
+                },
+                else => {},
+            };
+            try std.testing.expectEqual(case.permissions.len, loans);
+            try std.testing.expectEqual(loans, uses);
+            try std.testing.expectEqualSlices(usize, case.children, child_counts[0..loans]);
+            try std.testing.expectEqual(case.assertions, assertions);
+            try std.testing.expectEqual(case.calls, calls);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), loops);
+}
+
+test "iteration traversal metadata permissions parents and condition lifetime" {
+    for ([_]TraversalMetadataCase{
+        .{ .body = "let a:[]mut int=[1]\nloop x in a {}", .permissions = &.{false}, .children = &.{0} },
+        .{ .body = "let a:[]int=[1]\nloop &x in a {}", .permissions = &.{false}, .children = &.{1} },
+        .{ .body = "let a:[]mut int=[1]\nloop &x in a {x.*=2}", .permissions = &.{true}, .children = &.{1} },
+        .{ .body = "let a:[]int=[1]\nloop &x in a : @println(x.*) {continue}", .permissions = &.{false}, .children = &.{2} },
+        .{ .body = "let a:[]mut int=[1]\nloop &x in a : x.*=2 {continue}", .permissions = &.{true}, .children = &.{2} },
+        .{ .body = "let a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z,r,i in a,b,make(),\"é\",0.. : {x.*=y.*\n@println(z,r,i)} {continue}", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 3, .calls = 1 },
+        .{ .body = "let a=[1]\nloop x,y in a,a {}", .permissions = &.{ false, false }, .children = &.{ 0, 0 }, .assertions = 1 },
+        .{ .body = "loop x in [1] {}", .permissions = &.{false}, .children = &.{0} },
+        .{ .body = "loop x in make() {}", .permissions = &.{false}, .children = &.{0}, .calls = 1 },
+        .{ .body = "loop x,y,z in make(),[2],make() {}", .permissions = &.{ false, false, false }, .children = &.{ 0, 0, 0 }, .assertions = 2, .calls = 2 },
+        .{ .body = "loop r in \"é\" {}", .permissions = &.{}, .children = &.{} },
+        .{ .body = "loop n in 0..1 {}", .permissions = &.{}, .children = &.{} },
+        .{ .body = "loop r,n in \"é\",0..1 {}", .permissions = &.{}, .children = &.{}, .assertions = 1 },
+    }) |case| try testTraversalMetadata(std.testing.allocator, case);
+}
+
+test "iteration traversal metadata zero iterations and terminal exits end before exhaustion" {
+    for ([_][]const u8{ "", "break", "continue", "return" }) |control| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "let mut a:[]mut int=[]\nloop &x in a {{{s}}} else {{a+=[2]}}\na+=[3]", .{control});
+        defer std.testing.allocator.free(body);
+        try testTraversalMetadata(std.testing.allocator, .{ .body = body, .permissions = &.{true}, .children = &.{1} });
+    }
+    for ([_][]const u8{ "break", "continue", "return" }) |control| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "let mut a:[]mut int=[]\nlet mut b:[]mut int=[]\nloop &x,y in a,b : {{{s}}} {{}} else {{a+=[2]\nb+=[2]}}\na+=[3]", .{control});
+        defer std.testing.allocator.free(body);
+        try testTraversalMetadata(std.testing.allocator, .{ .body = body, .permissions = &.{ true, false }, .children = &.{ 2, 0 }, .assertions = 1 });
+    }
+}
+
+test "iteration traversal metadata allocation failures preserve source roots and scopes" {
+    for ([_]TraversalMetadataCase{
+        .{ .body = "loop x in make() : @println(x) {}", .permissions = &.{false}, .children = &.{0}, .calls = 1 },
+        .{ .body = "let mut a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z in a,b,make() : x.*=y.* {continue}\na+=[3]", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 2, .calls = 1 },
+    }) |case| {
+        try testTraversalMetadata(std.testing.allocator, case);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalMetadata, .{case});
+    }
 }
 
 test "borrow permission metadata follows annotations array capability and continuation under OOM" {

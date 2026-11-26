@@ -549,6 +549,21 @@ test "unsupported eager expressions are diagnosed rather than hiding dependencie
     try std.testing.expectEqual(Module.Diagnostic.Tag.missing_initializer, module.diagnostics.items[0].tag);
 }
 
+test "traversal loan loops remain unsupported eager global dependencies" {
+    for ([_][]const u8{ "loop x in later {x}", "loop &x in later {x.*}" }) |expression| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ "let value=", expression, "\nlet later=[1]\n" });
+        defer std.testing.allocator.free(source);
+        var module = try Module.init(std.testing.allocator, "global-traversal.nov", source);
+        defer module.deinit();
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var result = try analyze(&module);
+        defer result.deinit();
+        try std.testing.expectEqual(State.failed, result.getState(module.lookup("value").?).?);
+        try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(Module.Diagnostic.Tag.unsupported_dependency_expression, module.diagnostics.items[0].tag);
+    }
+}
+
 test "clear is nonpure in global initializers" {
     for ([_][]const u8{
         "let mut items=[1]\nlet value=@clear(items)",

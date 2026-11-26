@@ -193,8 +193,12 @@ callbacks. Traversal borrows end before the exhaustion/else branch.
 emits it from annotations and array capabilities; IR rejects readonly stores,
 mutable argument upgrades and permission-changing reference rebinding. The opt-in shared checker now permits overlapping readonly loans and readonly
 accesses, checks argument/rebind permissions in both CFG paths, and uses inferred
-readonly callback effects. Traversal-loan emission and production activation remain
-integration work.
+readonly callback effects. Loop lowering now emits unit-typed `array_loan` and
+`loan_use` metadata after evaluating sources and checking zip lengths. Condition
+uses keep source loans live across traversal, ending before exhaustion/else;
+element and continuation references identify their verified parent traversal.
+The emitter erases this metadata without runtime borrowing. Traversal-loan proof
+integration and the production sharing switch remain pending.
 
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.

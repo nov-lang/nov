@@ -1014,6 +1014,67 @@ fn writeGlobals(ir: *const Ir, root_counts: []const usize, w: *std.Io.Writer) Wr
     try w.writeAll("    nov_globals_state = 2;\n}\n");
 }
 
+test "traversal loan source free backend erases metadata without allocation or behavior changes" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{array}, .result = integer } });
+    const function = try ir.addFunction("traverse", signature, span);
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    try ir.setFunctionBody(function, &.{
+        .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = integer, .span = span, .op = .{ .iteration_len = @fromBackingInt(0) } },
+        .{ .ty = unit, .span = span, .op = .{ .array_loan = .{ .array = @fromBackingInt(0), .mutable = true } } },
+        .{ .ty = unit, .span = span, .op = .{ .loan_use = @fromBackingInt(2) } },
+    }, @fromBackingInt(1));
+    const library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(library);
+    for ([_][]const u8{ "array_loan", "loan_use", " v2", " v3" }) |metadata| {
+        try std.testing.expect(std.mem.indexOf(u8, library, metadata) == null);
+    }
+    const code = @constCast(ir.getFunction(function).?.body.?.instructions);
+    code[2].op = .{ .constant = empty };
+    code[3].op = .{ .constant = empty };
+    const baseline = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(baseline);
+    try std.testing.expectEqualStrings(baseline, library);
+    const retain_signature = try ir.internType(.{ .function = .{ .params = &.{array}, .result = unit } });
+    const retain = try ir.addFunction("retain", retain_signature, span);
+    try ir.setFunctionBody(retain, &.{
+        .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = unit, .span = span, .op = .{ .array_loan = .{ .array = @fromBackingInt(0), .mutable = false } } },
+        .{ .ty = unit, .span = span, .op = .{ .loan_use = @fromBackingInt(1) } },
+        .{ .ty = unit, .span = span, .op = .{ .constant = empty } },
+    }, @fromBackingInt(3));
+    const retained_library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(retained_library);
+    try std.testing.expect(std.mem.indexOf(u8, retained_library, "&v0.object") != null);
+    try std.testing.expect(std.mem.indexOf(u8, retained_library, "(void)v0;") == null);
+    var out = std.Io.Writer.Allocating.init(test_gpa);
+    defer out.deinit();
+    try out.writer.writeAll(retained_library);
+    try out.writer.writeAll("\n#define retain ");
+    try writeScopedFunctionName(&out.writer, ir.getFunction(retain).?);
+    try out.writer.writeAll("\n#define traverse ");
+    try writeScopedFunctionName(&out.writer, ir.getFunction(function).?);
+    try out.writer.writeAll("\n");
+    try runApprovedHelperHarness(out.written(),
+        \\int main(void) {
+        \\    intptr_t items[] = {3, 4, 5};
+        \\    nov_array source = nov_array_new(3, 3, &(nov_gc_descriptor){sizeof(intptr_t), _Alignof(intptr_t), 0, NULL});
+        \\    memcpy(nov_array_data(source), items, sizeof(items));
+        \\    size_t objects = nov_rt_heap.live_objects;
+        \\    retain(source);
+        \\    if (traverse(source) != 3 || nov_rt_heap.live_objects != objects) return 1;
+        \\    if (memcmp(nov_array_data(source), items, sizeof(items))) return 2;
+        \\    nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+    , false);
+}
+
 fn usesClosures(ir: *const Ir) bool {
     for (ir.functions.items) |function| if (function.is_closure) return true;
     return false;
@@ -2304,6 +2365,8 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
         .array_clear => |clear| switch (clear.target) {
             .slot, .borrow => |target| value_used[@backingInt(target)] = true,
         },
+        .array_loan => |loan| value_used[@backingInt(loan.array)] = true,
+        .loan_use => {},
         .borrow_reserve => |slot| value_used[@backingInt(slot)] = true,
         .borrow_start => |start| if (start.index) |index| {
             value_used[@backingInt(index)] = true;
@@ -2597,7 +2660,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             try w.writeAll(");\n");
             continue;
         }
-        if (instruction.op == .borrow_reserve) continue;
+        if (instruction.op == .borrow_reserve or instruction.op == .array_loan or instruction.op == .loan_use) continue;
         if (instruction.op == .reference_parameter) {
             try w.print("    (void)p{d};\n", .{instruction.op.reference_parameter.index});
             continue;
@@ -2841,7 +2904,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 try w.writeAll(" }");
             },
             .borrow_read => |borrow| try writeBorrowRead(ir, w, body, borrow),
-            .borrow_reserve, .borrow_start, .reference_slot, .reference_rebind, .reference_load, .reference_parameter, .reference_argument, .borrow_store => unreachable,
+            .array_loan, .loan_use, .borrow_reserve, .borrow_start, .reference_slot, .reference_rebind, .reference_load, .reference_parameter, .reference_argument, .borrow_store => unreachable,
             .field_read => |read| try w.print("v{d}.f{d}", .{ @backingInt(read.base), read.index }),
             .iteration_equal_length => |values| {
                 try w.writeAll("nov_iteration_count_equal(");

@@ -93,6 +93,19 @@ test "array_readonly source free known data shares children and retags constants
     try std.testing.expectEqualDeep(values[0], actual);
 }
 
+test "traversal loan metadata is not global known data" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const evaluator: Evaluator = .{ .allocator = std.testing.allocator, .ir = &ir, .globals = &.{}, .values = &.{}, .instructions = &.{} };
+    for ([_]Ir.Operation{
+        .{ .array_loan = .{ .array = @fromBackingInt(99), .mutable = false } },
+        .{ .loan_use = @fromBackingInt(99) },
+    }) |op| {
+        try std.testing.expectError(error.InvalidData, evaluator.evaluate(.{ .ty = unit, .span = .{ .start = 0, .end = 0 }, .op = op }));
+    }
+}
+
 test "value_clone source free known data preserves scalar aggregate function and union values" {
     var ir = Ir.init(std.testing.allocator);
     defer ir.deinit();
@@ -1025,6 +1038,7 @@ const Evaluator = struct {
 
     fn evaluate(self: Evaluator, instruction: Ir.Instruction) (std.mem.Allocator.Error || error{InvalidData})!Data {
         const value: Ir.Constant.Value = switch (instruction.op) {
+            .array_loan, .loan_use => return error.InvalidData,
             .constant => |id| self.ir.getConstant(id).?.value,
             .function_ref => |id| return .{ .function = id },
             .closure_init => |closure| {
