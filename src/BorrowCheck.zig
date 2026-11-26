@@ -27,7 +27,7 @@ fn mayCall(body: Ir.Body, instruction: Ir.Instruction, ir: ?*const Ir) bool {
 }
 
 pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) Ir.VerifyError!?Ir.BorrowConflict {
-    return checkInternal(allocator, body, ir, false);
+    return checkInternal(allocator, body, ir, false, null);
 }
 
 /// Opt-in shared outer-array checking. Production still uses the copying mode.
@@ -35,10 +35,16 @@ pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) 
 /// Logical traversal loans protect array objects independently of raw element
 /// capabilities. Production permission checking remains unchanged.
 pub fn checkSharedArrays(allocator: std.mem.Allocator, body: Ir.Body, ir: *const Ir) Ir.VerifyError!?Ir.BorrowConflict {
-    return checkInternal(allocator, body, ir, true);
+    return checkInternal(allocator, body, ir, true, null);
 }
 
-fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, shared_arrays: bool) Ir.VerifyError!?Ir.BorrowConflict {
+/// Reuse a completed whole-program effect snapshot across body checks. Publish
+/// all bodies before constructing it; changing IR/types/hooks invalidates it.
+pub fn checkSharedArraysWithEffects(allocator: std.mem.Allocator, body: Ir.Body, effects: *const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+    return checkInternal(allocator, body, effects.ir, true, effects);
+}
+
+fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, shared_arrays: bool, supplied_effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
     var has_borrows = false;
     for (body.instructions) |instruction| if (instruction.op == .borrow_reserve or instruction.op == .reference_parameter or
         (shared_arrays and instruction.op == .array_loan))
@@ -97,9 +103,9 @@ fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, sh
     var aliases: ?ArrayAliases = if (shared_arrays) try ArrayAliases.init(allocator, ir.?, body, edges) else null;
     defer if (aliases) |*analysis| analysis.deinit();
     const analysis: ?*const ArrayAliases = if (aliases) |*a| a else null;
-    var effects: ?CallEffects = if (shared_arrays) try CallEffects.init(allocator, ir.?) else null;
+    var effects: ?CallEffects = if (shared_arrays and supplied_effects == null) try CallEffects.init(allocator, ir.?) else null;
     defer if (effects) |*summary| summary.deinit();
-    const call_effects: ?*const CallEffects = if (effects) |*summary| summary else null;
+    const call_effects: ?*const CallEffects = supplied_effects orelse (if (effects) |*summary| summary else null);
     if (shared_arrays) {
         if (try TraversalLoans.check(allocator, body, edges, ir.?, analysis.?, call_effects.?)) |conflict| return conflict;
     }
@@ -1418,8 +1424,10 @@ fn testTraversalSourceCalls(allocator: std.mem.Allocator) !void {
         readonlyInstruction(callback_ty, .{ .parameter = 0 }),
         readonlyInstruction(unit, .{ .call = .{ .callee = sharedTestId(0), .args = &.{} } }),
     }, sharedTestId(1));
+    var entries: [6]Ir.FunctionId = undefined;
     for (0..3) |mode| {
         const entry = try ir.addFunction(([_][]const u8{ "same_source_entry", "cloned_source_entry", "fresh_source_entry" })[mode], callback_ty, span);
+        entries[mode * 2] = entry;
         const code = [_]Ir.Instruction{
             readonlyInstruction(array, .{ .array_literal = &.{} }),
             readonlyInstruction(readonly, switch (mode) {
@@ -1439,8 +1447,17 @@ fn testTraversalSourceCalls(allocator: std.mem.Allocator) !void {
         var exclusive = code;
         exclusive[4].op.array_loan = .{ .array = sharedTestId(0), .mutable = true };
         const exclusive_entry = try ir.addFunction(([_][]const u8{ "exclusive_same_entry", "exclusive_cloned_entry", "exclusive_fresh_entry" })[mode], callback_ty, span);
+        entries[mode * 2 + 1] = exclusive_entry;
         try ir.setFunctionBody(exclusive_entry, &exclusive, sharedTestId(5));
         try std.testing.expect(try checkSharedArrays(allocator, ir.getFunction(exclusive_entry).?.body.?, &ir) != null);
+    }
+    // Reuse exactly one snapshot after every caller and capture is published.
+    var effects = try CallEffects.init(allocator, &ir);
+    defer effects.deinit();
+    for (entries, 0..) |entry, i| {
+        const body = ir.getFunction(entry).?.body.?;
+        const expected = i == 0 or i % 2 == 1;
+        try std.testing.expectEqual(expected, try checkSharedArraysWithEffects(allocator, body, &effects) != null);
     }
 }
 

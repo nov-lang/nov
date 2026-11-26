@@ -59,7 +59,10 @@ and full capability/alias-safety model below still need implementation.
   Origin columns cover fresh array-bearing sites only; type properties use a
   finite fixed point rather than recursively expanding shared record layouts.
   These rules are used by traversal and element loans in the opt-in shared
-  checker, not the production copying mode yet.
+  checker, not the production copying mode yet. `checkSharedArraysWithEffects`
+  lets all body checks reuse one complete-IR snapshot; publishing bodies or
+  changing types/hooks requires rebuilding it. Reuse has traversal/callback
+  regression and allocation-failure coverage.
 - `CallableFlow.zig` propagates function-handle targets across actual callsites,
   formal parameters, captures, returned callbacks, higher-order wrappers and
   recursive SCCs. Unknown/escaped handles remain conservative; signatures alone
