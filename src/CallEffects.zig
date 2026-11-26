@@ -1,7 +1,10 @@
-//! Conservative array-loan effects for a snapshot of the owning IR. Rebuild
-//! after publishing bodies or changing types/hooks; incomplete callees are unsafe.
+//! Conservative exclusive and readonly array-loan effects for an owning IR
+//! snapshot. Rebuild after publishing bodies or changing types/hooks. Readonly
+//! summaries use whole-program callable flow and private outer-array origins;
+//! incomplete or unknown callees are unsafe in either mode.
 const std = @import("std");
 const Ir = @import("Ir.zig");
+const CallableFlow = @import("CallableFlow.zig");
 const TestAllocations = @import("TestAllocations.zig");
 const CallEffects = @This();
 
@@ -9,6 +12,9 @@ allocator: std.mem.Allocator,
 ir: *const Ir,
 types: []TypeEffects,
 unsafe_functions: []bool,
+/// Functions which may mutate an array object reachable outside their frame.
+writers: []bool,
+flow: CallableFlow,
 
 const TypeEffects = struct {
     array: bool = false,
@@ -30,7 +36,12 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
     const unsafe_functions = try allocator.alloc(bool, ir.functions.items.len);
     errdefer allocator.free(unsafe_functions);
     @memset(unsafe_functions, false);
-    var self: CallEffects = .{ .allocator = allocator, .ir = ir, .types = types, .unsafe_functions = unsafe_functions };
+    const writers = try allocator.alloc(bool, ir.functions.items.len);
+    errdefer allocator.free(writers);
+    // Preserve the allocator-only error contract, including flow table overflow.
+    var flow = CallableFlow.init(allocator, ir) catch return error.OutOfMemory;
+    errdefer flow.deinit();
+    var self: CallEffects = .{ .allocator = allocator, .ir = ir, .types = types, .unsafe_functions = unsafe_functions, .writers = writers, .flow = flow };
 
     // Propagate over the finite type graph without expanding shared record DAGs.
     var changed = true;
@@ -71,12 +82,45 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
             }
         }
     }
+    // Origins do not depend on callee summaries: call results deliberately have
+    // unknown origin. Solve each body's storage graph once, then propagate writes
+    // over the whole call graph, including recursive callback SCCs.
+    const offsets = try allocator.alloc(usize, writers.len + 1);
+    defer allocator.free(offsets);
+    offsets[0] = 0;
+    for (ir.functions.items, 0..) |function, i| {
+        offsets[i + 1] = std.math.add(usize, offsets[i], if (function.body) |body| body.instructions.len else 0) catch return error.OutOfMemory;
+        writers[i] = function.extern_name != null or function.body == null;
+    }
+    const external = try allocator.alloc(bool, offsets[writers.len]);
+    defer allocator.free(external);
+    @memset(external, false);
+    for (ir.functions.items, 0..) |function, i| {
+        if (function.body) |body| self.findExternalOrigins(body, external[offsets[i]..offsets[i + 1]]);
+    }
+    changed = true;
+    while (changed) {
+        changed = false;
+        for (ir.functions.items, writers, 0..) |function, *writer, f| {
+            if (writer.*) continue;
+            const body = function.body orelse continue;
+            for (body.instructions, 0..) |_, i| {
+                if (!self.readInstructionSafe(body, i, external[offsets[f]..offsets[f + 1]])) {
+                    writer.* = true;
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
     return self;
 }
 
 pub fn deinit(self: *CallEffects) void {
     self.allocator.free(self.types);
     self.allocator.free(self.unsafe_functions);
+    self.allocator.free(self.writers);
+    self.flow.deinit();
     self.* = undefined;
 }
 
@@ -171,6 +215,138 @@ pub fn arrayLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: usize
     const function = resolve(body, call.op.call.callee) orelse return false;
     const index = @backingInt(function);
     return index < self.unsafe_functions.len and !self.unsafe_functions[index];
+}
+
+/// True when a call cannot mutate possibly external/shared array objects.
+/// Array reads and mutations of proven fresh private outer arrays are allowed.
+/// Like arrayLoanSafe, this is a snapshot query, not reference permission checking.
+pub fn arrayReadLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: usize) bool {
+    if (instruction >= body.instructions.len) return false;
+    const op = body.instructions[instruction].op;
+    return op == .call and self.readCalleeSafe(body, op.call.callee);
+}
+
+fn readCalleeSafe(self: *const CallEffects, body: Ir.Body, callee: Ir.ValueId) bool {
+    // Never fall back for stored bodies: an unknown flow node can still have a
+    // locally visible function_ref, e.g. after escaping through foreign code.
+    for (self.ir.functions.items) |function| {
+        if (function.body) |stored| {
+            if (stored.instructions.ptr == body.instructions.ptr and stored.instructions.len == body.instructions.len)
+                return !self.flow.mayCallUnsafe(body, callee, self.writers);
+        }
+    }
+    const function = resolve(body, callee) orelse return false;
+    const f = @backingInt(function);
+    return f < self.writers.len and !self.writers[f];
+}
+
+fn isExternal(external: []const bool, value: Ir.ValueId) bool {
+    const i = @backingInt(value);
+    return i >= external.len or external[i];
+}
+
+fn taint(external: []bool, value: Ir.ValueId, changed: *bool) void {
+    const i = @backingInt(value);
+    if (i < external.len and !external[i]) {
+        external[i] = true;
+        changed.* = true;
+    }
+}
+
+fn aliasOrigin(external: []bool, dst: Ir.ValueId, src: Ir.ValueId, changed: *bool) void {
+    if (isExternal(external, src)) taint(external, dst, changed);
+    if (isExternal(external, dst)) taint(external, src, changed);
+}
+
+fn findExternalOrigins(self: *const CallEffects, body: Ir.Body, external: []bool) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (body.instructions, 0..) |instruction, i| {
+            const dst: Ir.ValueId = @fromBackingInt(@intCast(i));
+            if (instruction.boxed) taint(external, dst, &changed);
+            switch (instruction.op) {
+                // These allocate a new outer object, even from external inputs.
+                // Nested projections are still unknown, including from literals.
+                .array_literal, .value_clone, .array_clone, .array_append, .array_slice, .string_to_bytes => {},
+                .array_readonly, .local_slot, .local_load => |src| aliasOrigin(external, dst, src, &changed),
+                .array_set => |set| aliasOrigin(external, dst, set.array, &changed),
+                .local_store => |store| aliasOrigin(external, store.slot, store.value, &changed),
+                .branch => |branch| {
+                    aliasOrigin(external, dst, branch.then_value, &changed);
+                    if (branch.else_value) |value| aliasOrigin(external, dst, value, &changed);
+                },
+                .loop => |loop| {
+                    if (loop.else_value) |value| aliasOrigin(external, dst, value, &changed);
+                    for (body.instructions, 0..) |candidate, j| {
+                        if (candidate.op != .loop_break) continue;
+                        if (Ir.enclosingLoop(body, j)) |owner| {
+                            if (owner == i) {
+                                if (candidate.op.loop_break) |value| {
+                                    aliasOrigin(external, dst, value, &changed);
+                                }
+                            }
+                        }
+                    }
+                },
+                // A borrow can rebind a slot behind the ordinary store graph.
+                .borrow_reserve => |slot| taint(external, slot, &changed),
+                // Escaping aliases must not leave their original fresh producer
+                // looking private. Clones intentionally stop backward propagation.
+                .closure_init => |closure| for (closure.captures) |capture| {
+                    if (self.operandEffects(body, capture).array) taint(external, capture, &changed);
+                },
+                .field_store => |store| {
+                    if (self.operandEffects(body, store.value).array) taint(external, store.value, &changed);
+                },
+                .borrow_store => |store| {
+                    if (self.operandEffects(body, store.value).array) taint(external, store.value, &changed);
+                    // Without an alias graph, a reference store may change any
+                    // local array handle. Do not confuse rebinding with a write
+                    // to its old array object, however.
+                    for (body.instructions, 0..) |slot, s| {
+                        if (slot.op == .local_slot and self.typeEffects(slot.ty).array)
+                            taint(external, @fromBackingInt(@intCast(s)), &changed);
+                    }
+                },
+                else => taint(external, dst, &changed),
+            }
+        }
+    }
+}
+
+fn borrowRebindSafe(body: Ir.Body, borrow: Ir.ValueId) bool {
+    var current: usize = @backingInt(borrow);
+    while (current < body.instructions.len) {
+        const next = switch (body.instructions[current].op) {
+            // The caller checks exclusive reference permission. Replacing the
+            // referent (including an array handle) does not mutate its old object.
+            .reference_parameter => return true,
+            .borrow_start => |start| if (start.index == null) start.reservation else return false,
+            .borrow_reserve => return true,
+            else => return false,
+        };
+        const n = @backingInt(next);
+        if (n >= current) return false;
+        current = n;
+    }
+    return false;
+}
+
+fn readInstructionSafe(self: *const CallEffects, body: Ir.Body, index: usize, external: []const bool) bool {
+    const op = body.instructions[index].op;
+    return switch (op) {
+        .call => self.arrayReadLoanSafe(body, index),
+        .array_set => |set| !isExternal(external, set.array),
+        .array_clear => |clear| clear.path.len == 0 and switch (clear.target) {
+            .slot => |slot| !isExternal(external, slot),
+            .borrow => false,
+        },
+        .borrow_store => |store| store.path.len == 0 and borrowRebindSafe(body, store.borrow),
+        // Hooks may invoke arbitrary callbacks not represented by an explicit
+        // call operand. Reject rather than silently ignoring their effects.
+        else => !self.mayInvokeUserCode(body, index),
+    };
 }
 
 fn instructionSafe(self: *const CallEffects, body: Ir.Body, index: usize) bool {
@@ -340,6 +516,7 @@ fn testEffects(allocator: std.mem.Allocator) !void {
         ins(unit, .{ .call = .{ .callee = id(5), .args = &.{id(4)} } }),
     };
     try std.testing.expect(effects.arrayLoanSafe(.{ .instructions = &reference_call, .result = id(6) }, 6));
+    try std.testing.expect(effects.arrayReadLoanSafe(.{ .instructions = &reference_call, .result = id(6) }, 6));
     try std.testing.expect(!effects.arrayLoanSafe(.{ .instructions = &reference_call, .result = id(6) }, 5));
     try std.testing.expect(effects.unsafe_functions[@backingInt(callback)]);
     try std.testing.expect(effects.unsafe_functions[@backingInt(captured_callback)]);
@@ -475,10 +652,266 @@ fn testTypesAndHooks(allocator: std.mem.Allocator) !void {
 
     // Each hook-capable operation is independently hazardous, not just equality.
     const hooked_body = ir.getFunction(unsafe_.items[unsafe_.items.len - 1]).?.body.?;
-    for (1..4) |i| try std.testing.expect(!effects.instructionSafe(hooked_body, i));
+    for (1..4) |i| {
+        try std.testing.expect(!effects.instructionSafe(hooked_body, i));
+        try std.testing.expect(!effects.readInstructionSafe(hooked_body, i, &.{}));
+    }
 }
 
 test "sourcefree owning scalar types array aggregates operations and implicit hooks with OOM" {
     try testTypesAndHooks(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTypesAndHooks, .{});
+}
+
+const ReadCallback = enum { pure, scalar_capture, callback_capture, array_capture, recursive_safe, recursive_writer, unknown, foreign };
+
+fn testReadCallbacks(allocator: std.mem.Allocator, mode: ReadCallback) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const unit = try ir.internType(.void);
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const callback_ty = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
+    const apply_ty = try ir.internType(.{ .function = .{ .params = &.{ callback_ty, integer }, .result = integer } });
+    const factory_ty = try ir.internType(.{ .function = .{ .params = &.{callback_ty}, .result = callback_ty } });
+    const map_ty = try ir.internType(.{ .function = .{ .params = &.{ readonly, callback_ty }, .result = array } });
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const callback = try ir.addFunction("callback", callback_ty, span);
+    const writer = mode == .array_capture or mode == .recursive_writer;
+    switch (mode) {
+        .scalar_capture, .array_capture, .recursive_writer => {
+            const function = &ir.functions.items[@backingInt(callback)];
+            function.is_closure = true;
+            function.captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = if (writer) array else integer, .mutable = false }});
+            if (writer) {
+                try ir.setFunctionBody(callback, &.{
+                    ins(array, .{ .capture_value = 0 }),
+                    ins(array, .{ .local_slot = id(0) }),
+                    ins(unit, .{ .array_clear = .{ .target = .{ .slot = id(1) } } }),
+                    ins(integer, .{ .parameter = 0 }),
+                }, id(3));
+            } else try ir.setFunctionBody(callback, &.{ins(integer, .{ .capture_value = 0 })}, id(0));
+        },
+        .foreign => try ir.setExternName(callback, "foreign_callback"),
+        else => try ir.setFunctionBody(callback, &.{ins(integer, .{ .parameter = 0 })}, id(0)),
+    }
+    const apply = try ir.addFunction("invoke", apply_ty, span);
+    const wrapper = try ir.addFunction("invoke_wrapper", apply_ty, span);
+    try ir.setFunctionBody(apply, &.{
+        ins(callback_ty, .{ .parameter = 0 }),
+        ins(integer, .{ .parameter = 1 }),
+        ins(integer, .{ .call = .{ .callee = id(0), .args = &.{id(1)} } }),
+    }, id(2));
+    if (mode == .recursive_safe or mode == .recursive_writer) {
+        const recursive = try ir.addFunction("recursive", apply_ty, span);
+        try ir.setFunctionBody(recursive, &.{
+            ins(callback_ty, .{ .parameter = 0 }),
+            ins(integer, .{ .parameter = 1 }),
+            ins(apply_ty, .{ .function_ref = wrapper }),
+            ins(integer, .{ .call = .{ .callee = id(2), .args = &.{ id(0), id(1) } } }),
+            ins(apply_ty, .{ .function_ref = apply }),
+            ins(integer, .{ .call = .{ .callee = id(4), .args = &.{ id(0), id(1) } } }),
+        }, id(5));
+        try ir.setFunctionBody(wrapper, &.{
+            ins(callback_ty, .{ .parameter = 0 }),
+            ins(integer, .{ .parameter = 1 }),
+            ins(apply_ty, .{ .function_ref = recursive }),
+            ins(integer, .{ .call = .{ .callee = id(2), .args = &.{ id(0), id(1) } } }),
+        }, id(3));
+    } else try ir.setFunctionBody(wrapper, &.{
+        ins(callback_ty, .{ .parameter = 0 }),
+        ins(integer, .{ .parameter = 1 }),
+        ins(apply_ty, .{ .function_ref = apply }),
+        ins(integer, .{ .call = .{ .callee = id(2), .args = &.{ id(0), id(1) } } }),
+    }, id(3));
+    const factory = try ir.addFunction("callback_factory", factory_ty, span);
+    try ir.setFunctionBody(factory, &.{ins(callback_ty, .{ .parameter = 0 })}, id(0));
+    const map = try ir.addFunction("map_like", map_ty, span);
+    try ir.setFunctionBody(map, &.{
+        ins(readonly, .{ .parameter = 0 }),
+        ins(callback_ty, .{ .parameter = 1 }),
+        ins(integer, .{ .constant = zero }),
+        ins(integer, .{ .array_index = .{ .array = id(0), .index = id(2) } }),
+        ins(apply_ty, .{ .function_ref = wrapper }),
+        ins(integer, .{ .call = .{ .callee = id(4), .args = &.{ id(1), id(3) } } }),
+        ins(array, .{ .array_literal = &.{id(5)} }),
+        ins(array, .{ .local_slot = id(6) }),
+        ins(array, .{ .local_load = id(7) }),
+        ins(array, .{ .array_set = .{ .array = id(8), .index = id(2), .value = id(5) } }),
+        ins(unit, .{ .local_store = .{ .slot = id(7), .value = id(9) } }),
+        ins(unit, .{ .array_clear = .{ .target = .{ .slot = id(7) } } }),
+        ins(array, .{ .local_load = id(7) }),
+    }, id(12));
+    const main_ty = try ir.internType(.{ .function = .{ .params = if (mode == .unknown) &.{callback_ty} else &.{}, .result = array } });
+    const main = try ir.addFunction("entry", main_ty, span);
+    const callback_op: Ir.Operation = switch (mode) {
+        .scalar_capture => .{ .closure_init = .{ .function = callback, .captures = &.{id(0)} } },
+        .array_capture, .recursive_writer => .{ .closure_init = .{ .function = callback, .captures = &.{id(1)} } },
+        .unknown => .{ .parameter = 0 },
+        else => .{ .function_ref = callback },
+    };
+    var forwarded_callback: Ir.Operation = .{ .value_clone = id(5) };
+    if (mode == .callback_capture) {
+        const holder = try ir.addFunction("captured_callback", callback_ty, span);
+        ir.functions.items[@backingInt(holder)].is_closure = true;
+        ir.functions.items[@backingInt(holder)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = callback_ty, .mutable = false }});
+        try ir.setFunctionBody(holder, &.{
+            ins(callback_ty, .{ .capture_value = 0 }),
+            ins(integer, .{ .parameter = 0 }),
+            ins(integer, .{ .call = .{ .callee = id(0), .args = &.{id(1)} } }),
+        }, id(2));
+        forwarded_callback = .{ .closure_init = .{ .function = holder, .captures = &.{id(5)} } };
+    }
+    try ir.setFunctionBody(main, &.{
+        ins(integer, .{ .constant = zero }),
+        ins(array, .{ .array_literal = &.{id(0)} }),
+        ins(readonly, .{ .array_readonly = id(1) }),
+        ins(callback_ty, callback_op),
+        ins(factory_ty, .{ .function_ref = factory }),
+        ins(callback_ty, .{ .call = .{ .callee = id(4), .args = &.{id(3)} } }),
+        ins(callback_ty, forwarded_callback),
+        ins(map_ty, .{ .function_ref = map }),
+        ins(array, .{ .call = .{ .callee = id(7), .args = &.{ id(2), id(6) } } }),
+    }, id(8));
+    if (mode == .unknown) {
+        // Projections deliberately lose callable precision, even when the only
+        // concrete candidate with this signature happens to be pure.
+        const record = try ir.internType(.{ .record = .{ .identity = 100, .fields = &.{} } });
+        try ir.setRecordFields(record, &.{.{ .name = "callback", .ty = callback_ty, .span = span }});
+        const caller_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
+        const caller = try ir.addFunction("unknown_caller", caller_ty, span);
+        try ir.setFunctionBody(caller, &.{
+            ins(callback_ty, .{ .function_ref = callback }),
+            ins(record, .{ .record_init = &.{id(0)} }),
+            ins(callback_ty, .{ .field_read = .{ .base = id(1), .index = 0 } }),
+            ins(main_ty, .{ .function_ref = main }),
+            ins(array, .{ .call = .{ .callee = id(3), .args = &.{id(2)} } }),
+        }, id(4));
+    }
+    try ir.verify();
+    var effects = try init(allocator, &ir);
+    defer effects.deinit();
+    const safe = !writer and mode != .unknown and mode != .foreign;
+    if (mode == .unknown) try std.testing.expect(effects.flow.parameterUnknown(main, 0));
+    const body = ir.getFunction(main).?.body.?;
+    try std.testing.expectEqual(safe, effects.arrayReadLoanSafe(body, 8));
+    try std.testing.expect(!effects.arrayLoanSafe(body, 8));
+    try std.testing.expectEqual(!safe, effects.writers[@backingInt(map)]);
+    try std.testing.expectEqual(!safe, effects.writers[@backingInt(wrapper)]);
+    try std.testing.expect(!effects.arrayReadLoanSafe(body, 7));
+    try std.testing.expect(!effects.arrayReadLoanSafe(body, 100));
+    // Temporary test bodies retain the old static resolution fallback.
+    const temporary = [_]Ir.Instruction{
+        ins(map_ty, .{ .function_ref = map }),
+        ins(array, .{ .call = .{ .callee = id(0), .args = &.{} } }),
+    };
+    try std.testing.expectEqual(safe, effects.arrayReadLoanSafe(.{ .instructions = &temporary, .result = id(1) }, 1));
+}
+
+fn testReadOrigins(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const unit = try ir.internType(.void);
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const nested = try ir.internType(.{ .array = .{ .child = array, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const factory_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
+    const factory = try ir.addFunction("fresh_factory", factory_ty, span);
+    try ir.setFunctionBody(factory, &.{ins(array, .{ .array_literal = &.{} })}, id(0));
+    // Each producer is followed by both array_set and array_clear through a
+    // mutable slot. Calls returning fresh arrays intentionally lose precision.
+    const cases = [_]struct { op: Ir.Operation, safe: bool, boxed: bool = false }{
+        .{ .op = .{ .array_literal = &.{id(1)} }, .safe = true },
+        .{ .op = .{ .value_clone = id(0) }, .safe = true },
+        .{ .op = .{ .array_clone = id(0) }, .safe = true },
+        .{ .op = .{ .array_append = .{ .lhs = id(0), .rhs = id(0) } }, .safe = true },
+        .{ .op = .{ .array_slice = .{ .base = id(0), .start = null, .end = null } }, .safe = true },
+        .{ .op = .{ .parameter = 0 }, .safe = false },
+        .{ .op = .{ .array_index = .{ .array = id(2), .index = id(1) } }, .safe = false },
+        .{ .op = .{ .call = .{ .callee = id(3), .args = &.{} } }, .safe = false },
+        .{ .op = .{ .array_literal = &.{id(1)} }, .safe = false, .boxed = true },
+    };
+    var functions: [cases.len]Ir.FunctionId = undefined;
+    for (cases, &functions, 0..) |case, *function, i| {
+        const name = try std.fmt.allocPrint(allocator, "origin_{d}", .{i});
+        defer allocator.free(name);
+        function.* = try ir.addFunction(name, signature, span);
+        var slot = ins(array, .{ .local_slot = id(4) });
+        slot.boxed = case.boxed;
+        try ir.setFunctionBody(function.*, &.{
+            ins(array, .{ .parameter = 0 }),
+            ins(integer, .{ .constant = zero }),
+            ins(nested, .{ .array_literal = &.{id(0)} }),
+            ins(factory_ty, .{ .function_ref = factory }),
+            ins(array, case.op),
+            slot,
+            ins(array, .{ .local_load = id(5) }),
+            ins(array, .{ .array_set = .{ .array = id(6), .index = id(1), .value = id(1) } }),
+            ins(unit, .{ .local_store = .{ .slot = id(5), .value = id(7) } }),
+            ins(unit, .{ .array_clear = .{ .target = .{ .slot = id(5) } } }),
+            ins(array, .{ .local_load = id(5) }),
+        }, id(10));
+    }
+    // Rebinding a whole reference changes a handle, not its backing object.
+    const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = true } });
+    const rebind_ty = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
+    const rebind = try ir.addFunction("rebind_array_handle", rebind_ty, span);
+    try ir.setFunctionBody(rebind, &.{
+        ins(unit, .{ .reference_parameter = .{ .index = 0, .ty = reference } }),
+        ins(array, .{ .array_literal = &.{} }),
+        ins(unit, .{ .borrow_store = .{ .borrow = id(0), .value = id(1), .path = &.{} } }),
+    }, id(2));
+    const indexed_ty = try ir.internType(.{ .function = .{ .params = &.{array}, .result = unit } });
+    const indexed = try ir.addFunction("indexed_borrow_write", indexed_ty, span);
+    try ir.setFunctionBody(indexed, &.{
+        ins(array, .{ .parameter = 0 }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(integer, .{ .constant = zero }),
+        ins(unit, .{ .borrow_reserve = id(1) }),
+        ins(unit, .{ .borrow_start = .{ .reservation = id(3), .index = id(2) } }),
+        ins(unit, .{ .borrow_store = .{ .borrow = id(4), .value = id(2), .path = &.{} } }),
+    }, id(5));
+    try ir.verify();
+    var effects = try init(allocator, &ir);
+    defer effects.deinit();
+    for (cases, functions) |case, function| {
+        try std.testing.expectEqual(!case.safe, effects.writers[@backingInt(function)]);
+        const body = ir.getFunction(function).?.body.?;
+        var external: [11]bool = @splat(false);
+        effects.findExternalOrigins(body, &external);
+        try std.testing.expectEqual(!case.safe, external[6]);
+    }
+    try std.testing.expect(!effects.writers[@backingInt(rebind)]);
+    try std.testing.expect(effects.writers[@backingInt(indexed)]);
+    // Readonly conversions share storage rather than proving freshness.
+    const aliases = [_]Ir.Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(readonly, .{ .array_readonly = id(0) }),
+        ins(array, .{ .array_clone = id(0) }),
+        ins(readonly, .{ .array_readonly = id(2) }),
+        ins(array, .{ .local_slot = id(2) }),
+        ins(unit, .{ .local_store = .{ .slot = id(4), .value = id(0) } }),
+        ins(array, .{ .local_load = id(4) }),
+    };
+    var external: [aliases.len]bool = @splat(false);
+    effects.findExternalOrigins(.{ .instructions = &aliases, .result = id(6) }, &external);
+    // A later store joins origins flow-insensitively, including the clone's
+    // aliases; it must not leave an earlier load appearing private.
+    try std.testing.expect(external[1] and external[3] and external[6]);
+}
+
+test "readonly loans fresh outer origins shared aliases nested projections refs and every OOM" {
+    try testReadOrigins(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadOrigins, .{});
+}
+
+test "readonly loans owning map private builders callback returns captures wrappers recursive SCC unknowns and every OOM" {
+    inline for (std.meta.tags(ReadCallback)) |mode| {
+        try testReadCallbacks(std.testing.allocator, mode);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadCallbacks, .{mode});
+    }
 }

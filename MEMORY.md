@@ -48,6 +48,11 @@ and full capability/alias-safety model below still need implementation.
   and implicit-hook effects remain conservative. Summaries require complete callee
   bodies and must be rebuilt after IR/type/hook changes. Boxed or borrowed callback
   slots are not mistaken for immutable statically known call targets.
+- Readonly-loan call summaries now permit array reads and writes to proven fresh
+  private builder arrays, while rejecting mutations of possibly external/shared
+  objects. Actual callback targets flow through helpers and higher-order wrappers;
+  unknown/extern calls and unresolved user hooks remain conservative. These rules
+  are used by the opt-in shared checker, not the production copying mode yet.
 - `CallableFlow.zig` propagates function-handle targets across actual callsites,
   formal parameters, captures, returned callbacks, higher-order wrappers and
   recursive SCCs. Unknown/escaped handles remain conservative; signatures alone
@@ -186,8 +191,10 @@ callbacks. Traversal borrows end before the exhaustion/else branch.
 
 `borrow_start` now carries a verified readonly/writable permission. The frontend
 emits it from annotations and array capabilities; IR rejects readonly stores,
-mutable argument upgrades and permission-changing reference rebinding. Shared
-readonly coexistence and traversal-loan enforcement are still integration work.
+mutable argument upgrades and permission-changing reference rebinding. The opt-in shared checker now permits overlapping readonly loans and readonly
+accesses, checks argument/rebind permissions in both CFG paths, and uses inferred
+readonly callback effects. Traversal-loan emission and production activation remain
+integration work.
 
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.

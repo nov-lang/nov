@@ -30,9 +30,10 @@ pub fn checkWithIr(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir) 
 }
 
 /// Opt-in shared outer-array checking. Production still uses the copying mode.
-/// Calls are allowed only when their complete known bodies are proven unable
-/// to access arrays or invoke unknown hooks. Whole-handle loans retain the same
-/// conservative exclusive permission.
+/// Readonly loans permit reads and calls proven not to mutate shared arrays.
+/// TODO: Separate handle loans from element/traversal loans. ArrayAliases still
+/// protects the outer object even for whole-handle loans; no whole-loop loans
+/// are introduced here. Production permission checking remains unchanged.
 pub fn checkSharedArrays(allocator: std.mem.Allocator, body: Ir.Body, ir: *const Ir) Ir.VerifyError!?Ir.BorrowConflict {
     return checkInternal(allocator, body, ir, true);
 }
@@ -150,14 +151,15 @@ fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, sh
         for (body.instructions, 0..) |instruction, i| {
             if (i == origin or !active[i] or !live[i]) continue;
             const owner = reservation.op.borrow_reserve;
+            const mutable = analysis == null or reservationMutable(body, origin);
             if (analysis) |a| {
-                if (sharedArrayAccess(a, body, origin, i, ir, call_effects))
+                if (sharedArrayAccess(a, body, origin, i, ir, call_effects, mutable))
                     return .{ .access = instruction.span, .origin = reservation.span };
             }
             // Environments hide cell accesses from the caller's ordinary operands.
             // Array-only effect summaries do not prove captured scalar cells safe.
             if (mayCall(body, instruction, ir) and body.instructions[@backingInt(owner)].boxed and
-                !provenArrayCallSafe(analysis, call_effects, body, origin, i))
+                !provenArrayCallSafe(analysis, call_effects, body, origin, i, mutable))
                 return .{ .access = instruction.span, .origin = reservation.span };
             if (instruction.op == .closure_init) {
                 for (instruction.op.closure_init.captures) |capture| if (capture == owner)
@@ -173,7 +175,8 @@ fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, sh
                 },
                 else => null,
             };
-            if (slot != null and slot.? == reservation.op.borrow_reserve)
+            if (slot != null and slot.? == reservation.op.borrow_reserve and
+                (mutable or accessMutable(body, i, ir.?)))
                 return .{ .access = instruction.span, .origin = reservation.span };
         }
     }
@@ -183,17 +186,19 @@ fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, sh
 // Compare the object captured at reservation, never the owner's current value.
 // SSA operands deliberately use their definition snapshot rather than a slot's
 // state at this access (the handle may have been evaluated before the loan).
-fn provenArrayCallSafe(aliases: ?*const ArrayAliases, effects: ?*const CallEffects, body: Ir.Body, reservation: usize, access: usize) bool {
+fn provenArrayCallSafe(aliases: ?*const ArrayAliases, effects: ?*const CallEffects, body: Ir.Body, reservation: usize, access: usize, mutable: bool) bool {
     const analysis = aliases orelse return false;
     const summary = effects orelse return false;
-    return analysis.isArrayReservation(reservation) and summary.arrayLoanSafe(body, access);
+    return analysis.isArrayReservation(reservation) and
+        (if (mutable) summary.arrayLoanSafe(body, access) else summary.arrayReadLoanSafe(body, access));
 }
 
-fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: usize, access: usize, ir: ?*const Ir, effects: ?*const CallEffects) bool {
+fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: usize, access: usize, ir: ?*const Ir, effects: ?*const CallEffects, mutable: bool) bool {
     if (!aliases.isArrayReservation(reservation)) return false;
     const instruction = body.instructions[access];
     if (mayCall(body, instruction, ir) or (if (effects) |summary| summary.mayInvokeUserCode(body, access) else false))
-        return if (effects) |summary| !summary.arrayLoanSafe(body, access) else true;
+        return !provenArrayCallSafe(aliases, effects, body, reservation, access, mutable);
+    if (!mutable and !accessMutable(body, access, ir.?)) return false;
     const slot: ?Ir.ValueId = switch (instruction.op) {
         .local_load, .borrow_reserve => |s| s,
         .local_store => |s| s.slot,
@@ -206,6 +211,9 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
     };
     if (slot) |s| {
         const ty = ir.?.getType(body.instructions[@backingInt(s)].ty);
+        // Rebinding another handle does not write the protected object. The
+        // actual owner is checked separately, since its storage is borrowed.
+        if (!mutable and instruction.op == .local_store) return false;
         if (ty != null and ty.? == .array and aliases.slotsMayAlias(reservation, access, s)) return true;
         if (ty != null and ty.? == .record and instruction.op == .array_clear and
             (if (effects) |summary| summary.containsArray(body.instructions[@backingInt(s)].ty) else true)) return true;
@@ -233,8 +241,356 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
     return false;
 }
 
+// Reservations have no permission payload until activation. Missing starts
+// remain conservative (including partially constructed, source-free test IR).
+fn reservationMutable(body: Ir.Body, reservation: usize) bool {
+    var found = false;
+    for (body.instructions) |instruction| {
+        if (instruction.op != .borrow_start or @backingInt(instruction.op.borrow_start.reservation) != reservation) continue;
+        found = true;
+        if (instruction.op.borrow_start.mutable) return true;
+    }
+    return !found;
+}
+
+// Like Ir.borrowMutable, slot permission is fixed by its initial loan, not
+// by reaching origins. Arguments instead use the (possibly readonly) descriptor.
+// This is conflict checking, not validation: the IR verifier still rejects
+// permission upgrades, incompatible rebinds, and stores through readonly loans.
+fn capabilityMutable(body: Ir.Body, index: usize, ir: *const Ir) bool {
+    return switch (body.instructions[index].op) {
+        .borrow_reserve => reservationMutable(body, index),
+        .borrow_start => |b| b.mutable,
+        .reference_parameter => |p| ir.getType(p.ty).?.reference.mutable,
+        .reference_argument => |a| ir.getType(a.ty).?.reference.mutable,
+        .reference_slot => |b| capabilityMutable(body, @backingInt(b), ir),
+        .reference_load => |s| capabilityMutable(body, @backingInt(s), ir),
+        else => true,
+    };
+}
+
+fn accessMutable(body: Ir.Body, index: usize, ir: *const Ir) bool {
+    return switch (body.instructions[index].op) {
+        .local_load, .borrow_read => false,
+        .borrow_reserve, .reference_argument => capabilityMutable(body, index, ir),
+        .array_set, .array_clear, .borrow_store, .local_store, .field_store, .closure_init => true,
+        else => false,
+    };
+}
+
 fn sharedTestId(n: u32) Ir.ValueId {
     return @fromBackingInt(n);
+}
+
+fn readonlyInstruction(ty: Ir.TypeId, op: Ir.Operation) Ir.Instruction {
+    return .{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = op };
+}
+
+fn testReadonlyLoans(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const unit = try ir.internType(.void);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const constant: Ir.Operation = .{ .constant = zero };
+    for ([_]bool{ false, true }) |references| {
+        var code = [_]Ir.Instruction{
+            readonlyInstruction(integer, constant), // 0
+            readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+            readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+            readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(4), .index = sharedTestId(0), .mutable = false } }),
+            readonlyInstruction(unit, if (references) .{ .reference_slot = sharedTestId(5) } else constant),
+            readonlyInstruction(array, .{ .local_load = sharedTestId(3) }),
+            readonlyInstruction(integer, .{ .array_len = sharedTestId(7) }), // 8
+            readonlyInstruction(unit, if (references) .{ .reference_load = sharedTestId(6) } else constant),
+            readonlyInstruction(integer, .{ .borrow_read = sharedTestId(if (references) 9 else 5) }),
+        };
+        code[4].span = .{ .start = 4, .end = 5 };
+        code[8].span = .{ .start = 8, .end = 9 };
+        const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(10) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        const reads = [_]Ir.Operation{
+            .{ .local_load = sharedTestId(2) },
+            .{ .array_index = .{ .array = sharedTestId(7), .index = sharedTestId(0) } },
+            .{ .array_clone = sharedTestId(7) },
+            .{ .array_slice = .{ .base = sharedTestId(7), .start = null, .end = null } },
+            .{ .array_readonly = sharedTestId(7) },
+        };
+        for (reads) |op| {
+            code[8].op = op;
+            try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        }
+        const writes = [_]Ir.Operation{
+            .{ .array_set = .{ .array = sharedTestId(7), .index = sharedTestId(0), .value = sharedTestId(0) } },
+            .{ .array_clear = .{ .target = .{ .slot = sharedTestId(3) } } },
+            .{ .local_store = .{ .slot = sharedTestId(2), .value = sharedTestId(1) } },
+        };
+        for (writes) |op| {
+            code[8].op = op;
+            try std.testing.expectEqual(code[8].span, (try checkSharedArrays(allocator, body, &ir)).?.access);
+        }
+        // Another handle may rebind without modifying the borrowed object.
+        code[8].op = .{ .local_store = .{ .slot = sharedTestId(3), .value = sharedTestId(1) } };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        // Scalar whole-owner readonly loans likewise allow ordinary reads.
+        code[1].ty = integer;
+        code[1].op = constant;
+        code[2].ty = integer;
+        code[3].ty = integer;
+        code[5].op.borrow_start.index = null;
+        code[7].ty = integer;
+        code[8].op = .{ .local_load = sharedTestId(2) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        try std.testing.expect(try checkWithIr(allocator, body, &ir) != null);
+        code[8].op = .{ .local_store = .{ .slot = sharedTestId(2), .value = sharedTestId(0) } };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    }
+}
+
+test "readonly shared loans permit reads but reject writes in both CFG paths" {
+    try testReadonlyLoans(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyLoans, .{});
+}
+
+fn testReadonlyReborrows(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const unit = try ir.internType(.void);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const constant: Ir.Operation = .{ .constant = zero };
+    for ([_]bool{ false, true }) |references| {
+        var code = [_]Ir.Instruction{
+            readonlyInstruction(integer, constant),
+            readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+            readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+            readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(4), .index = sharedTestId(0), .mutable = false } }),
+            readonlyInstruction(unit, if (references) .{ .reference_slot = sharedTestId(5) } else constant),
+            readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(3) }),
+            readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(7), .index = sharedTestId(0), .mutable = false } }),
+            readonlyInstruction(unit, if (references) .{ .reference_load = sharedTestId(6) } else constant),
+            readonlyInstruction(integer, .{ .borrow_read = sharedTestId(if (references) 9 else 5) }),
+            readonlyInstruction(integer, .{ .borrow_read = sharedTestId(8) }),
+        };
+        const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(11) };
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+        code[8].op.borrow_start.mutable = true;
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+        code[8].op.borrow_start.mutable = false;
+        code[5].op.borrow_start.mutable = true;
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+        // The first loan's last use ends before the second reservation.
+        code[6] = readonlyInstruction(integer, .{ .borrow_read = sharedTestId(5) });
+        code[9].op = constant;
+        code[10].op = constant;
+        try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    }
+}
+
+test "readonly same-object reborrows share permissions and honor last use" {
+    try testReadonlyReborrows(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyReborrows, .{});
+}
+
+fn testReadonlyArguments(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const unit = try ir.internType(.void);
+    const ro = try ir.internType(.{ .reference = .{ .child = integer, .mutable = false } });
+    const rw = try ir.internType(.{ .reference = .{ .child = integer, .mutable = true } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ ro, ro }, .result = integer } });
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const reader = try ir.addFunction("reader", signature, span);
+    try ir.setFunctionBody(reader, &.{readonlyInstruction(integer, .{ .constant = zero })}, sharedTestId(0));
+    var code = [_]Ir.Instruction{
+        readonlyInstruction(unit, .{ .reference_parameter = .{ .index = 0, .ty = rw } }),
+        readonlyInstruction(unit, .{ .reference_argument = .{ .borrow = sharedTestId(0), .ty = ro } }),
+        readonlyInstruction(integer, .{ .borrow_read = sharedTestId(0) }),
+        readonlyInstruction(unit, .{ .reference_argument = .{ .borrow = sharedTestId(0), .ty = ro } }),
+        readonlyInstruction(signature, .{ .function_ref = reader }),
+        readonlyInstruction(integer, .{ .call = .{ .callee = sharedTestId(4), .args = &.{ sharedTestId(1), sharedTestId(3) } } }),
+    };
+    const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(5) };
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    try std.testing.expect(try checkWithIr(allocator, body, &ir) != null);
+    code[2].op = .{ .borrow_store = .{ .borrow = sharedTestId(0), .value = sharedTestId(2), .path = &.{} } };
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    code[2].op = .{ .borrow_read = sharedTestId(0) };
+    code[1].op.reference_argument.ty = rw;
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    // Isolate the call-pair check using one descriptor twice.
+    code[2].op = .{ .constant = zero };
+    code[3].op = .{ .constant = zero };
+    code[5].op.call.args = &.{ sharedTestId(1), sharedTestId(1) };
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    code[1].op.reference_argument.ty = ro;
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+
+    // Distinct local reservations may still denote the very same array object.
+    // The pending first argument must permit the second readonly reservation.
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    var local = [_]Ir.Instruction{
+        readonlyInstruction(integer, .{ .constant = zero }),
+        readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(4), .index = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(unit, .{ .reference_argument = .{ .borrow = sharedTestId(5), .ty = ro } }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(3) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(7), .index = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(unit, .{ .reference_argument = .{ .borrow = sharedTestId(8), .ty = ro } }),
+        readonlyInstruction(signature, .{ .function_ref = reader }),
+        readonlyInstruction(integer, .{ .call = .{ .callee = sharedTestId(10), .args = &.{ sharedTestId(6), sharedTestId(9) } } }),
+    };
+    const local_body: Ir.Body = .{ .instructions = &local, .result = sharedTestId(11) };
+    try std.testing.expect(try checkSharedArrays(allocator, local_body, &ir) == null);
+    local[8].op.borrow_start.mutable = true;
+    try std.testing.expect(try checkSharedArrays(allocator, local_body, &ir) != null);
+    local[8].op.borrow_start.mutable = false;
+    // A mutable raw loan can be passed readonly once its only remaining live
+    // capability is the argument descriptor. Do not inherit exclusivity here.
+    local[5].op.borrow_start.mutable = true;
+    try std.testing.expect(try checkSharedArrays(allocator, local_body, &ir) == null);
+}
+
+test "readonly pending reference arguments and call pairs use descriptor permissions" {
+    try testReadonlyArguments(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyArguments, .{});
+}
+
+test "readonly reference slots retain branch targets and kill old loans on rebind" {
+    const allocator = std.testing.allocator;
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const boolean = try ir.internType(.boolean);
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const unit = try ir.internType(.void);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const condition = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    var code = [_]Ir.Instruction{
+        readonlyInstruction(integer, .{ .constant = zero }), // 0
+        readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+        readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(3) }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(5), .index = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(unit, .{ .reference_slot = sharedTestId(6) }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(4) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(8), .index = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(boolean, .{ .constant = condition }),
+        readonlyInstruction(unit, .{ .reference_rebind = .{ .slot = sharedTestId(7), .borrow = sharedTestId(9) } }),
+        readonlyInstruction(unit, .{ .reference_rebind = .{ .slot = sharedTestId(7), .borrow = sharedTestId(9) } }),
+        readonlyInstruction(unit, .{ .branch = .{ .condition = sharedTestId(10), .then_start = 11, .else_start = 12, .then_value = sharedTestId(11), .else_value = sharedTestId(12) } }),
+        readonlyInstruction(unit, .{ .array_clear = .{ .target = .{ .slot = sharedTestId(2) } } }),
+        readonlyInstruction(unit, .{ .reference_load = sharedTestId(7) }),
+        readonlyInstruction(integer, .{ .borrow_read = sharedTestId(15) }),
+    };
+    const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(16) };
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    code[12].op.reference_rebind.borrow = sharedTestId(6);
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    code[14].op = .{ .local_load = sharedTestId(2) };
+    code[14].ty = array;
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    code[14].op = .{ .array_clear = .{ .target = .{ .slot = sharedTestId(4) } } };
+    code[14].ty = unit;
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    // No use after the join means neither branch extends the loan to clear.
+    code[15] = readonlyInstruction(integer, .{ .constant = zero });
+    code[16] = readonlyInstruction(integer, .{ .constant = zero });
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+}
+
+fn testReadonlyCallEffects(allocator: std.mem.Allocator) !void {
+    for ([_]bool{ false, true }) |references| {
+        for ([_]bool{ false, true }) |writes| {
+            var ir = Ir.init(allocator);
+            defer ir.deinit();
+            const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+            const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+            const unit = try ir.internType(.void);
+            const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+            const callback_ty = try ir.internType(.{ .function = .{ .params = &.{array}, .result = integer } });
+            const wrapper_ty = try ir.internType(.{ .function = .{ .params = &.{ array, callback_ty }, .result = integer } });
+            const entry_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = integer } });
+            const span: Ir.Span = .{ .start = 0, .end = 0 };
+            const reader = try ir.addFunction("array_reader", callback_ty, span);
+            try ir.setFunctionBody(reader, &.{
+                readonlyInstruction(array, .{ .parameter = 0 }),
+                readonlyInstruction(integer, .{ .constant = zero }),
+                readonlyInstruction(integer, .{ .array_index = .{ .array = sharedTestId(0), .index = sharedTestId(1) } }),
+            }, sharedTestId(2));
+            const writer = try ir.addFunction("array_writer", callback_ty, span);
+            try ir.setFunctionBody(writer, &.{
+                readonlyInstruction(array, .{ .parameter = 0 }),
+                readonlyInstruction(integer, .{ .constant = zero }),
+                readonlyInstruction(array, .{ .array_set = .{ .array = sharedTestId(0), .index = sharedTestId(1), .value = sharedTestId(1) } }),
+                readonlyInstruction(integer, .{ .constant = zero }),
+            }, sharedTestId(3));
+            const wrapper = try ir.addFunction("invoke_callback", wrapper_ty, span);
+            try ir.setFunctionBody(wrapper, &.{
+                readonlyInstruction(array, .{ .parameter = 0 }),
+                readonlyInstruction(callback_ty, .{ .parameter = 1 }),
+                readonlyInstruction(integer, .{ .call = .{ .callee = sharedTestId(1), .args = &.{sharedTestId(0)} } }),
+            }, sharedTestId(2));
+            const entry = try ir.addFunction("entry", entry_ty, span);
+            var code = [_]Ir.Instruction{
+                readonlyInstruction(integer, .{ .constant = zero }),
+                readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+                readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+                readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+                readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(3), .index = sharedTestId(0), .mutable = false } }),
+                readonlyInstruction(unit, if (references) .{ .reference_slot = sharedTestId(4) } else .{ .constant = zero }),
+                readonlyInstruction(callback_ty, .{ .function_ref = if (writes) writer else reader }),
+                readonlyInstruction(wrapper_ty, .{ .function_ref = wrapper }),
+                readonlyInstruction(integer, .{ .call = .{ .callee = sharedTestId(7), .args = &.{ sharedTestId(1), sharedTestId(6) } } }),
+                readonlyInstruction(unit, if (references) .{ .reference_load = sharedTestId(5) } else .{ .constant = zero }),
+                readonlyInstruction(integer, .{ .borrow_read = sharedTestId(if (references) 9 else 4) }),
+            };
+            // CallableFlow needs the complete entry body to resolve the callback
+            // parameter of wrapper. Local temporary bodies alone cannot do so.
+            if (!references) {
+                code[5].ty = integer;
+                code[9].ty = integer;
+            }
+            try ir.setFunctionBody(entry, &code, sharedTestId(10));
+            try ir.verify();
+            const body = ir.getFunction(entry).?.body.?;
+            try std.testing.expectEqual(writes, try checkSharedArrays(allocator, body, &ir) != null);
+            // A detached body exercises the static callee fallback as well.
+            const temporary: Ir.Body = .{ .instructions = &code, .result = sharedTestId(10) };
+            try std.testing.expectEqual(writes, try checkSharedArrays(allocator, temporary, &ir) != null);
+            // Direct array readers are safe too; exclusive loans reject either.
+            code[8].op.call = .{ .callee = sharedTestId(6), .args = &.{sharedTestId(1)} };
+            try std.testing.expectEqual(writes, try checkSharedArrays(allocator, temporary, &ir) != null);
+            code[4].op.borrow_start.mutable = true;
+            try std.testing.expect(try checkSharedArrays(allocator, temporary, &ir) != null);
+            // Array effects never prove captured scalar cells safe.
+            code[2].boxed = true;
+            code[1].ty = integer;
+            code[1].op = .{ .constant = zero };
+            code[2].ty = integer;
+            code[4].op.borrow_start.index = null;
+            code[4].op.borrow_start.mutable = false;
+            try std.testing.expect(try checkSharedArrays(allocator, temporary, &ir) != null);
+        }
+    }
+}
+
+test "readonly array loans allow reader and callback effects but not writers" {
+    try testReadonlyCallEffects(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyCallEffects, .{});
 }
 
 fn testSharedArrayLoans(allocator: std.mem.Allocator) !void {
@@ -910,7 +1266,7 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
         }
     }
 
-    // An evaluated reference argument is an exclusive snapshot until its
+    // An evaluated reference argument retains its descriptor permission until its
     // call consumes it. This also protects external parameter origins, which
     // have no local owner slot for the owner-access pass below.
     for (body.instructions, 0..) |instruction, i| {
@@ -927,6 +1283,8 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
         };
         for (body.instructions, 0..) |pending, p| {
             if (pending.op != .reference_argument or !live.row(i).has(p)) continue;
+            if (aliases != null and !capabilityMutable(body, p, ir.?) and
+                !accessMutable(body, i, ir.?)) continue;
             const left = origins.row(@backingInt(accessed));
             const right = origins.row(p);
             for (left.words, right.words) |l, r| {
@@ -945,6 +1303,8 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
             const left = origins.row(@backingInt(arg));
             for (args[0..a]) |other| {
                 if (body.instructions[@backingInt(other)].op != .reference_argument) continue;
+                if (aliases != null and !capabilityMutable(body, @backingInt(arg), ir.?) and
+                    !capabilityMutable(body, @backingInt(other), ir.?)) continue;
                 const right = origins.row(@backingInt(other));
                 for (left.words, right.words) |l, r| {
                     if (l & r != 0) return .{ .access = instruction.span, .origin = body.instructions[@backingInt(other)].span };
@@ -984,23 +1344,25 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
                 },
                 else => null,
             };
-            var touches = access != null and access.? == owner;
-            if (aliases) |a| touches = touches or sharedArrayAccess(a, body, origin, i, ir, effects);
-            if (mayCall(body, instruction, ir) and body.instructions[@backingInt(owner)].boxed and
-                !provenArrayCallSafe(aliases, effects, body, origin, i)) touches = true;
-            if (instruction.op == .closure_init) {
-                for (instruction.op.closure_init.captures) |capture| {
-                    if (capture == owner) touches = true;
-                }
-            }
-            if (!touches) continue;
             for (body.instructions, 0..) |capability, cap| {
                 if (!live.row(i).has(cap)) continue;
                 const targets = if (capability.op == .reference_slot)
                     reaching.row(i * slot_count + slot_ids[cap])
                 else
                     origins.row(cap);
-                if (targets.has(loan)) return .{ .access = instruction.span, .origin = reservation.span };
+                if (!targets.has(loan)) continue;
+                const mutable = aliases == null or capabilityMutable(body, cap, ir.?);
+                var touches = access != null and access.? == owner and
+                    (mutable or accessMutable(body, i, ir.?));
+                if (aliases) |a| touches = touches or sharedArrayAccess(a, body, origin, i, ir, effects, mutable);
+                if (mayCall(body, instruction, ir) and body.instructions[@backingInt(owner)].boxed and
+                    !provenArrayCallSafe(aliases, effects, body, origin, i, mutable)) touches = true;
+                if (instruction.op == .closure_init) {
+                    for (instruction.op.closure_init.captures) |capture| {
+                        if (capture == owner) touches = true;
+                    }
+                }
+                if (touches) return .{ .access = instruction.span, .origin = reservation.span };
             }
         }
     }
