@@ -1869,7 +1869,7 @@ test "numbered fields retain exact writes immutable captures loans and unsupport
 test "array defaults materialize nested literals per constructor and skip overrides under OOM" {
     try testUnionArrayPayloadsOom(
         \\let Kind=enum{first,last,}
-        \\let R=struct{xs:[][]u8=[[1,255],[],[2]],flags:[]bool=[true,false],runes:[]rune=['é'],floats:[]f32=[-0.0,1.5],text:[]str=["a\\0b","é"],tags:[]Kind=[.last,Kind.first],n:int=7,}
+        \\let R=struct{xs:[]mut []u8=[[1,255],[],[2]],flags:[]bool=[true,false],runes:[]rune=['é'],floats:[]f32=[-0.0,1.5],text:[]str=["a\\0b","é"],tags:[]Kind=[.last,Kind.first],n:int=7,}
         \\let make:()->R=R.[]
         \\let override:()->R=R.[xs=[[3]]]
         \\let U=union{record:R,empty,}
@@ -1888,7 +1888,7 @@ test "array defaults materialize nested literals per constructor and skip overri
 
 test "array defaults globals returned records unions and arrays under OOM" {
     try testUnionArrayPayloadsOom(
-        \\let R=struct{xs:[][]int=[[1],[]],}
+        \\let R=struct{xs:[]mut []int=[[1],[]],}
         \\let U=union{record:R,empty,}
         \\let seed=R.[]
         \\let copy=seed

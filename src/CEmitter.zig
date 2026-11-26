@@ -230,7 +230,7 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
     // an array value. Only direct managed values need the runtime/root frames.
     for (origins, ir.types.items) |origin, ty| {
         if ((origin != null and ty == .array) or usesManagedRuntime(ir)) {
-            try w.writeAll("typedef struct { void *data; uintptr_t len, cap; } nov_array;\n");
+            try w.writeAll("#define NOV_ARRAY_HANDLE_DEFINED\ntypedef struct { void *object; } nov_shared_array;\ntypedef nov_shared_array nov_array;\n");
             break;
         }
     }
@@ -247,6 +247,8 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
         try w.writeAll("#define NOV_GC_PANIC nov_rt_panic\n");
         try w.writeAll(GcRuntime.source);
         try w.writeByte('\n');
+        try w.writeAll("static nov_gc_heap nov_rt_heap = { .next_collection = 65536 };\n");
+        try w.writeAll(@embedFile("runtime/shared_array.h"));
         try w.writeAll(@embedFile("runtime/array.h"));
         if (usesStringConcat(ir)) try w.writeAll(@embedFile("runtime/string.h"));
         if (usesStringByteCopies(ir)) try w.writeAll(@embedFile("runtime/string_bytes.h"));
@@ -464,7 +466,7 @@ test "array_readonly source free assignment no allocation managed children roots
     try std.testing.expect(std.mem.indexOf(u8, library, "v1 = v0;") != null);
     try std.testing.expect(std.mem.indexOf(u8, library, " = nov_copy_") == null);
     try std.testing.expect(std.mem.indexOf(u8, library, " = nov_array_clone(") == null);
-    try std.testing.expect(std.mem.indexOf(u8, library, "&v1.data") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library, "&v1.object") != null);
     const prelude =
         \\#include <stdlib.h>
         \\static unsigned readonly_allocations;
@@ -474,19 +476,19 @@ test "array_readonly source free assignment no allocation managed children roots
     ;
     const driver = try std.fmt.allocPrint(test_gpa,
         \\int main(void) {{
-        \\ nov_array a={{0}}, b={{0}};void **slots[]={{&a.data,&b.data}};nov_gc_roots frame={{0}};
+        \\ nov_array a={{0}}, b={{0}};void **slots[]={{&a.object,&b.object}};nov_gc_roots frame={{0}};
         \\ nov_gc_push(&nov_rt_heap,&frame,slots,2);nov_rt_heap.collect_every_allocation=1;
         \\ const size_t offsets[]={{offsetof(nov_string,owner)}};
         \\ const nov_gc_descriptor strings={{sizeof(nov_string),_Alignof(nov_string),{d},offsets}};
         \\ a=nov_array_new(1,4,&strings);
         \\ const nov_gc_descriptor bytes={{3,1,0,NULL}};
-        \\ nov_string *value=a.data;value->owner=nov_gc_alloc(&nov_rt_heap,&bytes);
+        \\ nov_string *value=nov_array_data(a);value->owner=nov_gc_alloc(&nov_rt_heap,&bytes);
         \\ value->data=value->owner;value->len=3;memcpy(value->owner,"abc",3);
         \\ unsigned before=readonly_allocations;b=nov_readonly(a);
-        \\ if(readonly_allocations!=before || b.data!=a.data || b.len!=1 || b.cap!=4) return 1;
+        \\ if(readonly_allocations!=before || nov_array_data(b)!=nov_array_data(a) || nov_array_len(b)!=1 || nov_array_cap(b)!=4) return 1;
         \\ a=(nov_array){{0}};nov_gc_collect(&nov_rt_heap);
-        \\ if(nov_rt_heap.live_objects!=2 || memcmp(((nov_string *)b.data)->data,"abc",3)) return 2;
-        \\ b=nov_readonly((nov_array){{0}});if(b.data || b.len || b.cap || readonly_allocations!=before) return 3;
+        \\ if(nov_rt_heap.live_objects!=3 || memcmp(((nov_string *)nov_array_data(b))->data,"abc",3)) return 2;
+        \\ b=nov_readonly((nov_array){{0}});if(nov_array_data(b) || nov_array_len(b) || nov_array_cap(b) || readonly_allocations!=before) return 3;
         \\ nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects) return 4;
         \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
         \\}}
@@ -564,7 +566,7 @@ test "array capability metadata preserves C representation and structural helper
     defer test_gpa.free(library);
     for ([_][]const u8{ "nov_array nov_readonly(nov_array", "nov_array nov_writable(nov_array" }) |signature|
         try std.testing.expect(std.mem.indexOf(u8, library, signature) != null);
-    const program = try std.mem.concat(test_gpa, u8, &.{ library, "\nint main(void) { nov_array empty = {0}; return nov_readonly(empty).len != 0 || nov_writable(empty).len != 0; }\n" });
+    const program = try std.mem.concat(test_gpa, u8, &.{ library, "\nint main(void) { nov_array empty = {0}; return nov_array_len(nov_readonly(empty)) != 0 || nov_array_len(nov_writable(empty)) != 0; }\n" });
     defer test_gpa.free(program);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
         try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
@@ -621,15 +623,15 @@ test "string byte copies direct source free IR independent storage strict UTF8 f
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_string text = {0}, copy = {0}; nov_array bytes = {0}, other = {0};
-        \\    void **roots[] = {&text.owner, &copy.owner, &bytes.data, &other.data};
+        \\    void **roots[] = {&text.owner, &copy.owner, &bytes.object, &other.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 4);
         \\    static const unsigned char expected[] = {0,0x7f,0xc2,0x80,0xdf,0xbf,0xe0,0xa0,0x80,0xed,0x9f,0xbf,0xee,0x80,0x80,0xef,0xbf,0xbf,0xf0,0x90,0x80,0x80,0xf4,0x8f,0xbf,0xbf,0};
         \\    bytes = nov_encode((nov_string){NULL, expected, sizeof expected});
-        \\    if (bytes.len != sizeof expected || bytes.cap != bytes.len || memcmp(bytes.data, expected, sizeof expected)) return 1;
+        \\    if (nov_array_len(bytes) != sizeof expected || nov_array_cap(bytes) != nov_array_len(bytes) || memcmp(nov_array_data(bytes), expected, sizeof expected)) return 1;
         \\    text = nov_decode(bytes); other = nov_encode(text); copy = nov_roundtrip(bytes);
         \\    if (text.len != sizeof expected || copy.len != sizeof expected || memcmp(copy.data, expected, sizeof expected)) return 2;
-        \\    if (text.owner == bytes.data || other.data == bytes.data || other.data == text.owner || copy.owner == text.owner) return 3;
-        \\    ((unsigned char *)bytes.data)[0] = 'X'; ((unsigned char *)other.data)[1] = 'Y';
+        \\    if (text.owner == nov_array_data(bytes) || nov_array_data(other) == nov_array_data(bytes) || nov_array_data(other) == text.owner || copy.owner == text.owner) return 3;
+        \\    ((unsigned char *)nov_array_data(bytes))[0] = 'X'; ((unsigned char *)nov_array_data(other))[1] = 'Y';
         \\    if (memcmp(text.data, expected, sizeof expected) || memcmp(copy.data, expected, sizeof expected)) return 4;
         \\    text = nov_edit(copy);
         \\    if (text.len != sizeof expected || memcmp(text.data, expected, sizeof expected)) return 9;
@@ -639,15 +641,20 @@ test "string byte copies direct source free IR independent storage strict UTF8 f
         \\    if (memcmp(copy.data, expected, sizeof expected)) return 5;
         \\    /* Copy a managed subview, not its owner's prefix or suffix. */
         \\    text = (nov_string){copy.owner, copy.data + 2, copy.len - 3}; bytes = nov_encode(text);
-        \\    if (bytes.len != sizeof expected - 3 || memcmp(bytes.data, expected + 2, bytes.len)) return 6;
+        \\    if (nov_array_len(bytes) != sizeof expected - 3 || memcmp(nov_array_data(bytes), expected + 2, nov_array_len(bytes))) return 6;
         \\    fail_allocations = 1;
-        \\    if (nov_encode((nov_string){0}).len || nov_decode((nov_array){0}).len || nov_roundtrip((nov_array){0}).len) return 7;
+        \\    if (nov_decode((nov_array){0}).len) return 7;
+        \\    fail_allocations = 0;
+        \\    bytes=nov_encode((nov_string){0});other=nov_encode((nov_string){0});
+        \\    if(!bytes.object || !other.object || bytes.object==other.object || nov_array_len(bytes) || nov_array_data(bytes) || nov_roundtrip(bytes).len) return 11;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 8;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
         \\}
     , false);
     for ([_][]const u8{
+        "int main(void) { fail_allocations=1; (void)nov_encode((nov_string){0}); return 0; }",
+        "int main(void) { fail_allocations=1; (void)nov_roundtrip((nov_array){0}); return 0; }",
         "int main(void) { fail_allocations=1; (void)nov_encode((nov_string){NULL,(const unsigned char *)\"x\",1}); return 0; }",
         "int main(void) { nov_array bytes=nov_encode((nov_string){NULL,(const unsigned char *)\"x\",1}); fail_allocations=1; (void)nov_decode(bytes); return 0; }",
         "int main(void) { (void)nov_encode((nov_string){NULL,NULL,UINTPTR_MAX}); return 0; }",
@@ -658,7 +665,7 @@ test "string byte copies direct source free IR independent storage strict UTF8 f
         "0xed,0xa0,0x80", "0xf0,0x8f,0xbf,0xbf", "0xf4,0x90,0x80,0x80", "0xf5,0x80,0x80,0x80", "0xff",
         "0xe2,0x28,0xa1", "0xf0,0x90,0x80",
     }) |bad| {
-        const c = try std.fmt.allocPrint(test_gpa, "{s}\nint main(void) {{ unsigned char bad[] = {{{s}}}; (void)nov_decode((nov_array){{bad,sizeof bad,sizeof bad}}); return 0; }}\n", .{ library, bad });
+        const c = try std.fmt.allocPrint(test_gpa, "{s}\nint main(void) {{ unsigned char bad[] = {{{s}}}; nov_array bytes=nov_encode((nov_string){{NULL,bad,sizeof bad}}); void **roots[]={{&bytes.object}}; nov_gc_roots frame={{0}}; nov_gc_push(&nov_rt_heap,&frame,roots,1); (void)nov_decode(bytes); return 0; }}\n", .{ library, bad });
         defer test_gpa.free(c);
         for ([_][]const u8{ "-O0", "-O3" }) |mode|
             try compileAndRunMode(c, "typedef int nonempty;", 1, "", "panic: invalid UTF-8\n", mode);
@@ -766,15 +773,21 @@ test "array_clear reference only scalar descriptor demand no allocation retained
     defer test_gpa.free(library);
     const driver =
         \\int main(void) {
-        \\ intptr_t values[]={7,9,42};nov_array a={values,2,3};
-        \\ nov_cleardirect(&a);
-        \\ if(a.data!=values || a.len || a.cap!=3 || values[0] || values[1] || values[2]!=42) return 1;
-        \\ nov_cleardirect(&a);nov_array empty={0};nov_cleardirect(&empty);
-        \\ if(empty.data || empty.len || empty.cap || nov_rt_heap.live_objects) return 2;
-        \\ return 0;
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array a={0},empty={0};void **roots[]={&a.object,&empty.object};
+        \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,2);
+        \\ a=nov_array_new(2,3,&CLEAR_ELEMENT);empty=nov_array_new(0,0,&CLEAR_ELEMENT);
+        \\ intptr_t *values=nov_array_data(a);values[0]=7;values[1]=9;values[2]=42;
+        \\ unsigned before=clear_allocations;nov_cleardirect(&a);
+        \\ if(nov_array_data(a)!=values || nov_array_len(a) || nov_array_cap(a)!=3 || values[0] || values[1] || values[2]!=42) return 1;
+        \\ nov_cleardirect(&a);nov_cleardirect(&empty);
+        \\ if(!empty.object || nov_array_data(empty) || nov_array_len(empty) || nov_array_cap(empty) || clear_allocations!=before) return 2;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects)return 3;
+        \\ nov_gc_shutdown(&nov_rt_heap);return 0;
         \\}
     ;
-    const c = try std.mem.concat(test_gpa, u8, &.{ library, driver });
+    const c = try std.mem.concat(test_gpa, u8, &.{ "#include <stdlib.h>\nstatic unsigned clear_allocations;\nstatic void *clear_malloc(size_t n){++clear_allocations;return malloc(n);}\n#define NOV_GC_MALLOC clear_malloc\n#define NOV_GC_FREE free\n", library, driver });
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
 }
@@ -791,21 +804,23 @@ test "array_clear source free lvalues retain storage capacity and release manage
     ;
     const driver =
         \\int main(void) {
-        \\ nov_array a={0};void **slots[]={&a.data};nov_gc_roots frame={0};
+        \\ nov_array a={0};void **slots[]={&a.object};nov_gc_roots frame={0};
         \\ nov_gc_push(&nov_rt_heap,&frame,slots,1);nov_rt_heap.collect_every_allocation=1;
         \\ nov_globals_init();
+        \\ if(!nov_global_0.object || nov_array_len(nov_global_0)) return 8;
+        \\ nov_global_0=(nov_array){0};nov_gc_collect(&nov_rt_heap);
         \\ for(unsigned kind=0;kind<6;++kind) {
-        \\  a=nov_array_new(2,5,&CLEAR_ELEMENT);void *backing=a.data;
-        \\  CLEAR_VALUE *values=a.data;
+        \\  a=nov_array_new(2,5,&CLEAR_ELEMENT);void *backing=nov_array_data(a);
+        \\  CLEAR_VALUE *values=nov_array_data(a);
         \\  const nov_gc_descriptor bytes={3,1,0,NULL};
         \\  values[0].f0.owner=nov_gc_alloc(&nov_rt_heap,&bytes);
         \\  values[0].f0.data=values[0].f0.owner;values[0].f0.len=3;
         \\  const nov_gc_descriptor scalar={sizeof(intptr_t),_Alignof(intptr_t),0,NULL};
         \\  values[1].f1=nov_array_new(1,2,&scalar);
-        \\  if(nov_rt_heap.live_objects!=3) return 1;
-        \\  unsigned before=clear_allocations;void *child=values[1].f1.data;
+        \\  if(nov_rt_heap.live_objects!=5) return 1;
+        \\  unsigned before=clear_allocations;void *child=nov_array_data(values[1].f1);
         \\  a=nov_clearindexed(a);
-        \\  if(a.len!=2 || values[1].f1.data!=child || values[1].f1.len || values[1].f1.cap!=2 || clear_allocations!=before) return 7;
+        \\  if(nov_array_len(a)!=2 || nov_array_data(values[1].f1)!=child || nov_array_len(values[1].f1) || nov_array_cap(values[1].f1)!=2 || clear_allocations!=before) return 7;
         \\  if(kind==0) nov_cleardirect(&a);
         \\  if(kind==1) {
         \\   /* Reconstruct the anonymous nested wrapper without a source AST. */
@@ -815,12 +830,12 @@ test "array_clear source free lvalues retain storage capacity and release manage
         \\  if(kind==3) a=nov_clearraw(a);
         \\  if(kind==4) a=nov_clearloaded(a);
         \\  if(kind==5) { nov_global_0=a;nov_clearglobal();a=nov_global_0;nov_global_0=(nov_array){0}; }
-        \\  if(clear_allocations!=before || a.data!=backing || a.cap!=5 || a.len) return 2;
-        \\  const unsigned char *raw=a.data;
+        \\  if(clear_allocations!=before || nov_array_data(a)!=backing || nov_array_cap(a)!=5 || nov_array_len(a)) return 2;
+        \\  const unsigned char *raw=nov_array_data(a);
         \\  for(size_t i=0;i<2*sizeof(CLEAR_VALUE);++i) if(raw[i]) return 3;
         \\  nov_gc_collect(&nov_rt_heap);
-        \\  if(nov_rt_heap.live_objects!=1) return 4;
-        \\  nov_cleardirect(&a);if(clear_allocations!=before || a.data!=backing || a.cap!=5) return 5;
+        \\  if(nov_rt_heap.live_objects!=2) return 4;
+        \\  nov_cleardirect(&a);if(clear_allocations!=before || nov_array_data(a)!=backing || nov_array_cap(a)!=5) return 5;
         \\  a=(nov_array){0};nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects) return 6;
         \\ }
         \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
@@ -896,7 +911,7 @@ fn writeElementOffsets(ir: *const Ir, root_counts: []const usize, w: *std.Io.Wri
             try writeType(ir, w, id);
             try w.writeAll(", ");
             for (stack[0 .. len - 1]) |parent| try w.print("f{d}.", .{parent.next - 1});
-            try w.print("{s}),", .{if (ty == .string) "owner" else if (ty == .function) "env" else "data"});
+            try w.print("{s}),", .{if (ty == .string) "owner" else if (ty == .function) "env" else "object"});
             len -= 1;
         }
     }
@@ -925,7 +940,7 @@ fn writeRoots(ir: *const Ir, root_counts: []const usize, w: *std.Io.Writer, id: 
             if (managedType(ir, ty)) {
                 try w.print(" &{s}{d}", .{ prefix, index });
                 for (stack[0 .. len - 1]) |parent| try w.print(".f{d}", .{parent.next - 1});
-                try w.print(".{s},", .{if (ty == .string) "owner" else if (ty == .function) "env" else "data"});
+                try w.print(".{s},", .{if (ty == .string) "owner" else if (ty == .function) "env" else "object"});
             }
             len -= 1;
         }
@@ -1084,7 +1099,7 @@ fn writeIterationLengthRuntime(ir: *const Ir, w: *std.Io.Writer) WriteError!void
 fn writeIterationCount(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, value: Ir.ValueId) WriteError!void {
     const id = @backingInt(value);
     switch (ir.getType(body.instructions[id].ty).?) {
-        .array => try w.print("(nov_iteration_count){{(uint64_t)v{d}.len, false}}", .{id}),
+        .array => try w.print("(nov_iteration_count){{(uint64_t)nov_array_len(v{d}), false}}", .{id}),
         .string => try w.print("(nov_iteration_count){{(uint64_t)nov_string_scalar_len(v{d}), false}}", .{id}),
         // Cast before subtraction: unsigned modular subtraction gives the exact
         // ordered distance even across signed zero and at both signed extremes.
@@ -2047,10 +2062,10 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
         \\static unsigned equal_calls;
         \\static bool inspect_equal(nov_array a,nov_array b) {
         \\ ++equal_calls;
-        \\ if(a.data==equal_original || b.data==equal_original || a.data==b.data)return false;
-        \\ nov_array *x=a.data,*y=b.data,*original=equal_original;
-        \\ if(x[0].data==original[0].data || y[0].data==original[0].data || x[0].data==y[0].data)return false;
-        \\ nov_string *s=x[0].data,*t=y[0].data,*o=original[0].data;
+        \\ if(nov_array_data(a)==equal_original || nov_array_data(b)==equal_original || nov_array_data(a)==nov_array_data(b))return false;
+        \\ nov_array *x=nov_array_data(a),*y=nov_array_data(b),*original=equal_original;
+        \\ if(nov_array_data(x[0])==nov_array_data(original[0]) || nov_array_data(y[0])==nov_array_data(original[0]) || nov_array_data(x[0])==nov_array_data(y[0]))return false;
+        \\ nov_string *s=nov_array_data(x[0]),*t=nov_array_data(y[0]),*o=nov_array_data(original[0]);
         \\ if(s[0].owner!=o[0].owner || t[0].owner!=o[0].owner)return false;
         \\ s[0].len=0;if(t[0].len!=4 || o[0].len!=4)return false;s[0].len=4;
         \\ return true;
@@ -2058,32 +2073,32 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;(void)nov_bytes_to_string;
         \\ EqualRecord a={0},b={0}; nov_array values={0};
-        \\ void **roots[]={&a.f1.data,&a.f3.f0.data,&b.f1.data,&b.f3.f0.data,&values.data};
+        \\ void **roots[]={&a.f1.object,&a.f3.f0.object,&b.f1.object,&b.f3.f0.object,&values.object};
         \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,5);
         \\ a.f1=nov_array_new(1,1,&EQUAL_ROW);
-        \\ ((nov_array*)a.f1.data)[0]=nov_array_new(1,1,&EQUAL_STRING);
-        \\ nov_string *s=((nov_array*)a.f1.data)[0].data;
+        \\ ((nov_array*)nov_array_data(a.f1))[0]=nov_array_new(1,1,&EQUAL_STRING);
+        \\ nov_string *s=nov_array_data(((nov_array*)nov_array_data(a.f1))[0]);
         \\ const nov_gc_descriptor bytes={4,1,0,NULL};
         \\ s[0].owner=nov_gc_alloc(&nov_rt_heap,&bytes);s[0].data=s[0].owner;s[0].len=4;
         \\ memcpy(s[0].owner,"a\0bc",4);
-        \\ a.f3.f0=a.f1;a.f3.f1=inspect_equal;equal_original=a.f1.data;b=a;
+        \\ a.f3.f0=a.f1;a.f3.f1=inspect_equal;equal_original=nov_array_data(a.f1);b=a;
         \\ if(!nov_equalrecord(a,b) || !nov_equalenum(1,1) || nov_equalenum(0,1))return 10;
         \\ b.f0=1;blocked=1;if(nov_equalrecord(a,b))return 11;blocked=0;b=a;
-        \\ b.f1=nov_array_new(2,3,&EQUAL_ROW);((nov_array*)b.f1.data)[0]=((nov_array*)a.f1.data)[0];
+        \\ b.f1=nov_array_new(2,3,&EQUAL_ROW);((nov_array*)nov_array_data(b.f1))[0]=((nov_array*)nov_array_data(a.f1))[0];
         \\ blocked=1;if(nov_equalrecord(a,b))return 19;blocked=0;b=a;
-        \\ b.f1=nov_array_new(1,1,&EQUAL_ROW);((nov_array*)b.f1.data)[0]=nov_array_new(1,1,&EQUAL_STRING);
-        \\ ((nov_string*)((nov_array*)b.f1.data)[0].data)[0]=(nov_string){NULL,(const unsigned char*)"a\0bd",4};
+        \\ b.f1=nov_array_new(1,1,&EQUAL_ROW);((nov_array*)nov_array_data(b.f1))[0]=nov_array_new(1,1,&EQUAL_STRING);
+        \\ ((nov_string*)nov_array_data(((nov_array*)nov_array_data(b.f1))[0]))[0]=(nov_string){NULL,(const unsigned char*)"a\0bd",4};
         \\ blocked=1;if(nov_equalrecord(a,b))return 20;blocked=0;b=a;
         \\ b.f2=-0.0;if(!nov_equalrecord(a,b))return 12;
         \\ uint64_t nan=UINT64_C(0x7ff8000000000000);memcpy(&b.f2,&nan,sizeof nan);if(nov_equalrecord(b,b))return 13;
         \\ EqualTagged u={.tag=0},v={.tag=0};memset(&u.f1,0xff,sizeof u.f1);memset(&v.f1,0xff,sizeof v.f1);
         \\ if(!nov_equaltagged(u,v))return 14;
         \\ v.tag=1;v.f1=a;if(nov_equaltagged(u,v))return 15;
-        \\ const size_t offsets[]={offsetof(EqualHooked,f0)+offsetof(nov_array,data)};
+        \\ const size_t offsets[]={offsetof(EqualHooked,f0)+offsetof(nov_array,object)};
         \\ const nov_gc_descriptor element={sizeof(EqualHooked),_Alignof(EqualHooked),1,offsets};
-        \\ values=nov_array_new(2,2,&element);((EqualHooked*)values.data)[0]=a.f3;((EqualHooked*)values.data)[1]=a.f3;
+        \\ values=nov_array_new(2,2,&element);((EqualHooked*)nov_array_data(values))[0]=a.f3;((EqualHooked*)nov_array_data(values))[1]=a.f3;
         \\ unsigned before=equal_calls;if(!nov_containshooked(a.f3,values) || equal_calls!=before+1)return 16;
-        \\ blocked=1;values.len=0;if(nov_containshooked(a.f3,values))return 17;blocked=0;
+        \\ blocked=1;nov_shared_array_header_of(values)->len=0;if(nov_containshooked(a.f3,values))return 17;blocked=0;
     ;
     const cleanup = "nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects || nov_rt_heap.frames)return 18;nov_gc_shutdown(&nov_rt_heap);return 0;}\n";
     const c = try std.mem.concat(test_gpa, u8, &.{ prefix, library, setup, cleanup });
@@ -2183,12 +2198,12 @@ fn writeEquality(ir: *const Ir, used: []const bool, counts: []const usize, w: *s
             .string => try w.writeAll("    result = nov_string_equal(p0, p1);\n"),
             .array => |array| {
                 const child = array.child;
-                try w.writeAll("    result = p0.len == p1.len;\n    for (uintptr_t i = 0; result && i < p0.len; ++i) {\n        result = ");
+                try w.writeAll("    result = nov_array_len(p0) == nov_array_len(p1);\n    for (uintptr_t i = 0; result && i < nov_array_len(p0); ++i) {\n        result = ");
                 try w.print("nov_equal_{d}(((const ", .{@backingInt(child)});
                 try writeType(ir, w, child);
-                try w.writeAll(" *)p0.data)[i], ((const ");
+                try w.writeAll(" *)nov_array_data(p0))[i], ((const ");
                 try writeType(ir, w, child);
-                try w.writeAll(" *)p1.data)[i]);\n    }\n");
+                try w.writeAll(" *)nov_array_data(p1))[i]);\n    }\n");
             },
             .record => |record| {
                 if (record.tagged) try w.writeAll("    result = p0.tag == p1.tag;\n");
@@ -2213,11 +2228,11 @@ fn writeEquality(ir: *const Ir, used: []const bool, counts: []const usize, w: *s
         // The backing owner and needle must survive allocating element hooks.
         const ty = ir.getType(id).?;
         if (ty == .record or ty == .array) try w.print("    p0 = nov_check_{d}(p0);\n", .{t});
-        try w.writeAll("    void **roots[] = { &p1.data,");
+        try w.writeAll("    void **roots[] = { &p1.object,");
         try writeRoots(ir, counts, w, id, "p", 0);
-        try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n    for (uintptr_t i = 0; !result && i < p1.len; ++i) result = nov_equal_{d}(p0, ((const ", .{ counts[t] + 1, t });
+        try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n    for (uintptr_t i = 0; !result && i < nov_array_len(p1); ++i) result = nov_equal_{d}(p0, ((const ", .{ counts[t] + 1, t });
         try writeType(ir, w, id);
-        try w.writeAll(" *)p1.data)[i]);\n    nov_gc_pop(&nov_rt_heap, &frame);\n    return result;\n}\n");
+        try w.writeAll(" *)nov_array_data(p1))[i]);\n    nov_gc_pop(&nov_rt_heap, &frame);\n    return result;\n}\n");
     }
 }
 
@@ -2372,7 +2387,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
     if (usesClosures(ir)) try w.writeAll("    (void)nov_env_element;\n");
     // Reference-only clear needs runtime helpers but no callee-owned GC roots.
     // Library hosts own shutdown; keep unused-function warnings portable.
-    if (usesManagedRuntime(ir)) try w.writeAll("    (void)nov_gc_register_globals; (void)nov_gc_unregister_globals; (void)nov_gc_shutdown; (void)nov_gc_push; (void)nov_gc_pop; (void)nov_gc_alloc;\n    (void)nov_array_clone; (void)nov_array_slice; (void)nov_array_index; (void)nov_array_append; (void)nov_array_clear;\n");
+    if (usesManagedRuntime(ir)) try w.writeAll("    (void)nov_gc_register_globals; (void)nov_gc_unregister_globals; (void)nov_gc_shutdown; (void)nov_gc_push; (void)nov_gc_pop; (void)nov_gc_alloc;\n    (void)nov_array_clone; (void)nov_array_slice; (void)nov_array_index; (void)nov_array_append; (void)nov_array_clear; (void)nov_array_cap; (void)nov_shared_array_extend; (void)nov_shared_array_concat;\n");
     if (managed) {
         var roots: usize = @intFromBool(function.is_closure);
         if (function.is_closure) try w.writeAll("    (void)nov_env;\n");
@@ -2775,7 +2790,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 .binary => |b| try w.print("nov_string_concat(v{d}, v{d})", .{ @backingInt(b.lhs), @backingInt(b.rhs) }),
                 .array_index => |r| {
                     try w.writeAll("((nov_string *)");
-                    try w.print("v{d}.data)[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
+                    try w.print("nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
                 },
                 .call => |call| try writeCall(ir, w, body, call),
                 else => unreachable,
@@ -2835,7 +2850,13 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 try writeIterationCount(ir, w, body, values.rhs);
                 try w.writeByte(')');
             },
-            .iteration_len => |value| try w.print("(v{d}.len > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t)v{d}.len)", .{ @backingInt(value), @backingInt(value) }),
+            .iteration_len => |value| {
+                const array = ir.getType(body.instructions[@backingInt(value)].ty).? == .array;
+                if (array)
+                    try w.print("(nov_array_len(v{d}) > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t)nov_array_len(v{d}))", .{ @backingInt(value), @backingInt(value) })
+                else
+                    try w.print("(v{d}.len > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t)v{d}.len)", .{ @backingInt(value), @backingInt(value) });
+            },
             .string_decode, .string_next => |r| try w.print("nov_string_cursor_{s}(v{d}, v{d})", .{ if (instruction.op == .string_decode) "rune" else "next", @backingInt(r.array), @backingInt(r.index) }),
             .array_len => |value| {
                 switch (ir.getType(body.instructions[@backingInt(value)].ty).?) {
@@ -2845,7 +2866,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                         try writeIterationCount(ir, w, body, value);
                         try w.writeByte(')');
                     },
-                    .array => try w.print("v{d}.len", .{@backingInt(value)}),
+                    .array => try w.print("nov_array_len(v{d})", .{@backingInt(value)}),
                     else => unreachable,
                 }
             },
@@ -2855,7 +2876,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 } else {
                     try w.writeAll("((");
                     try writeType(ir, w, instruction.ty);
-                    try w.print(" *)v{d}.data)[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
+                    try w.print(" *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
                 }
             },
             .array_contains => |r| try w.print("nov_array_contains_{d}(v{d}, v{d})", .{ @backingInt(body.instructions[@backingInt(r.value)].ty), @backingInt(r.value), @backingInt(r.array) }),
@@ -3102,10 +3123,10 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
         if (ty == .array) {
             const element = ir.getType(ty.array.child).?;
             if (element == .record or element == .array) {
-                try w.writeAll("    for (uintptr_t i = 0; i < value.len; ++i) (void)nov_check_");
+                try w.writeAll("    for (uintptr_t i = 0; i < nov_array_len(value); ++i) (void)nov_check_");
                 try w.print("{d}(((const ", .{@backingInt(ty.array.child)});
                 try writeType(ir, w, ty.array.child);
-                try w.writeAll(" *)value.data)[i]);\n");
+                try w.writeAll(" *)nov_array_data(value))[i]);\n");
             }
             try w.writeAll("    return value;\n}\n");
             continue;
@@ -3145,11 +3166,11 @@ fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instru
     }
     if (op.array) {
         const array = @backingInt(op.args[0]);
-        try w.print("    if (!v{d}.len) nov_rt_panic(\"@{s} requires a nonempty array\");\n    nov_ext_0 = ((", .{ array, if (op.maximum) "max" else "min" });
+        try w.print("    if (!nov_array_len(v{d})) nov_rt_panic(\"@{s} requires a nonempty array\");\n    nov_ext_0 = ((", .{ array, if (op.maximum) "max" else "min" });
         try writeType(ir, w, instruction.ty);
-        try w.print(" *)v{d}.data)[0];\n    for (uintptr_t nov_ext_i = 1; nov_ext_i < v{d}.len; ++nov_ext_i) {{\n    nov_ext_1 = ((", .{ array, array });
+        try w.print(" *)nov_array_data(v{d}))[0];\n    for (uintptr_t nov_ext_i = 1; nov_ext_i < nov_array_len(v{d}); ++nov_ext_i) {{\n    nov_ext_1 = ((", .{ array, array });
         try writeType(ir, w, instruction.ty);
-        try w.print(" *)v{d}.data)[nov_ext_i];\n", .{array});
+        try w.print(" *)nov_array_data(v{d}))[nov_ext_i];\n", .{array});
         try writeExtremumStep(ir, w, instruction, copy);
         try w.writeAll("    }\n");
     } else {
@@ -3210,16 +3231,16 @@ fn writeCopyHelpers(ir: *const Ir, copy_types: []const bool, counts: []const usi
         if (ty == .array) {
             try w.print("    v0 = nov_array_clone(p0, &nov_element_{d});\n", .{@backingInt(ty.array.child)});
             if (ir.getType(ty.array.child).? == .record) {
-                try w.writeAll("    for (uintptr_t j = 0; j < v0.len; ++j) ((");
+                try w.writeAll("    for (uintptr_t j = 0; j < nov_array_len(v0); ++j) ((");
                 try writeType(ir, w, ty.array.child);
-                try w.print(" *)v0.data)[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
+                try w.print(" *)nov_array_data(v0))[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
                 try writeType(ir, w, ty.array.child);
-                try w.writeAll(" *)v0.data)[j]);\n");
+                try w.writeAll(" *)nov_array_data(v0))[j]);\n");
             }
             if (try ir.needsArrayCopy(ty.array.child)) {
-                try w.writeAll("    for (uintptr_t j = 0; j < v0.len; ++j) {\n        ");
+                try w.writeAll("    for (uintptr_t j = 0; j < nov_array_len(v0); ++j) {\n        ");
                 try writeType(ir, w, ty.array.child);
-                try w.writeAll(" *data = v0.data;\n");
+                try w.writeAll(" *data = nov_array_data(v0);\n");
                 try w.print("        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{@backingInt(ty.array.child)});
             }
         } else {
@@ -3259,16 +3280,16 @@ fn writeGraphCloneHelpers(ir: *const Ir, copy_types: []const bool, counts: []con
         if (ty == .array) {
             try w.print("    bool fresh;\n    v0 = nov_clone_array(context, p0, &nov_element_{d}, &fresh);\n    if (fresh) {{\n", .{@backingInt(ty.array.child)});
             if (try ir.needsArrayCopy(ty.array.child)) {
-                try w.writeAll("        for (uintptr_t j = 0; j < v0.len; ++j) {\n            ");
+                try w.writeAll("        for (uintptr_t j = 0; j < nov_array_len(v0); ++j) {\n            ");
                 try writeType(ir, w, ty.array.child);
-                try w.writeAll(" *data = v0.data;\n");
+                try w.writeAll(" *data = nov_array_data(v0);\n");
                 try w.print("            data[j] = nov_clone_{d}(context, data[j]);\n        }}\n", .{@backingInt(ty.array.child)});
             } else if (ir.getType(ty.array.child).? == .record) {
-                try w.writeAll("        for (uintptr_t j = 0; j < v0.len; ++j) ((");
+                try w.writeAll("        for (uintptr_t j = 0; j < nov_array_len(v0); ++j) ((");
                 try writeType(ir, w, ty.array.child);
-                try w.print(" *)v0.data)[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
+                try w.print(" *)nov_array_data(v0))[j] = nov_check_{d}(((", .{@backingInt(ty.array.child)});
                 try writeType(ir, w, ty.array.child);
-                try w.writeAll(" *)v0.data)[j]);\n");
+                try w.writeAll(" *)nov_array_data(v0))[j]);\n");
             }
             try w.writeAll("    }\n");
         } else {
@@ -3333,7 +3354,7 @@ fn writeBorrowRead(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, borrow: Ir.V
     } else {
         try w.writeAll("((");
         try writeType(ir, w, rawBorrowChild(ir, body, borrow));
-        try w.print(" *)v{d}.data)[b{d}]", .{ @backingInt(slot), @backingInt(borrow) });
+        try w.print(" *)nov_array_data(v{d}))[b{d}]", .{ @backingInt(slot), @backingInt(borrow) });
     }
 }
 
@@ -3561,7 +3582,7 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
     const element = ir.getType(instruction.ty).?.array.child;
     try w.print("    v{d} = ", .{i});
     switch (instruction.op) {
-        .array_index => |r| try w.print("((nov_array *)v{d}.data)[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) }),
+        .array_index => |r| try w.print("((nov_array *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) }),
         .field_read, .union_payload => |read| try w.print("v{d}.f{d}", .{ @backingInt(read.base), read.index }),
         .borrow_read => |borrow| try writeBorrowRead(ir, w, body, borrow),
         .array_literal => |elements| {
@@ -3572,8 +3593,8 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
                 try w.writeAll("    ((");
                 try writeType(ir, w, element);
                 if (try ir.needsArrayCopy(element) and !transfers.canTake(body, value, i)) {
-                    try w.print(" *)v{d}.data)[{d}] = nov_copy_{d}(v{d});\n", .{ i, index, @backingInt(element), @backingInt(value) });
-                } else try w.print(" *)v{d}.data)[{d}] = v{d};\n", .{ i, index, @backingInt(value) });
+                    try w.print(" *)nov_array_data(v{d}))[{d}] = nov_copy_{d}(v{d});\n", .{ i, index, @backingInt(element), @backingInt(value) });
+                } else try w.print(" *)nov_array_data(v{d}))[{d}] = v{d};\n", .{ i, index, @backingInt(value) });
             }
             return;
         },
@@ -3586,9 +3607,9 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
             try writeElementLayout(ir, w, element);
             try w.writeAll(");\n");
             if (ir.getType(element).? == .record or try ir.needsArrayCopy(element)) {
-                try w.print("    for (uintptr_t j = 0; j < v{d}.len; ++j) {{\n        ", .{i});
+                try w.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) {{\n        ", .{i});
                 try writeType(ir, w, element);
-                try w.print(" *data = v{d}.data;\n        data[j] = nov_{s}_{d}(data[j]);\n    }}\n", .{ i, if (try ir.needsArrayCopy(element)) "copy" else "check", @backingInt(element) });
+                try w.print(" *data = nov_array_data(v{d});\n        data[j] = nov_{s}_{d}(data[j]);\n    }}\n", .{ i, if (try ir.needsArrayCopy(element)) "copy" else "check", @backingInt(element) });
             }
             return;
         },
@@ -3604,7 +3625,7 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
             if (transfers.canTake(body, r.array, i)) try w.print("v{d}", .{@backingInt(r.array)}) else try w.print("nov_copy_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(r.array) });
             try w.writeAll(";\n    ((");
             try writeType(ir, w, element);
-            try w.print(" *)v{d}.data)[nov_array_index(v{d}, v{d})] = ", .{ i, i, @backingInt(r.index) });
+            try w.print(" *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})] = ", .{ i, i, @backingInt(r.index) });
             if (try ir.needsArrayCopy(element) and !transfers.canTake(body, r.value, i)) try w.print("nov_copy_{d}(v{d});\n", .{ @backingInt(element), @backingInt(r.value) }) else try w.print("v{d};\n", .{@backingInt(r.value)});
             return;
         },
@@ -3626,10 +3647,10 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
         for ([_]Ir.ValueId{ append.lhs, append.rhs }, 0..) |value, side| {
             if (transfers.canTake(body, value, i)) continue;
             try w.print("    for (uintptr_t j = {s}", .{if (side == 0) "0" else ""});
-            if (side == 1) try w.print("v{d}.len", .{@backingInt(append.lhs)});
-            try w.print("; j < v{d}.len; ++j) {{\n        ", .{if (side == 0) @backingInt(append.lhs) else i});
+            if (side == 1) try w.print("nov_array_len(v{d})", .{@backingInt(append.lhs)});
+            try w.print("; j < nov_array_len(v{d}); ++j) {{\n        ", .{if (side == 0) @backingInt(append.lhs) else i});
             try writeType(ir, w, element);
-            try w.print(" *data = v{d}.data;\n        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{ i, @backingInt(element) });
+            try w.print(" *data = nov_array_data(v{d});\n        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{ i, @backingInt(element) });
         }
     }
 }
@@ -3704,42 +3725,43 @@ test "array slicing source free scalar nested record union function range indepe
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = {0}, result = {0}, child = {0};
-        \\    void **roots[] = {&source.data, &result.data, &child.data};
+        \\    void **roots[] = {&source.object, &result.object, &child.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);
         \\    source = nov_array_new(3, 3, &slice_element0);
-        \\    intptr_t *numbers = source.data; numbers[0]=10; numbers[1]=20; numbers[2]=30;
+        \\    intptr_t *numbers = nov_array_data(source); numbers[0]=10; numbers[1]=20; numbers[2]=30;
         \\    result = slice0_0(source, -2, -1);
-        \\    if(result.len!=1 || result.data==source.data || ((intptr_t *)result.data)[0]!=20) return 1;
-        \\    ((intptr_t *)result.data)[0]=99; if(numbers[1]!=20) return 2;
-        \\    result = slice0_1(source, 1, INTPTR_MIN); if(result.len!=2) return 3;
-        \\    result = slice0_2(source, INTPTR_MIN, 2); if(result.len!=2) return 4;
-        \\    result = slice0_3(source, INTPTR_MIN, INTPTR_MAX); if(result.len!=3) return 5;
-        \\    result = slice0_4(source, -2, -1); if(result.len!=2) return 6;
-        \\    result = slice0_5(source, INTPTR_MIN, INTPTR_MAX); if(result.len!=3) return 7;
-        \\    fail_allocations=1;
-        \\    if(slice0_0(source, 3, 3).len || slice0_4(source, 2, 1).len || slice0_3((nov_array){0},0,0).len || slice0_5((nov_array){0},0,0).len) return 8;
+        \\    if(nov_array_len(result)!=1 || nov_array_data(result)==nov_array_data(source) || ((intptr_t *)nov_array_data(result))[0]!=20) return 1;
+        \\    ((intptr_t *)nov_array_data(result))[0]=99; if(numbers[1]!=20) return 2;
+        \\    result = slice0_1(source, 1, INTPTR_MIN); if(nov_array_len(result)!=2) return 3;
+        \\    result = slice0_2(source, INTPTR_MIN, 2); if(nov_array_len(result)!=2) return 4;
+        \\    result = slice0_3(source, INTPTR_MIN, INTPTR_MAX); if(nov_array_len(result)!=3) return 5;
+        \\    result = slice0_4(source, -2, -1); if(nov_array_len(result)!=2) return 6;
+        \\    result = slice0_5(source, INTPTR_MIN, INTPTR_MAX); if(nov_array_len(result)!=3) return 7;
+        \\    result=slice0_0(source,3,3);child=slice0_0(source,3,3);
+        \\    if(!result.object || !child.object || result.object==child.object || nov_array_data(result) || nov_array_len(result))return 17;
+        \\    if(nov_array_len(slice0_0(source, 3, 3)) || nov_array_len(slice0_4(source, 2, 1)) || nov_array_len(slice0_3((nov_array){0},0,0)) || nov_array_len(slice0_5((nov_array){0},0,0))) return 8;
         \\    fail_allocations=0;
-        \\    child = nov_array_new(1, 1, &slice_element0); ((intptr_t *)child.data)[0]=42;
+        \\    child = nov_array_new(1, 1, &slice_element0); ((intptr_t *)nov_array_data(child))[0]=42;
         \\    source = nov_array_new(2, 2, &slice_element1);
-        \\    ((nov_array *)source.data)[0]=child; ((nov_array *)source.data)[1]=child;
+        \\    ((nov_array *)nov_array_data(source))[0]=child; ((nov_array *)nov_array_data(source))[1]=child;
         \\    result = slice1_0(source,0,2);
-        \\    nov_array *rows = result.data;
-        \\    if(result.data==source.data || rows[0].data==child.data || rows[1].data==child.data || rows[0].data==rows[1].data) return 9;
-        \\    ((intptr_t *)rows[0].data)[0]=7; if(((intptr_t *)child.data)[0]!=42 || ((intptr_t *)rows[1].data)[0]!=42) return 10;
-        \\    source = nov_array_new(1,1,&slice_element2); ((SliceElement2 *)source.data)[0].f0=child;
+        \\    nov_array *rows = nov_array_data(result);
+        \\    if(nov_array_data(result)==nov_array_data(source) || nov_array_data(rows[0])==nov_array_data(child) || nov_array_data(rows[1])==nov_array_data(child) || nov_array_data(rows[0])==nov_array_data(rows[1])) return 9;
+        \\    ((intptr_t *)nov_array_data(rows[0]))[0]=7; if(((intptr_t *)nov_array_data(child))[0]!=42 || ((intptr_t *)nov_array_data(rows[1]))[0]!=42) return 10;
+        \\    source = nov_array_new(1,1,&slice_element2); ((SliceElement2 *)nov_array_data(source))[0].f0=child;
         \\    result = slice2_0(source,0,1);
-        \\    if(result.data==source.data || ((SliceElement2 *)result.data)[0].f0.data==child.data) return 11;
-        \\    ((intptr_t *)((SliceElement2 *)result.data)[0].f0.data)[0]=8;
-        \\    if(((intptr_t *)child.data)[0]!=42) return 12;
+        \\    if(nov_array_data(result)==nov_array_data(source) || nov_array_data(((SliceElement2 *)nov_array_data(result))[0].f0)==nov_array_data(child)) return 11;
+        \\    ((intptr_t *)nov_array_data(((SliceElement2 *)nov_array_data(result))[0].f0))[0]=8;
+        \\    if(((intptr_t *)nov_array_data(child))[0]!=42) return 12;
         \\    source = nov_array_new(2,2,&slice_element3);
-        \\    SliceElement3 *unions=source.data; unions[0].tag=0; unions[0].f0=child; unions[1].tag=1; unions[1].f1=123;
-        \\    result = slice3_0(source,0,2); unions=result.data;
-        \\    if(unions[0].f0.data==child.data || unions[1].tag!=1 || unions[1].f1!=123 || unions[1].f0.data) return 13;
-        \\    source = nov_array_new(1,1,&slice_element4); ((SliceElement4 *)source.data)[0]=identity;
-        \\    result = slice4_0(source,0,1); if(result.data==source.data || ((SliceElement4 *)result.data)[0](7)!=7) return 14;
-        \\    source = nov_array_new(1,1,&slice_element5); ((SliceElement5 *)source.data)[0]=(SliceElement5){-3,8,true};
-        \\    result = slice5_0(source,0,1); ((SliceElement5 *)result.data)[0].start=0;
-        \\    if(result.data==source.data || ((SliceElement5 *)source.data)[0].start!=-3 || !((SliceElement5 *)result.data)[0].inclusive) return 15;
+        \\    SliceElement3 *unions=nov_array_data(source); unions[0].tag=0; unions[0].f0=child; unions[1].tag=1; unions[1].f1=123;
+        \\    result = slice3_0(source,0,2); unions=nov_array_data(result);
+        \\    if(nov_array_data(unions[0].f0)==nov_array_data(child) || unions[1].tag!=1 || unions[1].f1!=123 || nov_array_data(unions[1].f0)) return 13;
+        \\    source = nov_array_new(1,1,&slice_element4); ((SliceElement4 *)nov_array_data(source))[0]=identity;
+        \\    result = slice4_0(source,0,1); if(nov_array_data(result)==nov_array_data(source) || ((SliceElement4 *)nov_array_data(result))[0](7)!=7) return 14;
+        \\    source = nov_array_new(1,1,&slice_element5); ((SliceElement5 *)nov_array_data(source))[0]=(SliceElement5){-3,8,true};
+        \\    result = slice5_0(source,0,1); ((SliceElement5 *)nov_array_data(result))[0].start=0;
+        \\    if(nov_array_data(result)==nov_array_data(source) || ((SliceElement5 *)nov_array_data(source))[0].start!=-3 || !((SliceElement5 *)nov_array_data(result))[0].inclusive) return 15;
         \\    nov_gc_pop(&nov_rt_heap,&frame); nov_gc_collect(&nov_rt_heap);
         \\    if(nov_rt_heap.live_objects || nov_rt_heap.frames) return 16;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -3752,14 +3774,14 @@ test "array slicing source free managed strings owner mutation bound snapshots f
         \\let base:()->[][]str={@print("B")
         \\    [["a"+"b"],["c"+"d"],["e"+"f"]]}
         \\let main:()={
-        \\    let mut rows=base()
+        \\    let mut rows=@clone(base())
         \\    let mut first:int=1
-        \\    let mut selected=rows[{@print("L")
+        \\    let mut selected=@clone(rows[{@print("L")
         \\        rows[1]=["changed"+"!"]
         \\        rows+=[["extra"+"!"]]
         \\        first}..{@print("U")
         \\        first=0
-        \\        @as(int,3)}]
+        \\        @as(int,3)}])
         \\    if @len(selected)!=2 or selected[0][0]!="cd" or selected[1][0]!="ef" or rows[1][0]!="changed!" or first!=0 {@panic("snapshot before bounds")}
         \\    loop &row in selected {row.*=["replace"+"!"]}
         \\    if rows[2][0]!="ef" {@panic("slice alias")}
@@ -3813,7 +3835,7 @@ test "array slicing source free invalid bounds panic O0 O3" {
         "slice0_0(source,2,1)",          "slice0_4(source,3,1)",
         "slice0_4(source,0,3)",          "slice0_4((nov_array){0},0,0)",
     }) |expression| {
-        const c = try std.fmt.allocPrint(test_gpa, "{s}\nint main(void) {{ intptr_t data[3]={{1,2,3}}; nov_array source={{data,3,3}}; (void)source; (void){s}; return 99; }}", .{ library, expression });
+        const c = try std.fmt.allocPrint(test_gpa, "{s}\nint main(void) {{ intptr_t data[3]={{1,2,3}}; nov_array source=nov_array_new(3,3,&slice_element0); memcpy(nov_array_data(source),data,sizeof data); void **roots[]={{&source.object}}; nov_gc_roots frame={{0}}; nov_gc_push(&nov_rt_heap,&frame,roots,1); (void){s}; return 99; }}", .{ library, expression });
         defer test_gpa.free(c);
         for ([_][]const u8{ "-O0", "-O3" }) |mode|
             try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 1, "", "panic: array slice out of bounds\n", mode);
@@ -3826,7 +3848,7 @@ test "array slicing source free outer and recursive runtime OOM O0 O3" {
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array source=nov_array_new(1,1,&slice_element0);
-        \\    ((intptr_t *)source.data)[0]=1; fail_allocations=1;
+        \\    ((intptr_t *)nov_array_data(source))[0]=1; fail_allocations=1;
         \\    (void)slice0_0(source,0,1); return 99;
         \\}
     , true);
@@ -3842,9 +3864,9 @@ test "array slicing source free outer and recursive runtime OOM O0 O3" {
         allocator, library,
         \\int main(void) {
         \\    nov_array child=nov_array_new(1,1,&slice_element0);
-        \\    ((intptr_t *)child.data)[0]=42;
-        \\    void **roots[]={&child.data}; nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,1);
-        \\    nov_array source=nov_array_new(1,1,&slice_element1); ((nov_array *)source.data)[0]=child;
+        \\    ((intptr_t *)nov_array_data(child))[0]=42;
+        \\    void **roots[]={&child.object}; nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,1);
+        \\    nov_array source=nov_array_new(1,1,&slice_element1); ((nov_array *)nov_array_data(source))[0]=child;
         \\    nov_rt_heap.collect_every_allocation=1; remaining=1;
         \\    (void)slice1_0(source,0,1); return 99;
         \\}
@@ -4523,7 +4545,7 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
         \\int main(void) {{
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_string text = {{0}}; nov_array leaves = {{0}}, nested = {{0}};
-        \\    void **roots[] = {{&text.owner, &leaves.data, &nested.data}};
+        \\    void **roots[] = {{&text.owner, &leaves.object, &nested.object}};
         \\    nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);
         \\    nov_gc_descriptor bytes = {{4, 1, 0, NULL}};
         \\    text.owner = nov_gc_alloc(&nov_rt_heap, &bytes);
@@ -4531,11 +4553,11 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
         \\    size_t offsets[] = {{offsetof(nov_record_{d}, f0) + offsetof(nov_string, owner)}};
         \\    nov_gc_descriptor element = {{sizeof(nov_record_{d}), _Alignof(nov_record_{d}), 1, offsets}};
         \\    leaves = nov_array_new(1, 1, &element);
-        \\    ((nov_record_{d} *)leaves.data)[0] = (nov_record_{d}){{text, -7, 0x1f600, 1, true}};
-        \\    size_t nested_offsets[] = {{offsetof(nov_array, data)}};
+        \\    ((nov_record_{d} *)nov_array_data(leaves))[0] = (nov_record_{d}){{text, -7, 0x1f600, 1, true}};
+        \\    size_t nested_offsets[] = {{offsetof(nov_array, object)}};
         \\    nov_gc_descriptor nested_element = {{sizeof(nov_array), _Alignof(nov_array), 1, nested_offsets}};
         \\    nested = nov_array_new(1, 1, &nested_element);
-        \\    ((nov_array *)nested.data)[0] = leaves;
+        \\    ((nov_array *)nov_array_data(nested))[0] = leaves;
         \\    nov_record_{d} value = {{0}};
         \\    value.tag = 1; value.f1.f0 = nested;
         \\
@@ -4571,7 +4593,7 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
     defer test_gpa.free(exhausted);
     try compileAndRunExpected(exhausted, "typedef int nonempty;", 1, expected, "panic: GC allocation failed\n");
     for ([_]bool{ false, true }) |bad_enum| {
-        const corrupt = if (bad_enum) try std.fmt.allocPrint(test_gpa, "((nov_record_{d} *)leaves.data)[0].f3 = 99;\n", .{@backingInt(leaf)}) else try test_gpa.dupe(u8, "value.tag = 99;\n");
+        const corrupt = if (bad_enum) try std.fmt.allocPrint(test_gpa, "((nov_record_{d} *)nov_array_data(leaves))[0].f3 = 99;\n", .{@backingInt(leaf)}) else try test_gpa.dupe(u8, "value.tag = 99;\n");
         defer test_gpa.free(corrupt);
         const bad = try std.mem.concat(test_gpa, u8, &.{ c, setup, corrupt, "(void)nov_convert(value); return 0; }\n" });
         defer test_gpa.free(bad);
@@ -4598,10 +4620,10 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
     defer test_gpa.free(hooked);
     const more = try std.fmt.allocPrint(test_gpa,
         \\nov_array more = nov_array_new(2, 2, &element);
-        \\((nov_record_{d} *)more.data)[0] = ((nov_record_{d} *)leaves.data)[0];
-        \\((nov_record_{d} *)more.data)[1] = ((nov_record_{d} *)leaves.data)[0];
-        \\((nov_record_{d} *)more.data)[1].f1 = 8;
-        \\leaves = more; ((nov_array *)nested.data)[0] = leaves;
+        \\((nov_record_{d} *)nov_array_data(more))[0] = ((nov_record_{d} *)nov_array_data(leaves))[0];
+        \\((nov_record_{d} *)nov_array_data(more))[1] = ((nov_record_{d} *)nov_array_data(leaves))[0];
+        \\((nov_record_{d} *)nov_array_data(more))[1].f1 = 8;
+        \\leaves = more; ((nov_array *)nov_array_data(nested))[0] = leaves;
         \\
     , .{ @backingInt(leaf), @backingInt(leaf), @backingInt(leaf), @backingInt(leaf), @backingInt(leaf) });
     defer test_gpa.free(more);
@@ -4959,11 +4981,11 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
             .array => |array| {
                 const element = array.child;
                 try writeFormatLiteral(w, "[");
-                try w.writeAll("    for (uintptr_t i = 0; i < value.len; ++i) {\n    if (i) {\n");
+                try w.writeAll("    for (uintptr_t i = 0; i < nov_array_len(value); ++i) {\n    if (i) {\n");
                 try writeFormatLiteral(w, ", ");
                 try w.print("    }}\n    nov_format_{d}(sink, ((const ", .{@backingInt(element)});
                 try writeType(ir, w, element);
-                try w.writeAll(" *)value.data)[i], true);\n    }\n");
+                try w.writeAll(" *)nov_array_data(value))[i], true);\n    }\n");
                 try writeFormatLiteral(w, "]");
             },
             .enumeration => |enumeration| {
@@ -5339,18 +5361,18 @@ test "global storage all storable types exported entry once roots shutdown and f
         \\ if(!nov_rt_heap.globals || nov_rt_heap.frames) return 11;
         \\ nov_gc_collect(&nov_rt_heap);
         \\ if(nov_roundtrip0()!=9) return 20;
-        \\ void *old_array=nov_global_1.data;
-        \\ if(nov_roundtrip1().data==old_array) return 21;
+        \\ void *old_array=nov_array_data(nov_global_1);
+        \\ if(nov_array_data(nov_roundtrip1())==old_array) return 21;
         \\ if(nov_roundtrip2().len!=2) return 22;
-        \\ void *old_nested=nov_global_3.f1.data;
-        \\ if(nov_roundtrip3().f1.data==old_nested) return 23;
+        \\ void *old_nested=nov_array_data(nov_global_3.f1);
+        \\ if(nov_array_data(nov_roundtrip3().f1)==old_nested) return 23;
         \\ if(nov_roundtrip4().tag!=1 || !nov_roundtrip5().env) return 24;
         \\ if(nov_roundtrip6().end!=3 || !nov_roundtrip7() || nov_roundtrip8()!=233 || nov_roundtrip9()!=1 || nov_roundtrip10()!=1.5f) return 25;
         \\ nov_setglobalfield(nov_global_2);
         \\ if(nov_global_3.f0.data!=nov_global_2.data) return 26;
         \\ nov_gc_collect(&nov_rt_heap);
-        \\ if(((int64_t*)nov_global_1.data)[0]!=3 || nov_global_2.len!=2) return 12;
-        \\ if(((int64_t*)((nov_array*)nov_global_3.f1.data)[1].data)[0]!=6) return 13;
+        \\ if(((int64_t*)nov_array_data(nov_global_1))[0]!=3 || nov_global_2.len!=2) return 12;
+        \\ if(((int64_t*)nov_array_data(((nov_array*)nov_array_data(nov_global_3.f1))[1]))[0]!=6) return 13;
         \\ if(nov_global_4.tag!=1 || nov_global_4.f1.f0.len!=2) return 14;
         \\ if(nov_global_5.code(nov_global_5.env)!=11) return 15;
         \\ nov_gc_collect(&nov_rt_heap);
@@ -5362,13 +5384,13 @@ test "global storage all storable types exported entry once roots shutdown and f
         \\ nov_gc_shutdown(&nov_rt_heap);
         \\ if(nov_rt_heap.globals || nov_rt_heap.live_objects) return 19;
         \\ for(int cycle=0;cycle<2;++cycle) {
-        \\  if(nov_globals_state || nov_globals_registered || nov_global_0 || nov_global_1.data || nov_global_2.owner || nov_global_2.data || nov_global_2.len) return 28;
-        \\  if(nov_global_3.f0.owner || nov_global_3.f1.data || nov_global_4.f1.f1.data || nov_global_5.env || nov_global_5.code) return 29;
+        \\  if(nov_globals_state || nov_globals_registered || nov_global_0 || nov_array_data(nov_global_1) || nov_global_2.owner || nov_global_2.data || nov_global_2.len) return 28;
+        \\  if(nov_global_3.f0.owner || nov_array_data(nov_global_3.f1) || nov_array_data(nov_global_4.f1.f1) || nov_global_5.env || nov_global_5.code) return 29;
         \\  if(nov_global_6.start || nov_global_6.end || nov_global_6.inclusive || nov_global_7 || nov_global_8 || nov_global_9 || nov_global_10) return 30;
         \\  nov_rt_heap.collect_every_allocation=1;
         \\  if(global_tick()!=8 || nov_global_5.code(nov_global_5.env)!=11) return 31;
         \\  nov_gc_collect(&nov_rt_heap);
-        \\  if(((int64_t*)nov_global_1.data)[0]!=3) return 32;
+        \\  if(((int64_t*)nov_array_data(nov_global_1))[0]!=3) return 32;
         \\  nov_gc_shutdown(&nov_rt_heap);
         \\ }
         \\ if(exit_registrations!=1) return 33;
@@ -5398,7 +5420,7 @@ test "global storage all storable types exported entry once roots shutdown and f
     try compileAndRunMode(oom, "typedef int nonempty;", 1, "IH", "panic: GC allocation failed\n", "-O3");
     const active_frame = try std.mem.concat(test_gpa, u8, &.{
         library,
-        "static void check_rejected_shutdown(void) { if(!nov_rt_heap.frames || !nov_rt_heap.globals || !nov_globals_registered || nov_globals_state!=2 || !nov_global_1.data) _Exit(77); }\n" ++
+        "static void check_rejected_shutdown(void) { if(!nov_rt_heap.frames || !nov_rt_heap.globals || !nov_globals_registered || nov_globals_state!=2 || !nov_array_data(nov_global_1)) _Exit(77); }\n" ++
             "int main(void) { (void)global_tick(); if(atexit(check_rejected_shutdown)) return 70; nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,NULL,0); nov_gc_shutdown(&nov_rt_heap); return 71; }\n",
     });
     defer test_gpa.free(active_frame);
@@ -5532,7 +5554,7 @@ test "global storage source integration zero root scalar slots reset with manage
         \\  if(global_scalar()!=42 || global_scalar()!=43) return 10;
         \\  if(!nov_globals_registered || nov_global_roots.count || nov_global_roots.slots) return 11;
         \\  nov_array result=nov_allocate();
-        \\  if(result.len!=2 || ((int64_t*)result.data)[1]!=2) return 12;
+        \\  if(nov_array_len(result)!=2 || ((int64_t*)nov_array_data(result))[1]!=2) return 12;
         \\  nov_gc_shutdown(&nov_rt_heap);
         \\  if(nov_globals_state || nov_rt_heap.live_objects || nov_rt_heap.globals) return 13;
         \\ }
@@ -5599,7 +5621,7 @@ const type_reachability_cases = [_]struct { source: []const u8, output: []const 
 };
 
 const array_default_program =
-    \\let R=struct{rows:[][]int=[[1,2],[],[3]],names:[]str=["é\0","tail"],bytes:[]u8=[],}
+    \\let R=struct{rows:[]mut []int=[[1,2],[],[3]],names:[]mut str=["é\0","tail"],bytes:[]mut u8=[],}
     \\let G:(T:type)->type=struct{values:[]T=[],}
     \\let U=union{value:R,none,}
     \\let make:()->R=R.[]
@@ -5608,7 +5630,7 @@ const array_default_program =
     \\let main:()={let mut a=R.[]
     \\let b=make()
     \\let captured=()->R{b}
-    \\let mut row=a.rows[0]
+    \\let mut row=@clone(a.rows[0])
     \\row[0]=9
     \\a.rows[0]=row
     \\a.names[0]="changed"
@@ -5670,7 +5692,7 @@ test "array defaults source free fresh nested arrays closures returned records f
     try TestAllocations.checkAllAllocationFailures(test_gpa, testArrayDefaultEmissionAllocations, .{});
 }
 
-test "array defaults runtime OOM and overridden defaults do not allocate O0 O3" {
+test "array defaults runtime OOM and overrides allocate only empty identities O0 O3" {
     const library = try emitArrayDefaultLibrary(test_gpa);
     defer test_gpa.free(library);
     for (0..3) |budget| {
@@ -5679,12 +5701,11 @@ test "array defaults runtime OOM and overridden defaults do not allocate O0 O3" 
         const c = try std.mem.concat(test_gpa, u8, &.{ prefix, library, "\nint main(void) { nov_main(); return 0; }\n" });
         defer test_gpa.free(c);
         for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty;", 1, "", "panic: GC allocation failed\n", mode);
-        if (budget == 0) {
-            const overridden = try std.mem.concat(test_gpa, u8, &.{ prefix, library, "\nint main(void) { if (nov_empty()) return 99; nov_gc_shutdown(&nov_rt_heap); return 0; }\n" });
-            defer test_gpa.free(overridden);
-            for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(overridden, "typedef int nonempty;", 0, "", "", mode);
-        }
     }
+    const empty_prefix = "#include <stdlib.h>\nstatic unsigned count;\nstatic void *test_malloc(size_t n) { if (count++ >= 3) return NULL; return malloc(n); }\n#define NOV_GC_MALLOC test_malloc\n#define NOV_GC_FREE free\n";
+    const overridden = try std.mem.concat(test_gpa, u8, &.{ empty_prefix, library, "\nint main(void) { if (nov_empty() || count != 3) return 99; nov_gc_shutdown(&nov_rt_heap); return 0; }\n" });
+    defer test_gpa.free(overridden);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(overridden, "typedef int nonempty;", 0, "", "", mode);
 }
 
 fn emitSourceFreeTypeReachability(allocator: std.mem.Allocator, source: []const u8) ![]u8 {
@@ -6068,8 +6089,8 @@ test "storable arrays recursive runtime allocation failures" {
 
 test "storable arrays forged reused nested and active union payloads detach recursive backing" {
     for ([_]struct { source: []const u8, path: []const u8 }{
-        .{ .source = "let main:()={let seed:[]int=[1]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),seed[0],a[0][0])}", .path = "data" },
-        .{ .source = "let R=struct{a:[]int,}\nlet U=union{some:R,none,}\nlet main:()={let seed:U=.some[R.[a=[1]]]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),match seed {.some[r] => r.a[0]\n.none=>0},match a[0] {.some[r] => r.a[0]\n.none=>0})}", .path = "f0.f0.data" },
+        .{ .source = "let main:()={let seed:[]int=[1]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),seed[0],a[0][0])}", .path = "object" },
+        .{ .source = "let R=struct{a:[]int,}\nlet U=union{some:R,none,}\nlet main:()={let seed:U=.some[R.[a=[1]]]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),match seed {.some[r] => r.a[0]\n.none=>0},match a[0] {.some[r] => r.a[0]\n.none=>0})}", .path = "f0.f0.object" },
     }) |case| {
         var module = try Module.init(test_gpa, "forged-storable.nov", case.source);
         defer module.deinit();
@@ -6109,20 +6130,20 @@ test "storable arrays forged reused nested and active union payloads detach recu
             try checks.writer.writeAll(operation.written());
             try checks.writer.writeAll("    { ");
             try writeType(&lowered.ir, &checks.writer, ty.array.child);
-            try checks.writer.print(" *items=v{d}.data;\n", .{i});
-            try checks.writer.print("    for(uintptr_t j=0;j<v{d}.len;++j) for(uintptr_t k=0;k<j;++k) assert(items[j].{s}!=items[k].{s});\n", .{ i, case.path, case.path });
+            try checks.writer.print(" *items=nov_array_data(v{d});\n", .{i});
+            try checks.writer.print("    for(uintptr_t j=0;j<nov_array_len(v{d});++j) for(uintptr_t k=0;k<j;++k) assert(items[j].{s}!=items[k].{s});\n", .{ i, case.path, case.path });
             switch (instruction.op) {
                 .array_literal => |elements| for (elements, 0..) |value, j| {
                     try checks.writer.print("    assert(items[{d}].{s}!=v{d}.{s});\n", .{ j, case.path, @backingInt(value), case.path });
                 },
                 .array_set => |update| {
-                    try checks.writer.print("    assert(v{d}.data!=v{d}.data);assert(items[1].{s}!=v{d}.{s});\n", .{ i, @backingInt(update.array), case.path, @backingInt(update.value), case.path });
+                    try checks.writer.print("    assert(nov_array_data(v{d})!=nov_array_data(v{d}));assert(items[1].{s}!=v{d}.{s});\n", .{ i, @backingInt(update.array), case.path, @backingInt(update.value), case.path });
                 },
                 .array_append => |append| {
                     try checks.writer.writeAll("    ");
                     try writeType(&lowered.ir, &checks.writer, ty.array.child);
-                    try checks.writer.print(" *original=v{d}.data;\n", .{@backingInt(append.lhs)});
-                    try checks.writer.print("    for(uintptr_t j=0;j<v{d}.len;++j) assert(items[j].{s}!=original[j%v{d}.len].{s});\n", .{ i, case.path, @backingInt(append.lhs), case.path });
+                    try checks.writer.print(" *original=nov_array_data(v{d});\n", .{@backingInt(append.lhs)});
+                    try checks.writer.print("    for(uintptr_t j=0;j<nov_array_len(v{d});++j) assert(items[j].{s}!=original[j%nov_array_len(v{d})].{s});\n", .{ i, case.path, @backingInt(append.lhs), case.path });
                 },
                 else => unreachable,
             }
@@ -8802,9 +8823,15 @@ fn explicitCloneTestLibrary(allocator: std.mem.Allocator) ![]u8 {
         .{ .name = "children", .ty = nested, .span = span },
         .{ .name = "payload", .ty = choice, .span = span },
     });
+    const nested_capability = try ir.internType(.{ .array = .{ .child = mutable } });
+    const cross = try ir.internType(.{ .record = .{ .identity = 1504, .fields = &.{} } });
+    try ir.setRecordFields(cross, &.{
+        .{ .name = "readonly_children", .ty = nested, .span = span },
+        .{ .name = "writable_children", .ty = nested_capability, .span = span },
+    });
     var aliases = std.Io.Writer.Allocating.init(allocator);
     defer aliases.deinit();
-    for ([_]Ir.TypeId{ array, mutable, nested, record, choice, text, callable, range, plain, integer, graph }, [_][]const u8{ "clonearray", "clonemutable", "clonenested", "clonerecord", "clonechoice", "clonetext", "clonefn", "clonerange", "cloneplain", "cloneint", "clonegraph" }) |ty, name| {
+    for ([_]Ir.TypeId{ array, mutable, nested, record, choice, text, callable, range, plain, integer, graph, cross }, [_][]const u8{ "clonearray", "clonemutable", "clonenested", "clonerecord", "clonechoice", "clonetext", "clonefn", "clonerange", "cloneplain", "cloneint", "clonegraph", "clonecross" }) |ty, name| {
         const source = if (ty == mutable) array else ty;
         const sig = try ir.internType(.{ .function = .{ .params = &.{source}, .result = ty } });
         const f = try ir.addFunction(name, sig, span);
@@ -8815,7 +8842,16 @@ fn explicitCloneTestLibrary(allocator: std.mem.Allocator) ![]u8 {
             .{ .ty = ty, .span = span, .op = .{ .value_clone = @fromBackingInt(1) } },
         }, @fromBackingInt(2));
     }
-    for ([_]Ir.TypeId{ record, choice, plain, graph }, [_][]const u8{ "CloneRecord", "CloneChoice", "ClonePlain", "CloneGraph" }) |ty, name| {
+    const legacy_sig = try ir.internType(.{ .function = .{ .params = &.{nested}, .result = nested } });
+    const legacy = try ir.addFunction("clonelegacy", legacy_sig, span);
+    try ir.setFunctionBody(legacy, &.{
+        .{ .ty = nested, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = nested, .span = span, .op = .{ .array_clone = @fromBackingInt(0) } },
+    }, @fromBackingInt(1));
+    const empty_sig = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
+    const empty = try ir.addFunction("cloneempty", empty_sig, span);
+    try ir.setFunctionBody(empty, &.{.{ .ty = array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    for ([_]Ir.TypeId{ record, choice, plain, graph, cross }, [_][]const u8{ "CloneRecord", "CloneChoice", "ClonePlain", "CloneGraph", "CloneCross" }) |ty, name| {
         try aliases.writer.writeAll("typedef ");
         try writeType(&ir, &aliases.writer, ty);
         try aliases.writer.print(" {s};\n", .{name});
@@ -8835,20 +8871,20 @@ test "value_clone source free detached recursive arrays shared closure no alloca
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;
         \\ nov_array a={0}, b={0}, nested={0}; CloneRecord r={0}; CloneChoice u={0}; ClonePlain p={0},q={0};
-        \\ void **roots[]={&a.data,&b.data,&nested.data,&r.f0.data,&u.f0.f0.data,&p.f0.owner,&p.f1.env,&q.f0.owner,&q.f1.env};
+        \\ void **roots[]={&a.object,&b.object,&nested.object,&r.f0.object,&u.f0.f0.object,&p.f0.owner,&p.f1.env,&q.f0.owner,&q.f1.env};
         \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,9);
-        \\ a=nov_array_new(1,1,&CLONE_INT);((int64_t*)a.data)[0]=7;
-        \\ b=nov_clonemutable(a);if(a.data==b.data || ((int64_t*)b.data)[0]!=7)return 1;
-        \\ nested=nov_array_new(1,1,&CLONE_ARRAY);((nov_array*)nested.data)[0]=a;
+        \\ a=nov_array_new(1,1,&CLONE_INT);((int64_t*)nov_array_data(a))[0]=7;
+        \\ b=nov_clonemutable(a);if(nov_array_data(a)==nov_array_data(b) || ((int64_t*)nov_array_data(b))[0]!=7)return 1;
+        \\ nested=nov_array_new(1,1,&CLONE_ARRAY);((nov_array*)nov_array_data(nested))[0]=a;
         \\ r=nov_clonerecord((CloneRecord){.f0=nested});u=nov_clonechoice((CloneChoice){.f0=r});
-        \\ if(r.f0.data==nested.data || ((nov_array*)r.f0.data)[0].data==a.data || u.f0.f0.data==r.f0.data || ((nov_array*)u.f0.f0.data)[0].data==((nov_array*)r.f0.data)[0].data)return 2;
-        \\ ((int64_t*)a.data)[0]=99;if(((int64_t*)((nov_array*)u.f0.f0.data)[0].data)[0]!=7)return 3;
+        \\ if(nov_array_data(r.f0)==nov_array_data(nested) || nov_array_data(((nov_array*)nov_array_data(r.f0))[0])==nov_array_data(a) || nov_array_data(u.f0.f0)==nov_array_data(r.f0) || nov_array_data(((nov_array*)nov_array_data(u.f0.f0))[0])==nov_array_data(((nov_array*)nov_array_data(r.f0))[0]))return 2;
+        \\ ((int64_t*)nov_array_data(a))[0]=99;if(((int64_t*)nov_array_data(((nov_array*)nov_array_data(u.f0.f0))[0]))[0]!=7)return 3;
         \\ p.f0=nov_cloneconcat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
         \\ p.f1=nov_cloneclosure(10);p.f2.start=1;p.f2.end=9;p.f2.inclusive=true;
         \\ fail_allocations=1;q=nov_cloneplain(p);q.f0=nov_clonetext(p.f0);q.f1=nov_clonefn(p.f1);q.f2=nov_clonerange(p.f2);
         \\ if(p.f0.owner!=q.f0.owner || p.f0.data!=q.f0.data || p.f1.env!=q.f1.env || p.f1.code!=q.f1.code || q.f2.end!=9 || !q.f2.inclusive || nov_cloneint(42)!=42)return 4;
         \\ if(p.f1.code(p.f1.env,1)!=11 || q.f1.code(q.f1.env,2)!=13)return 5;
-        \\ if(nov_clonearray((nov_array){0}).len || nov_clonechoice((CloneChoice){.tag=1}).tag!=1)return 6;
+        \\ fail_allocations=0;if(nov_array_len(nov_clonearray((nov_array){0})) || nov_clonechoice((CloneChoice){.tag=1}).tag!=1)return 6;
         \\ fail_allocations=0;nov_gc_collect(&nov_rt_heap);
         \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects || nov_rt_heap.frames)return 7;
         \\ nov_gc_shutdown(&nov_rt_heap);return 0;
@@ -8875,23 +8911,23 @@ test "value_clone preserves repeated aliases across capabilities records unions 
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;
         \\ nov_array row={0},rows={0};CloneGraph result={0},again={0};
-        \\ void **roots[]={&row.data,&rows.data,&result.f0.data,&result.f1.data,&result.f2.data,&result.f3.f0.f0.data,&again.f0.data,&again.f1.data,&again.f2.data,&again.f3.f0.f0.data};
+        \\ void **roots[]={&row.object,&rows.object,&result.f0.object,&result.f1.object,&result.f2.object,&result.f3.f0.f0.object,&again.f0.object,&again.f1.object,&again.f2.object,&again.f3.f0.f0.object};
         \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,10);
-        \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)row.data)[0]=1;
-        \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)rows.data)[0]=row;((nov_array*)rows.data)[1]=row;
+        \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)nov_array_data(row))[0]=1;
+        \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)nov_array_data(rows))[0]=row;((nov_array*)nov_array_data(rows))[1]=row;
         \\ CloneGraph source={.f0=row,.f1=row,.f2=rows,.f3={.tag=0,.f0={.f0=rows}}};
         \\ size_t before=allocations;result=nov_clonegraph(source);
-        \\ if(allocations-before!=8 || nov_rt_heap.globals)return 1;
-        \\ if(result.f0.data==row.data || result.f2.data==rows.data)return 2;
-        \\ if(result.f0.data!=result.f1.data || result.f2.data!=result.f3.f0.f0.data)return 3;
-        \\ nov_array *children=result.f2.data;
-        \\ if(children[0].data!=result.f0.data || children[1].data!=result.f0.data)return 4;
-        \\ ((int64_t*)result.f1.data)[0]=9;
-        \\ if(((int64_t*)children[1].data)[0]!=9 || ((int64_t*)row.data)[0]!=1)return 5;
+        \\ if(allocations-before!=12 || nov_rt_heap.globals)return 1;
+        \\ if(nov_array_data(result.f0)==nov_array_data(row) || nov_array_data(result.f2)==nov_array_data(rows))return 2;
+        \\ if(nov_array_data(result.f0)!=nov_array_data(result.f1) || nov_array_data(result.f2)!=nov_array_data(result.f3.f0.f0))return 3;
+        \\ nov_array *children=nov_array_data(result.f2);
+        \\ if(nov_array_data(children[0])!=nov_array_data(result.f0) || nov_array_data(children[1])!=nov_array_data(result.f0))return 4;
+        \\ ((int64_t*)nov_array_data(result.f1))[0]=9;
+        \\ if(((int64_t*)nov_array_data(children[1]))[0]!=9 || ((int64_t*)nov_array_data(row))[0]!=1)return 5;
         \\ again=nov_clonegraph(source);
-        \\ if(again.f0.data==result.f0.data || again.f2.data==result.f2.data || ((int64_t*)again.f0.data)[0]!=1)return 6;
-        \\ ((int64_t*)row.data)[0]=3;nov_gc_collect(&nov_rt_heap);
-        \\ if(((int64_t*)result.f0.data)[0]!=9 || ((int64_t*)again.f0.data)[0]!=1 || nov_rt_heap.globals)return 7;
+        \\ if(nov_array_data(again.f0)==nov_array_data(result.f0) || nov_array_data(again.f2)==nov_array_data(result.f2) || ((int64_t*)nov_array_data(again.f0))[0]!=1)return 6;
+        \\ ((int64_t*)nov_array_data(row))[0]=3;nov_gc_collect(&nov_rt_heap);
+        \\ if(((int64_t*)nov_array_data(result.f0))[0]!=9 || ((int64_t*)nov_array_data(again.f0))[0]!=1 || nov_rt_heap.globals)return 7;
         \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
         \\ if(nov_rt_heap.live_objects || nov_rt_heap.frames || nov_rt_heap.globals || allocations!=releases)return 8;
         \\ nov_gc_shutdown(&nov_rt_heap);return 0;
@@ -8902,6 +8938,136 @@ test "value_clone preserves repeated aliases across capabilities records unions 
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
+test "value_clone source free aliases across distinct element capability descriptors O0 O3" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    try runApprovedHelperHarness(library,
+        \\int main(void){
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array row={0},rows={0};CloneCross result={0};
+        \\ void **roots[]={&row.object,&rows.object,&result.f0.object,&result.f1.object};
+        \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,4);
+        \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)nov_array_data(row))[0]=7;
+        \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)nov_array_data(rows))[0]=row;((nov_array*)nov_array_data(rows))[1]=row;
+        \\ result=nov_clonecross((CloneCross){rows,rows});
+        \\ if(result.f0.object!=result.f1.object || result.f0.object==rows.object)return 1;
+        \\ nov_array *children=nov_array_data(result.f1);
+        \\ if(children[0].object!=children[1].object || children[0].object==row.object)return 2;
+        \\ ((int64_t*)nov_array_data(children[1]))[0]=9;
+        \\ if(((int64_t*)nov_array_data(((nov_array*)nov_array_data(result.f0))[0]))[0]!=9 || ((int64_t*)nov_array_data(row))[0]!=7)return 3;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects || nov_rt_heap.globals)return 4;
+        \\ nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}
+    , false);
+}
+
+test "array handles source free defaults allocate independent empty identities O0 O3" {
+    var lowered = blk: {
+        var module = try Module.init(test_gpa, "empty-default.nov", "let R=struct{items:[]int=[],}\nlet make:()->R=R.[]\n");
+        defer module.deinit();
+        var result = try Lowering.lower(&module);
+        errdefer result.deinit();
+        try std.testing.expect(!module.hasErrors());
+        break :blk result;
+    };
+    defer lowered.deinit();
+    const library = try emit(test_gpa, &lowered.ir, null);
+    defer test_gpa.free(library);
+    const record = for (lowered.ir.functions.items) |function| {
+        if (std.mem.eql(u8, function.name, "make")) break lowered.ir.getType(function.ty).?.function.result;
+    } else unreachable;
+    const driver = try std.fmt.allocPrint(test_gpa,
+        \\int main(void) {{
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_record_{d} a={{0}},b={{0}};
+        \\ void **roots[]={{&a.f0.object,&b.f0.object}};nov_gc_roots frame={{0}};
+        \\ nov_gc_push(&nov_rt_heap,&frame,roots,2);a=nov_make();b=nov_make();
+        \\ if(!a.f0.object || !b.f0.object || a.f0.object==b.f0.object || nov_array_len(a.f0) || nov_array_data(a.f0))return 1;
+        \\ nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects!=2)return 2;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}}
+    , .{@backingInt(record)});
+    defer test_gpa.free(driver);
+    const c = try std.mem.concat(test_gpa, u8, &.{ library, driver });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
+test "array handles source free allocation retries retain header backing and children O0 O3" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    const allocator_source =
+        \\#include <stdlib.h>
+        \\static size_t attempts,outstanding;
+        \\static void *retry_malloc(size_t n){void *p;if(++attempts%2)return NULL;p=malloc(n);if(p)++outstanding;return p;}
+        \\static void retry_free(void *p){if(p)--outstanding;free(p);}
+        \\#define NOV_GC_MALLOC retry_malloc
+        \\#define NOV_GC_FREE retry_free
+        \\
+    ;
+    const driver =
+        \\int main(void){
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array a={0},b={0},rows={0};void **roots[]={&a.object,&b.object,&rows.object};
+        \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,3);
+        \\ a=nov_cloneempty();b=nov_array_new(1,4,&CLONE_INT);((int64_t*)nov_array_data(b))[0]=42;
+        \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)nov_array_data(rows))[0]=a;((nov_array*)nov_array_data(rows))[1]=b;
+        \\ a=nov_array_clone(rows,&CLONE_ARRAY);rows=(nov_array){0};b=(nov_array){0};nov_gc_collect(&nov_rt_heap);
+        \\ nov_array *children=nov_array_data(a);
+        \\ if(!children[0].object || nov_array_len(children[0]) || ((int64_t*)nov_array_data(children[1]))[0]!=42 || nov_array_cap(children[1])!=4)return 1;
+        \\ if(nov_rt_heap.live_objects!=5)return 2;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);
+        \\ return outstanding!=0;
+        \\}
+        \\
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ allocator_source, library, driver });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
+test "array handles source free empty identities clone topology legacy copies and precise GC O0 O3" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "offsetof(nov_array, object)") != null);
+    try runApprovedHelperHarness(library,
+        \\_Static_assert(sizeof(nov_array)==sizeof(void *), "one-word array handle");
+        \\int main(void) {
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array a={0},b={0},rows={0},legacy={0};CloneGraph graph={0};
+        \\ void **roots[]={&a.object,&b.object,&rows.object,&legacy.object,&graph.f0.object,&graph.f1.object,&graph.f2.object,&graph.f3.f0.f0.object};
+        \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,8);
+        \\ a=nov_cloneempty();b=nov_cloneempty();
+        \\ if(!a.object || !b.object || a.object==b.object || nov_array_data(a) || nov_array_cap(a))return 1;
+        \\ rows=nov_array_new(3,3,&CLONE_ARRAY);
+        \\ nov_array *children=nov_array_data(rows);children[0]=a;children[1]=a;children[2]=b;
+        \\ graph=nov_clonegraph((CloneGraph){.f0=a,.f1=a,.f2=rows,.f3={.tag=0,.f0={.f0=rows}}});
+        \\ if(graph.f0.object==a.object || graph.f0.object!=graph.f1.object || graph.f2.object!=graph.f3.f0.f0.object)return 2;
+        \\ children=nov_array_data(graph.f2);
+        \\ if(children[0].object!=graph.f0.object || children[1].object!=graph.f0.object || children[2].object==graph.f0.object || children[2].object==b.object)return 3;
+        \\ legacy=nov_clonelegacy(rows);children=nov_array_data(legacy);
+        \\ if(children[0].object==children[1].object || children[0].object==a.object || children[2].object==b.object)return 4;
+        \\ a=b=rows=legacy=(nov_array){0};nov_gc_collect(&nov_rt_heap);
+        \\ /* One outer header/backing, two distinct empty headers, no backing roots. */
+        \\ if(nov_rt_heap.live_objects!=4 || nov_array_len(graph.f2)!=3)return 5;
+        \\ nov_array alias=graph.f2;void *object=alias.object,*backing=nov_array_data(alias);
+        \\ fail_allocations=1;nov_array_clear(&graph.f2,&CLONE_ARRAY);
+        \\ if(alias.object!=object || nov_array_data(alias)!=backing || nov_array_len(alias) || nov_array_cap(alias)!=3)return 6;
+        \\ graph.f0=graph.f1=(nov_array){0};nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects!=2)return 7;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
+        \\ if(nov_rt_heap.live_objects || nov_rt_heap.globals)return 8;
+        \\ nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}
+    , false);
+    try runApprovedHelperHarness(library,
+        \\int main(void){fail_allocations=1;(void)nov_cloneempty();return 99;}
+    , true);
 }
 
 test "value_clone memo and backing OOM fail consistently at early and recursive allocations" {
@@ -8916,14 +9082,14 @@ test "value_clone memo and backing OOM fail consistently at early and recursive 
         \\#define NOV_GC_FREE free
         \\
     ;
-    for ([_]usize{ 0, 1, 3, 7 }) |budget| {
+    for (0..12) |budget| {
         const harness = try std.fmt.allocPrint(test_gpa,
             \\int main(void) {{
             \\ nov_rt_heap.collect_every_allocation=1;
-            \\ nov_array row={{0}},rows={{0}};void **roots[]={{&row.data,&rows.data}};
+            \\ nov_array row={{0}},rows={{0}};void **roots[]={{&row.object,&rows.object}};
             \\ nov_gc_roots frame={{0}};nov_gc_push(&nov_rt_heap,&frame,roots,2);
-            \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)row.data)[0]=1;
-            \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)rows.data)[0]=row;((nov_array*)rows.data)[1]=row;
+            \\ row=nov_array_new(1,1,&CLONE_INT);((int64_t*)nov_array_data(row))[0]=1;
+            \\ rows=nov_array_new(2,2,&CLONE_ARRAY);((nov_array*)nov_array_data(rows))[0]=row;((nov_array*)nov_array_data(rows))[1]=row;
             \\ CloneGraph source={{.f0=row,.f1=row,.f2=rows,.f3={{.tag=0,.f0={{.f0=rows}}}}}};
             \\ remaining={d};(void)nov_clonegraph(source);return 99;
             \\}}
@@ -9132,11 +9298,11 @@ test "value payloads source free function range normalization shared environment
             \\int main(void) {
             \\ nov_rt_heap.collect_every_allocation=1;
             \\ ValuePayload a={0}, b={0}; nov_array values={0};
-            \\ void **roots[]={&values.data,
+            \\ void **roots[]={&values.object,
             \\#ifdef VALUE_ROOT
             \\ VALUE_ROOT(a),VALUE_ROOT(b),
             \\#endif
-            \\ &a.f2.data,&b.f2.data};
+            \\ &a.f2.object,&b.f2.object};
             \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,sizeof(roots)/sizeof(roots[0]));
             \\ a=nov_makevaluepayload(10);b=nov_copyvaluepayload(a);
             \\#ifdef VALUE_ROOT
@@ -9147,17 +9313,17 @@ test "value payloads source free function range normalization shared environment
             \\#endif
             \\ values=nov_packvaluepayload(a);a=(ValuePayload){.tag=3};b=(ValuePayload){.tag=3};nov_gc_collect(&nov_rt_heap);
             \\#ifdef VALUE_ROOT
-            \\ if(VALUE_CALL(nov_readvaluepayload(((ValuePayload*)values.data)[0]),3)!=16) return 13;
+            \\ if(VALUE_CALL(nov_readvaluepayload(((ValuePayload*)nov_array_data(values))[0]),3)!=16) return 13;
             \\#else
-            \\ if(VALUE_CALL(nov_readvaluepayload(((ValuePayload*)values.data)[0]),3)!=3) return 14;
+            \\ if(VALUE_CALL(nov_readvaluepayload(((ValuePayload*)nov_array_data(values))[0]),3)!=3) return 14;
             \\#endif
             \\ a.tag=1;a.f1.start=INT64_MIN;a.f1.end=INT64_MAX;a.f1.inclusive=true;
             \\#ifdef VALUE_ROOT
             \\ a.f0.env=(void*)(uintptr_t)1;
             \\#endif
-            \\ a.f2.data=(void*)(uintptr_t)1;
+            \\ a.f2.object=(void*)(uintptr_t)1;
             \\ b=nov_copyvaluepayload(a);a=(ValuePayload){.tag=3};nov_gc_collect(&nov_rt_heap);
-            \\ if(b.f1.start!=INT64_MIN || b.f1.end!=INT64_MAX || !b.f1.inclusive || b.f2.data) return 15;
+            \\ if(b.f1.start!=INT64_MIN || b.f1.end!=INT64_MAX || !b.f1.inclusive || b.f2.object) return 15;
             \\#ifdef VALUE_ROOT
             \\ if(b.f0.env || b.f0.code) return 16;
             \\#else
@@ -9329,7 +9495,7 @@ test "storable fields source free copies replacement arrays union properties pre
             \\int main(void) {
             \\ nov_rt_heap.collect_every_allocation=1;
             \\ Fields a={0},b={0}; nov_array values={0},copied={0}; FieldUnion u={0};
-            \\ void **roots[]={&a.f0.f0.data,&b.f0.f0.data,&values.data,&copied.data,&u.f0.f0.f0.data,
+            \\ void **roots[]={&a.f0.f0.object,&b.f0.f0.object,&values.object,&copied.object,&u.f0.f0.f0.object,
             \\#ifdef FIELD_CLOSURES
             \\ &a.f1.env,&b.f1.env,&u.f0.f1.env,
             \\#endif
@@ -9338,12 +9504,12 @@ test "storable fields source free copies replacement arrays union properties pre
             \\ a.f0.tag=2;a.f1=nov_makefieldfn(10);
             \\ a=nov_initfields((FieldPayload){.tag=2},a.f1,(FieldRange){INT64_MIN,INT64_MAX,true});
             \\ a.f0.tag=0;a.f0.f0=nov_array_new(1,1,&FIELD_TEXT);
-            \\ ((nov_string*)a.f0.f0.data)[0]=(nov_string){NULL,(const unsigned char*)"saved",5};
+            \\ ((nov_string*)nov_array_data(a.f0.f0))[0]=(nov_string){NULL,(const unsigned char*)"saved",5};
             \\ a.f0.f1=a.f1;
             \\#ifdef FIELD_CLOSURES
             \\ a.f0.f1.env=(void*)(uintptr_t)1;
             \\#endif
-            \\ b=nov_copyfields(a);if(a.f0.f0.data==b.f0.f0.data) return 10;
+            \\ b=nov_copyfields(a);if(nov_array_data(a.f0.f0)==nov_array_data(b.f0.f0)) return 10;
             \\ if(b.f2.start!=INT64_MIN || b.f2.end!=INT64_MAX || !b.f2.inclusive) return 11;
             \\#ifdef FIELD_CLOSURES
             \\ if(FIELD_ELEMENT.pointer_count!=3 || FIELD_ELEMENT.pointer_offsets[1]!=offsetof(Fields,f0.f1.env) || FIELD_ELEMENT.pointer_offsets[2]!=offsetof(Fields,f1.env) || a.f1.env!=b.f1.env) return 12;
@@ -9352,7 +9518,7 @@ test "storable fields source free copies replacement arrays union properties pre
             \\ if(FIELD_ELEMENT.pointer_count!=1 || nov_invokefield(b,7)!=7 || b.f0.f1) return 14;
             \\#endif
             \\ b.f0.tag=1;b.f0.f1=b.f1;b=nov_copyfields(b);
-            \\ if(b.f0.f0.data) return 20;
+            \\ if(nov_array_data(b.f0.f0)) return 20;
             \\#ifdef FIELD_CLOSURES
             \\ if(b.f0.f1.env!=b.f1.env || b.f0.f1.code!=b.f1.code) return 21;
             \\#else
@@ -9360,13 +9526,13 @@ test "storable fields source free copies replacement arrays union properties pre
             \\#endif
             \\ b=nov_copyfields(a);
             \\ values=nov_packfields(b);copied=nov_copyfieldarray(values);u.f0=b;u=nov_copyfieldunion(u);
-            \\ if(((Fields*)copied.data)[0].f0.f0.data==b.f0.f0.data || u.f0.f0.f0.data==b.f0.f0.data) return 15;
+            \\ if(nov_array_data(((Fields*)nov_array_data(copied))[0].f0.f0)==nov_array_data(b.f0.f0) || nov_array_data(u.f0.f0.f0)==nov_array_data(b.f0.f0)) return 15;
             \\ a=nov_replacefields(a,(FieldPayload){.tag=2},b.f1,(FieldRange){2,4,false});
-            \\ if(a.f0.tag!=2 || a.f0.f0.data || a.f2.start!=2 || a.f2.inclusive || b.f0.tag) return 16;
+            \\ if(a.f0.tag!=2 || nov_array_data(a.f0.f0) || a.f2.start!=2 || a.f2.inclusive || b.f0.tag) return 16;
             \\ a=(Fields){0};b=(Fields){0};u=(FieldUnion){.tag=1};values=(nov_array){0};nov_gc_collect(&nov_rt_heap);
-            \\ if(((nov_string*)((Fields*)copied.data)[0].f0.f0.data)[0].len!=5) return 17;
+            \\ if(((nov_string*)nov_array_data(((Fields*)nov_array_data(copied))[0].f0.f0))[0].len!=5) return 17;
             \\#ifdef FIELD_CLOSURES
-            \\ if(nov_invokefield(((Fields*)copied.data)[0],3)!=16) return 18;
+            \\ if(nov_invokefield(((Fields*)nov_array_data(copied))[0],3)!=16) return 18;
             \\#endif
             \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
             \\ if(nov_rt_heap.live_objects || nov_rt_heap.frames) return 19;
@@ -9385,9 +9551,9 @@ test "storable fields source free inactive slots OOM and invalid tags O0 O3" {
         defer test_gpa.free(library);
         for ([_]struct { driver: []const u8, code: u8 = 1, message: []const u8 = "panic: invalid union tag\n" }{
             .{ .driver = "int main(void){Fields a={0};a.f0.tag=99;(void)nov_copyfields(a);return 0;}" },
-            .{ .driver = "int main(void){Fields a={0};a.f0.tag=99;nov_array v={&a,1,1};(void)nov_copyfieldarray(v);return 0;}" },
+            .{ .driver = "int main(void){Fields a={0};a.f0.tag=99;budget=2;nov_array v=nov_array_new(1,1,&FIELD_ELEMENT);((Fields*)nov_array_data(v))[0]=a;void **roots[]={&v.object};nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,1);budget=0;(void)nov_copyfieldarray(v);return 0;}" },
             .{ .driver = "int main(void){FieldUnion a={0};a.f0.f0.tag=99;(void)nov_copyfieldunion(a);return 0;}" },
-            .{ .driver = "int main(void){Fields a={0};a.f0.tag=2;a.f0.f0=(nov_array){(void*)1,99,99};Fields b=nov_copyfields(a);return b.f0.f0.data!=NULL;}", .code = 0, .message = "" },
+            .{ .driver = "int main(void){Fields a={0};a.f0.tag=2;a.f0.f0=(nov_array){(void*)1};Fields b=nov_copyfields(a);return nov_array_data(b.f0.f0)!=NULL;}", .code = 0, .message = "" },
             .{ .driver = "int main(void){Fields a={0};budget=2;a.f0.f0=nov_array_new(1,1,&FIELD_TEXT);budget=0;(void)nov_copyfields(a);return 0;}", .message = "panic: GC allocation failed\n" },
         }) |case| {
             const c = try std.mem.concat(test_gpa, u8, &.{ "#include <stdlib.h>\nstatic size_t budget;\nstatic void *deny_malloc(size_t n){if(!budget)return NULL;--budget;return malloc(n);}\n#define NOV_GC_MALLOC deny_malloc\n#define NOV_GC_FREE free\n", library, "\n", case.driver });
@@ -9448,21 +9614,21 @@ test "nestedunion source free active deep copies precise descriptors forced GC O
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;
         \\ Outer a={0}, b={0}; nov_array values={0}, copied={0};
-        \\ void **roots[]={&a.f0.f0.data,&b.f0.f0.data,&values.data,&copied.data};
+        \\ void **roots[]={&a.f0.f0.object,&b.f0.f0.object,&values.object,&copied.object};
         \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,4);
-        \\ if(NESTED_OUTER.pointer_count!=2 || NESTED_OUTER.pointer_offsets[0]!=offsetof(Outer,f0.f0.data) || NESTED_OUTER.pointer_offsets[1]!=offsetof(Outer,f1.f0.data)) return 10;
+        \\ if(NESTED_OUTER.pointer_count!=2 || NESTED_OUTER.pointer_offsets[0]!=offsetof(Outer,f0.f0.object) || NESTED_OUTER.pointer_offsets[1]!=offsetof(Outer,f1.f0.object)) return 10;
         \\ a.f0.f0=nov_array_new(1,1,&NESTED_ROW);
-        \\ ((nov_array*)a.f0.f0.data)[0]=nov_array_new(1,1,&NESTED_TEXT);
-        \\ ((nov_string*)((nov_array*)a.f0.f0.data)[0].data)[0]=nov_nestedconcat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
+        \\ ((nov_array*)nov_array_data(a.f0.f0))[0]=nov_array_new(1,1,&NESTED_TEXT);
+        \\ ((nov_string*)nov_array_data(((nov_array*)nov_array_data(a.f0.f0))[0]))[0]=nov_nestedconcat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
         \\ a.f1.tag=99;
         \\ b=nov_nestedcopy(a);
-        \\ if(a.f0.f0.data==b.f0.f0.data || ((nov_array*)a.f0.f0.data)[0].data==((nov_array*)b.f0.f0.data)[0].data || b.f1.tag || b.f1.f0.data) return 11;
+        \\ if(nov_array_data(a.f0.f0)==nov_array_data(b.f0.f0) || nov_array_data(((nov_array*)nov_array_data(a.f0.f0))[0])==nov_array_data(((nov_array*)nov_array_data(b.f0.f0))[0]) || b.f1.tag || nov_array_data(b.f1.f0)) return 11;
         \\ values=nov_array_new(2,2,&NESTED_OUTER);
-        \\ ((Outer*)values.data)[0]=b;((Outer*)values.data)[1].tag=2;((Outer*)values.data)[1].f0.tag=99;
+        \\ ((Outer*)nov_array_data(values))[0]=b;((Outer*)nov_array_data(values))[1].tag=2;((Outer*)nov_array_data(values))[1].f0.tag=99;
         \\ copied=nov_nestedarraycopy(values);
-        \\ if(copied.data==values.data || ((Outer*)copied.data)[0].f0.f0.data==b.f0.f0.data || ((Outer*)copied.data)[1].f0.tag) return 12;
+        \\ if(nov_array_data(copied)==nov_array_data(values) || nov_array_data(((Outer*)nov_array_data(copied))[0].f0.f0)==nov_array_data(b.f0.f0) || ((Outer*)nov_array_data(copied))[1].f0.tag) return 12;
         \\ a=(Outer){.tag=2}; b=(Outer){.tag=2}; values=(nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\ nov_nestedshow(((Outer*)copied.data)[0]);
+        \\ nov_nestedshow(((Outer*)nov_array_data(copied))[0]);
         \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);
         \\ if(nov_rt_heap.live_objects || nov_rt_heap.frames) return 13;
         \\ nov_gc_shutdown(&nov_rt_heap);return 0;
@@ -9527,15 +9693,15 @@ test "nestedunion source free inactive poison no allocation OOM malformed tags O
     const library = try nestedUnionTestLibrary();
     defer test_gpa.free(library);
     for ([_]struct { driver: []const u8, code: u8, message: []const u8 }{
-        .{ .driver = "int main(void){Outer a={.tag=2};a.f0.tag=99;a.f0.f0=(nov_array){(void*)1,99,99};a.f1.tag=99;Outer b=nov_nestedcopy(a);return b.tag!=2 || b.f0.tag || b.f0.f0.data || b.f1.tag;}", .code = 0, .message = "" },
-        .{ .driver = "int main(void){Outer a={0};a.f0.tag=1;a.f0.f0=(nov_array){(void*)1,99,99};Outer b=nov_nestedcopy(a);return b.f0.tag!=1 || b.f0.f0.data;}", .code = 0, .message = "" },
-        .{ .driver = "int main(void){Outer a={.tag=99};a.f0.f0=(nov_array){(void*)1,99,99};(void)nov_nestedcopy(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
-        .{ .driver = "int main(void){Outer a={0};a.f0.tag=99;a.f0.f0=(nov_array){(void*)1,99,99};(void)nov_nestedcopy(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
+        .{ .driver = "int main(void){Outer a={.tag=2};a.f0.tag=99;a.f0.f0=(nov_array){(void*)1};a.f1.tag=99;Outer b=nov_nestedcopy(a);return b.tag!=2 || b.f0.tag || nov_array_data(b.f0.f0) || b.f1.tag;}", .code = 0, .message = "" },
+        .{ .driver = "int main(void){Outer a={0};a.f0.tag=1;a.f0.f0=(nov_array){(void*)1};Outer b=nov_nestedcopy(a);return b.f0.tag!=1 || nov_array_data(b.f0.f0);}", .code = 0, .message = "" },
+        .{ .driver = "int main(void){Outer a={.tag=99};a.f0.f0=(nov_array){(void*)1};(void)nov_nestedcopy(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
+        .{ .driver = "int main(void){Outer a={0};a.f0.tag=99;a.f0.f0=(nov_array){(void*)1};(void)nov_nestedcopy(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
         .{ .driver = "int main(void){Outer a={.tag=99};nov_nestedshow(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
         .{ .driver = "int main(void){Outer a={0};a.f0.tag=99;nov_nestedshow(a);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
         .{ .driver = "int main(void){budget=2;Outer a={0};a.f0.f0=nov_array_new(1,1,&NESTED_ROW);budget=0;(void)nov_nestedcopy(a);return 0;}", .code = 1, .message = "panic: GC allocation failed\n" },
-        .{ .driver = "int main(void){Outer a={.tag=99};nov_array v={&a,1,1};(void)nov_nestedarraycopy(v);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
-        .{ .driver = "int main(void){Outer a={0};a.f0.tag=99;nov_array v={&a,1,1};(void)nov_nestedarraycopy(v);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
+        .{ .driver = "int main(void){Outer a={.tag=99};budget=2;nov_array v=nov_array_new(1,1,&NESTED_OUTER);((Outer*)nov_array_data(v))[0]=a;void **roots[]={&v.object};nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,1);budget=0;(void)nov_nestedarraycopy(v);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
+        .{ .driver = "int main(void){Outer a={0};a.f0.tag=99;budget=2;nov_array v=nov_array_new(1,1,&NESTED_OUTER);((Outer*)nov_array_data(v))[0]=a;void **roots[]={&v.object};nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,1);budget=0;(void)nov_nestedarraycopy(v);return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
     }) |case| {
         const c = try std.mem.concat(test_gpa, u8, &.{ "#include <stdlib.h>\nstatic size_t budget;\nstatic void *deny_malloc(size_t n){if(!budget)return NULL;--budget;return malloc(n);}\n#define NOV_GC_MALLOC deny_malloc\n#define NOV_GC_FREE free\n", library, "\n", case.driver });
         defer test_gpa.free(c);
@@ -9551,33 +9717,33 @@ test "array union payload source free recursive copies precise roots printing fo
         \\int main(void) {
         \\ nov_rt_heap.collect_every_allocation=1;
         \\ Payload0 a={0}, b={0}; Payload1 u={0}, v={0}; Payload2 f={0}, g={0}; Payload3 r={0}, s={0};
-        \\ void **roots[]={&a.f0.data,&b.f0.data,&u.f0.data,&v.f0.data,&f.f0.data,&g.f0.data,&r.f0.data,&s.f0.data};
+        \\ void **roots[]={&a.f0.object,&b.f0.object,&u.f0.object,&v.f0.object,&f.f0.object,&g.f0.object,&r.f0.object,&s.f0.object};
         \\ nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,8);
-        \\ if(ELEMENT0.pointer_count!=1 || ELEMENT0.pointer_offsets[0]!=offsetof(nov_array,data) || ELEMENT1.pointer_count!=2 || ELEMENT1.pointer_offsets[0]!=offsetof(Leaf,f0.owner) || ELEMENT1.pointer_offsets[1]!=offsetof(Leaf,f2.data) || ELEMENT2.pointer_count!=1 || ELEMENT2.pointer_offsets[0]!=offsetof(Closure,env) || ELEMENT3.pointer_count) return 10;
+        \\ if(ELEMENT0.pointer_count!=1 || ELEMENT0.pointer_offsets[0]!=offsetof(nov_array,object) || ELEMENT1.pointer_count!=2 || ELEMENT1.pointer_offsets[0]!=offsetof(Leaf,f0.owner) || ELEMENT1.pointer_offsets[1]!=offsetof(Leaf,f2.object) || ELEMENT2.pointer_count!=1 || ELEMENT2.pointer_offsets[0]!=offsetof(Closure,env) || ELEMENT3.pointer_count) return 10;
         \\ a.f0=nov_array_new(1,1,&ELEMENT0);
-        \\ ((nov_array*)a.f0.data)[0]=nov_array_new(1,1,&TEXT_ELEMENT);
-        \\ ((nov_string*)((nov_array*)a.f0.data)[0].data)[0]=nov_concat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
+        \\ ((nov_array*)nov_array_data(a.f0))[0]=nov_array_new(1,1,&TEXT_ELEMENT);
+        \\ ((nov_string*)nov_array_data(((nov_array*)nov_array_data(a.f0))[0]))[0]=nov_concat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
         \\ b=nov_copypayload0(a);
-        \\ if(a.f0.data==b.f0.data || ((nov_array*)a.f0.data)[0].data==((nov_array*)b.f0.data)[0].data || b.f1.data) return 11;
-        \\ ((nov_string*)((nov_array*)a.f0.data)[0].data)[0]=(nov_string){NULL,(const unsigned char*)"changed",7};
+        \\ if(nov_array_data(a.f0)==nov_array_data(b.f0) || nov_array_data(((nov_array*)nov_array_data(a.f0))[0])==nov_array_data(((nov_array*)nov_array_data(b.f0))[0]) || nov_array_data(b.f1)) return 11;
+        \\ ((nov_string*)nov_array_data(((nov_array*)nov_array_data(a.f0))[0]))[0]=(nov_string){NULL,(const unsigned char*)"changed",7};
         \\ a.f0=(nov_array){0}; nov_gc_collect(&nov_rt_heap); nov_showpayload(b);
-        \\ if(nov_readpayload(b).data!=b.f0.data) return 12;
+        \\ if(nov_array_data(nov_readpayload(b))!=nov_array_data(b.f0)) return 12;
         \\ u.f0=nov_array_new(3,3,&ELEMENT1);
-        \\ ((Leaf*)u.f0.data)[0].f0=((nov_string*)((nov_array*)b.f0.data)[0].data)[0]; ((Leaf*)u.f0.data)[1].tag=1;
-        \\ ((Leaf*)u.f0.data)[2].tag=2; ((Leaf*)u.f0.data)[2].f2=((nov_array*)b.f0.data)[0];
+        \\ ((Leaf*)nov_array_data(u.f0))[0].f0=((nov_string*)nov_array_data(((nov_array*)nov_array_data(b.f0))[0]))[0]; ((Leaf*)nov_array_data(u.f0))[1].tag=1;
+        \\ ((Leaf*)nov_array_data(u.f0))[2].tag=2; ((Leaf*)nov_array_data(u.f0))[2].f2=((nov_array*)nov_array_data(b.f0))[0];
         \\ v=nov_copypayload1(u);
-        \\ if(u.f0.data==v.f0.data || ((Leaf*)u.f0.data)[2].f2.data==((Leaf*)v.f0.data)[2].f2.data) return 18;
+        \\ if(nov_array_data(u.f0)==nov_array_data(v.f0) || nov_array_data(((Leaf*)nov_array_data(u.f0))[2].f2)==nov_array_data(((Leaf*)nov_array_data(v.f0))[2].f2)) return 18;
         \\ u.f0=(nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\ if(((Leaf*)v.f0.data)[0].f0.len!=2 || ((Leaf*)v.f0.data)[1].f0.owner) return 13;
+        \\ if(((Leaf*)nov_array_data(v.f0))[0].f0.len!=2 || ((Leaf*)nov_array_data(v.f0))[1].f0.owner) return 13;
         \\ f.f0=nov_array_new(1,1,&ELEMENT2);
-        \\ ((Closure*)f.f0.data)[0].code=nov_closure;
-        \\ ((Closure*)f.f0.data)[0].env=nov_gc_alloc_repeated(&nov_rt_heap,&ELEMENT3,1);
+        \\ ((Closure*)nov_array_data(f.f0))[0].code=nov_closure;
+        \\ ((Closure*)nov_array_data(f.f0))[0].env=nov_gc_alloc_repeated(&nov_rt_heap,&ELEMENT3,1);
         \\ g=nov_copypayload2(f);
-        \\ if(f.f0.data==g.f0.data || ((Closure*)f.f0.data)[0].env!=((Closure*)g.f0.data)[0].env) return 14;
+        \\ if(nov_array_data(f.f0)==nov_array_data(g.f0) || ((Closure*)nov_array_data(f.f0))[0].env!=((Closure*)nov_array_data(g.f0))[0].env) return 14;
         \\ f.f0=(nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\ if(((Closure*)g.f0.data)[0].code(((Closure*)g.f0.data)[0].env)!=7) return 15;
-        \\ r.f0=nov_array_new(1,1,&ELEMENT3); ((Range*)r.f0.data)[0]=(Range){1,4,true}; s=nov_copypayload3(r);
-        \\ if(r.f0.data==s.f0.data || ((Range*)s.f0.data)[0].end!=4) return 16;
+        \\ if(((Closure*)nov_array_data(g.f0))[0].code(((Closure*)nov_array_data(g.f0))[0].env)!=7) return 15;
+        \\ r.f0=nov_array_new(1,1,&ELEMENT3); ((Range*)nov_array_data(r.f0))[0]=(Range){1,4,true}; s=nov_copypayload3(r);
+        \\ if(nov_array_data(r.f0)==nov_array_data(s.f0) || ((Range*)nov_array_data(s.f0))[0].end!=4) return 16;
         \\ nov_gc_pop(&nov_rt_heap,&frame); nov_gc_collect(&nov_rt_heap); if(nov_rt_heap.live_objects || nov_rt_heap.frames) return 17;
         \\ nov_gc_shutdown(&nov_rt_heap); return 0;
         \\}
@@ -9628,8 +9794,8 @@ test "array union payload source free inactive copies OOM and invalid runtime ta
     const library = try arrayPayloadTestLibrary();
     defer test_gpa.free(library);
     for ([_]struct { driver: []const u8, code: u8, message: []const u8 }{
-        .{ .driver = "int main(void){Payload0 n={.tag=2}; n=nov_copypayload0(n); return n.tag!=2 || n.f0.data || n.f1.data;}", .code = 0, .message = "" },
-        .{ .driver = "int main(void){budget=2;Payload0 n={0};void **roots[]={&n.f0.data};nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,1);n.f0=nov_array_new(1,1,&ELEMENT0);((nov_array*)n.f0.data)[0]=nov_array_new(1,1,&TEXT_ELEMENT);budget=1;nov_rt_heap.collect_every_allocation=1;(void)nov_copypayload0(n);return 0;}", .code = 1, .message = "panic: GC allocation failed\n" },
+        .{ .driver = "int main(void){Payload0 n={.tag=2}; n=nov_copypayload0(n); return n.tag!=2 || nov_array_data(n.f0) || nov_array_data(n.f1);}", .code = 0, .message = "" },
+        .{ .driver = "int main(void){budget=4;Payload0 n={0};void **roots[]={&n.f0.object};nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,1);n.f0=nov_array_new(1,1,&ELEMENT0);((nov_array*)nov_array_data(n.f0))[0]=nov_array_new(1,1,&TEXT_ELEMENT);budget=1;nov_rt_heap.collect_every_allocation=1;(void)nov_copypayload0(n);return 0;}", .code = 1, .message = "panic: GC allocation failed\n" },
         .{ .driver = "int main(void){Payload0 n={.tag=2}; (void)nov_readpayload(n); return 0;}", .code = 1, .message = "panic: inactive union payload\n" },
         .{ .driver = "int main(void){Payload0 n={.tag=99}; nov_showpayload(n); return 0;}", .code = 1, .message = "panic: invalid union tag\n" },
     }) |case| {
@@ -10536,14 +10702,14 @@ test "len builtin readonly wrappers are source free and allocation free under fo
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, row = {0};
-        \\    void **roots[] = {&input.data, &row.data};
+        \\    void **roots[] = {&input.object, &row.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
-        \\    static const size_t offsets[] = {offsetof(nov_array, data)};
+        \\    static const size_t offsets[] = {offsetof(nov_array, object)};
         \\    static const nov_gc_descriptor parent = {sizeof(nov_array), _Alignof(nov_array), 1, offsets};
         \\    static const nov_gc_descriptor element = {sizeof(intptr_t), _Alignof(intptr_t), 0, NULL};
         \\    input = nov_array_new(1, 1, &parent);
         \\    row = nov_array_new(2, 2, &element);
-        \\    ((nov_array *)input.data)[0] = row;
+        \\    ((nov_array *)nov_array_data(input))[0] = row;
         \\    blocked = 1;
         \\    if (nov_group(input) != 1 || nov_cast(input) != 1) return 1;
         \\    if (nov_choose(input, true) != 1 || nov_choose(input, false) != 1) return 2;
@@ -11435,9 +11601,9 @@ test "readonly membership snapshots keep recursively independent backing" {
             var checks = std.Io.Writer.Allocating.init(test_gpa);
             defer checks.deinit();
             try checks.writer.writeAll(operation.written());
-            try checks.writer.print("    assert(v{d}.data != v{d}.data);\n", .{ i, source });
+            try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n", .{ i, source });
             for (sema.ir.getType(ty.array.child).?.record.fields, 0..) |_, field|
-                try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[0].f{d}.data != ((nov_record_{d} *)v{d}.data)[0].f{d}.data);\n", .{ @backingInt(ty.array.child), i, field, @backingInt(ty.array.child), source, field });
+                try checks.writer.print("    assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[0].f{d}) != nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[0].f{d}));\n", .{ @backingInt(ty.array.child), i, field, @backingInt(ty.array.child), source, field });
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, library, operation.written()));
             const replaced = try std.mem.replaceOwned(u8, test_gpa, library, operation.written(), checks.written());
             test_gpa.free(library);
@@ -11675,33 +11841,33 @@ test "string split actual stdlib source free owner identity copies forced GC O0 
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_string text = {0}; nov_array fields = {0}, copy = {0}, absent = {0}, oversized = {0}, unchanged = {0};
-        \\    void **roots[] = {&text.owner, &fields.data, &copy.data, &absent.data, &oversized.data, &unchanged.data};
+        \\    void **roots[] = {&text.owner, &fields.object, &copy.object, &absent.object, &oversized.object, &unchanged.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 6);
         \\    text = nov_make();
         \\    fields = nov_cut(text); unchanged = nov_unchanged(text);
-        \\    if (!text.owner || fields.len != 5 || unchanged.len != 1) return 1;
-        \\    nov_string whole = ((nov_string *)unchanged.data)[0];
+        \\    if (!text.owner || nov_array_len(fields) != 5 || nov_array_len(unchanged) != 1) return 1;
+        \\    nov_string whole = ((nov_string *)nov_array_data(unchanged))[0];
         \\    if (whole.owner != text.owner || whole.data != text.data || whole.len != text.len) return 10;
-        \\    nov_string *items = fields.data;
+        \\    nov_string *items = nov_array_data(fields);
         \\    const uintptr_t offsets[] = {7, 9, 17, 23, 25}, lengths[] = {0, 6, 4, 0, 0};
         \\    for (uintptr_t i = 0; i < 5; ++i) {
         \\        if (items[i].owner != text.owner || items[i].data != text.data + offsets[i] || items[i].len != lengths[i]) return 2;
         \\    }
         \\    absent = nov_absent(items[1]); oversized = nov_oversized(items[1]);
-        \\    if (absent.len != 1 || oversized.len != 1) return 3;
-        \\    nov_string a = ((nov_string *)absent.data)[0], b = ((nov_string *)oversized.data)[0];
+        \\    if (nov_array_len(absent) != 1 || nov_array_len(oversized) != 1) return 3;
+        \\    nov_string a = ((nov_string *)nov_array_data(absent))[0], b = ((nov_string *)nov_array_data(oversized))[0];
         \\    if (a.owner != text.owner || a.data != items[1].data || a.len != 6 || b.owner != a.owner || b.data != a.data || b.len != a.len) return 4;
         \\    copy = nov_copy(fields);
-        \\    if (copy.data == fields.data || copy.len != fields.len) return 5;
+        \\    if (nov_array_data(copy) == nov_array_data(fields) || nov_array_len(copy) != nov_array_len(fields)) return 5;
         \\    for (uintptr_t i = 0; i < 5; ++i) {
-        \\        nov_string c = ((nov_string *)copy.data)[i];
+        \\        nov_string c = ((nov_string *)nov_array_data(copy))[i];
         \\        if (c.owner != items[i].owner || c.data != items[i].data || c.len != items[i].len) return 6;
         \\    }
-        \\    ((nov_string *)copy.data)[1] = (nov_string){0};
+        \\    ((nov_string *)nov_array_data(copy))[1] = (nov_string){0};
         \\    if (items[1].len != 6) return 7;
         \\    text = (nov_string){0}; copy = absent = oversized = unchanged = (nov_array){0};
         \\    nov_gc_collect(&nov_rt_heap);
-        \\    items = fields.data;
+        \\    items = nov_array_data(fields);
         \\    if (items[1].data[0] != 0xc3 || items[1].data[2] != 0xf0 || items[2].data[0] != 0 || items[2].data[2] != 0xcc) return 8;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 9;
@@ -11837,15 +12003,15 @@ test "fn operator helpers actual stdlib source free nested concat independent co
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    input = nov_make(); result = nov_concat(input, input);
-        \\    nov_array *a = input.data, *b = result.data;
-        \\    if (result.len != 4 || a == b || a[0].data == b[0].data || b[0].data == b[2].data) return 1;
-        \\    ((intptr_t *)a[0].data)[0] = 9; ((intptr_t *)b[1].data)[0] = 8;
-        \\    if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)b[2].data)[0] != 1 || ((intptr_t *)b[3].data)[0] != 2 || ((intptr_t *)a[1].data)[0] != 2) return 2;
-        \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap); b = result.data;
-        \\    if (((intptr_t *)b[1].data)[0] != 8 || ((intptr_t *)b[3].data)[0] != 2) return 3;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(result);
+        \\    if (nov_array_len(result) != 4 || a == b || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(b[0]) == nov_array_data(b[2])) return 1;
+        \\    ((intptr_t *)nov_array_data(a[0]))[0] = 9; ((intptr_t *)nov_array_data(b[1]))[0] = 8;
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[2]))[0] != 1 || ((intptr_t *)nov_array_data(b[3]))[0] != 2 || ((intptr_t *)nov_array_data(a[1]))[0] != 2) return 2;
+        \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap); b = nov_array_data(result);
+        \\    if (((intptr_t *)nov_array_data(b[1]))[0] != 8 || ((intptr_t *)nov_array_data(b[3]))[0] != 2) return 3;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 4;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -11853,7 +12019,7 @@ test "fn operator helpers actual stdlib source free nested concat independent co
     , false);
     try runApprovedHelperHarness(library,
         \\int main(void) {
-        \\    nov_array input = {0}; void **roots[] = {&input.data};
+        \\    nov_array input = {0}; void **roots[] = {&input.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1; (void)nov_concat(input, input); return 0;
         \\}
@@ -11891,15 +12057,15 @@ test "fn apply actual stdlib source free managed result independent copies force
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, first = {0}, second = {0};
-        \\    void **roots[] = {&input.data, &first.data, &second.data};
+        \\    void **roots[] = {&input.object, &first.object, &second.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);
         \\    input = nov_make(); first = nov_copy(input); second = nov_copy(input);
-        \\    nov_array *a = input.data, *b = first.data, *c = second.data;
-        \\    if (first.len != 2 || second.len != 2 || a == b || b == c || a[0].data == b[0].data || b[0].data == c[0].data) return 1;
-        \\    ((intptr_t *)a[0].data)[0] = 9; ((intptr_t *)b[1].data)[0] = 8;
-        \\    if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)c[0].data)[0] != 1 || ((intptr_t *)c[1].data)[0] != 2 || ((intptr_t *)a[1].data)[0] != 2) return 2;
-        \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap); b = first.data; c = second.data;
-        \\    if (((intptr_t *)b[1].data)[0] != 8 || ((intptr_t *)c[1].data)[0] != 2) return 3;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(first), *c = nov_array_data(second);
+        \\    if (nov_array_len(first) != 2 || nov_array_len(second) != 2 || a == b || b == c || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(b[0]) == nov_array_data(c[0])) return 1;
+        \\    ((intptr_t *)nov_array_data(a[0]))[0] = 9; ((intptr_t *)nov_array_data(b[1]))[0] = 8;
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(c[0]))[0] != 1 || ((intptr_t *)nov_array_data(c[1]))[0] != 2 || ((intptr_t *)nov_array_data(a[1]))[0] != 2) return 2;
+        \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap); b = nov_array_data(first); c = nov_array_data(second);
+        \\    if (((intptr_t *)nov_array_data(b[1]))[0] != 8 || ((intptr_t *)nov_array_data(c[1]))[0] != 2) return 3;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 4;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -11907,7 +12073,7 @@ test "fn apply actual stdlib source free managed result independent copies force
     , false);
     try runApprovedHelperHarness(library,
         \\int main(void) {
-        \\    nov_array input = {0}; void **roots[] = {&input.data};
+        \\    nov_array input = {0}; void **roots[] = {&input.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1; (void)nov_copy(input); return 0;
         \\}
@@ -12127,21 +12293,21 @@ test "default take actual stdlib source free fresh backing precise roots forced 
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array first = {0}, second = {0}, input = {0}, taken = {0}, options = {0};
-        \\    void **roots[] = {&first.data, &second.data, &input.data, &taken.data, &options.data};
+        \\    void **roots[] = {&first.object, &second.object, &input.object, &taken.object, &options.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 5);
         \\    first = nov_declared(); second = nov_declared(); input = nov_make();
         \\    taken = nov_takeRows(input); options = nov_takeOption(input);
-        \\    if (first.len != 2 || second.len != 2 || taken.len != 2 || options.len != 2) return 1;
-        \\    nov_array *a = first.data, *b = second.data, *src = input.data, *old = taken.data;
-        \\    nov_array *pair = options.data, *saved = pair[0].data, *snapshot = pair[1].data;
-        \\    if (a == b || a[0].data == b[0].data || a[1].data == b[1].data) return 2;
-        \\    if (src == old || src[0].data == old[0].data || src[1].data == old[1].data) return 3;
-        \\    if (saved == snapshot || saved == src || saved[0].data == snapshot[0].data || saved[0].data == src[0].data) return 4;
-        \\    ((intptr_t *)a[0].data)[0] = 8; ((intptr_t *)old[0].data)[0] = 9; ((intptr_t *)saved[1].data)[0] = 10;
-        \\    if (((intptr_t *)b[0].data)[0] != 3 || ((intptr_t *)src[0].data)[0] != 1 || ((intptr_t *)snapshot[1].data)[0] != 2) return 5;
+        \\    if (nov_array_len(first) != 2 || nov_array_len(second) != 2 || nov_array_len(taken) != 2 || nov_array_len(options) != 2) return 1;
+        \\    nov_array *a = nov_array_data(first), *b = nov_array_data(second), *src = nov_array_data(input), *old = nov_array_data(taken);
+        \\    nov_array *pair = nov_array_data(options), *saved = nov_array_data(pair[0]), *snapshot = nov_array_data(pair[1]);
+        \\    if (a == b || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(a[1]) == nov_array_data(b[1])) return 2;
+        \\    if (src == old || nov_array_data(src[0]) == nov_array_data(old[0]) || nov_array_data(src[1]) == nov_array_data(old[1])) return 3;
+        \\    if (saved == snapshot || saved == src || nov_array_data(saved[0]) == nov_array_data(snapshot[0]) || nov_array_data(saved[0]) == nov_array_data(src[0])) return 4;
+        \\    ((intptr_t *)nov_array_data(a[0]))[0] = 8; ((intptr_t *)nov_array_data(old[0]))[0] = 9; ((intptr_t *)nov_array_data(saved[1]))[0] = 10;
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 3 || ((intptr_t *)nov_array_data(src[0]))[0] != 1 || ((intptr_t *)nov_array_data(snapshot[1]))[0] != 2) return 5;
         \\    input = (nov_array){0}; first = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    old = taken.data; pair = options.data; saved = pair[0].data; snapshot = pair[1].data;
-        \\    if (((intptr_t *)old[0].data)[0] != 9 || ((intptr_t *)saved[1].data)[0] != 10 || ((intptr_t *)snapshot[1].data)[0] != 2) return 6;
+        \\    old = nov_array_data(taken); pair = nov_array_data(options); saved = nov_array_data(pair[0]); snapshot = nov_array_data(pair[1]);
+        \\    if (((intptr_t *)nov_array_data(old[0]))[0] != 9 || ((intptr_t *)nov_array_data(saved[1]))[0] != 10 || ((intptr_t *)nov_array_data(snapshot[1]))[0] != 2) return 6;
         \\    fail_allocations = 1; nov_empty();
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 7;
@@ -12234,21 +12400,21 @@ test "mem replace actual stdlib source free independent backing forced GC O0 O3 
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, replacement = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &replacement.data, &result.data};
+        \\    void **roots[] = {&input.object, &replacement.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);
         \\    input = nov_make(); replacement = nov_make();
         \\    result = nov_replaceRows(input, replacement);
-        \\    if (result.len != 2) return 1;
-        \\    nov_array *pair = result.data;
-        \\    nov_array *old = pair[0].data, *current = pair[1].data;
-        \\    nov_array *source = input.data, *next = replacement.data;
+        \\    if (nov_array_len(result) != 2) return 1;
+        \\    nov_array *pair = nov_array_data(result);
+        \\    nov_array *old = nov_array_data(pair[0]), *current = nov_array_data(pair[1]);
+        \\    nov_array *source = nov_array_data(input), *next = nov_array_data(replacement);
         \\    if (old == current || old == source || current == next) return 2;
-        \\    if (old[0].data == current[0].data || old[0].data == source[0].data || current[0].data == next[0].data) return 3;
-        \\    ((intptr_t *)old[0].data)[0] = 8; ((intptr_t *)current[1].data)[0] = 9;
-        \\    if (((intptr_t *)source[0].data)[0] != 1 || ((intptr_t *)next[1].data)[0] != 2) return 4;
+        \\    if (nov_array_data(old[0]) == nov_array_data(current[0]) || nov_array_data(old[0]) == nov_array_data(source[0]) || nov_array_data(current[0]) == nov_array_data(next[0])) return 3;
+        \\    ((intptr_t *)nov_array_data(old[0]))[0] = 8; ((intptr_t *)nov_array_data(current[1]))[0] = 9;
+        \\    if (((intptr_t *)nov_array_data(source[0]))[0] != 1 || ((intptr_t *)nov_array_data(next[1]))[0] != 2) return 4;
         \\    input = (nov_array){0}; replacement = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    pair = result.data; old = pair[0].data; current = pair[1].data;
-        \\    if (((intptr_t *)old[0].data)[0] != 8 || ((intptr_t *)current[1].data)[0] != 9) return 5;
+        \\    pair = nov_array_data(result); old = nov_array_data(pair[0]); current = nov_array_data(pair[1]);
+        \\    if (((intptr_t *)nov_array_data(old[0]))[0] != 8 || ((intptr_t *)nov_array_data(current[1]))[0] != 9) return 5;
         \\    fail_allocations = 1;
         \\    if (nov_scalar() != 7) return 6;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -12259,7 +12425,7 @@ test "mem replace actual stdlib source free independent backing forced GC O0 O3 
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array input = {0}, replacement = {0};
-        \\    void **roots[] = {&input.data, &replacement.data};
+        \\    void **roots[] = {&input.object, &replacement.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    input = nov_make(); replacement = nov_make(); fail_allocations = 1;
         \\    (void)nov_replaceRows(input, replacement); return 0;
@@ -12368,17 +12534,17 @@ test "math clamp actual stdlib source free bounds first snapshots independent st
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_main();
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    for (intptr_t key = 0; key <= 4; ++key) {
         \\        input = nov_make(); result = nov_choose(input, key);
-        \\        nov_array *a = input.data, *b = result.data;
-        \\        if (result.len != 2 || a == b || a[0].data == b[0].data || a[1].data == b[1].data) return 1;
-        \\        ((intptr_t *)a[0].data)[0] = 9;
-        \\        if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)b[1].data)[0] != 2) return 2;
+        \\        nov_array *a = nov_array_data(input), *b = nov_array_data(result);
+        \\        if (nov_array_len(result) != 2 || a == b || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(a[1]) == nov_array_data(b[1])) return 1;
+        \\        ((intptr_t *)nov_array_data(a[0]))[0] = 9;
+        \\        if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[1]))[0] != 2) return 2;
         \\        input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\        b = result.data;
-        \\        if (((intptr_t *)b[0].data)[0] != 1) return 3;
+        \\        b = nov_array_data(result);
+        \\        if (((intptr_t *)nov_array_data(b[0]))[0] != 1) return 3;
         \\        result = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
         \\    }
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -12440,17 +12606,17 @@ test "array extrema actual stdlib source free snapshots independent nested stora
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_main();
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    for (int maximum = 0; maximum < 2; ++maximum) {
         \\    input = nov_make(); result = nov_choose(input, maximum != 0);
-        \\    nov_array *a = input.data, *b = result.data;
-        \\    if (result.len != 2 || a == b || a[0].data == b[0].data || a[1].data == b[1].data) return 1;
-        \\    ((intptr_t *)a[0].data)[0] = 9;
-        \\    if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)b[1].data)[0] != 2) return 2;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(result);
+        \\    if (nov_array_len(result) != 2 || a == b || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(a[1]) == nov_array_data(b[1])) return 1;
+        \\    ((intptr_t *)nov_array_data(a[0]))[0] = 9;
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[1]))[0] != 2) return 2;
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    b = result.data;
-        \\    if (((intptr_t *)b[0].data)[0] != 1) return 3;
+        \\    b = nov_array_data(result);
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1) return 3;
         \\    result = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
         \\    }
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -12624,18 +12790,18 @@ test "array flatMap actual stdlib source free recursive copies forced GC O0 O3 a
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    input = nov_make(); result = nov_duplicate(input);
-        \\    nov_array *a = input.data, *b = result.data;
-        \\    if (result.len != 4 || a == b || a[0].data == b[0].data || b[0].data == b[1].data) return 1;
-        \\    ((intptr_t *)a[0].data)[0] = 9; ((intptr_t *)b[0].data)[0] = 8;
-        \\    if (((intptr_t *)b[1].data)[0] != 1 || ((intptr_t *)b[2].data)[0] != 2 || ((intptr_t *)b[3].data)[0] != 2) return 2;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(result);
+        \\    if (nov_array_len(result) != 4 || a == b || nov_array_data(a[0]) == nov_array_data(b[0]) || nov_array_data(b[0]) == nov_array_data(b[1])) return 1;
+        \\    ((intptr_t *)nov_array_data(a[0]))[0] = 9; ((intptr_t *)nov_array_data(b[0]))[0] = 8;
+        \\    if (((intptr_t *)nov_array_data(b[1]))[0] != 1 || ((intptr_t *)nov_array_data(b[2]))[0] != 2 || ((intptr_t *)nov_array_data(b[3]))[0] != 2) return 2;
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    b = result.data;
-        \\    if (((intptr_t *)b[1].data)[0] != 1) return 3;
+        \\    b = nov_array_data(result);
+        \\    if (((intptr_t *)nov_array_data(b[1]))[0] != 1) return 3;
         \\    fail_allocations = 1;
-        \\    if (nov_duplicate((nov_array){0}).len) return 4;
+        \\    if (nov_array_len(nov_duplicate((nov_array){0}))) return 4;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 5;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -12644,7 +12810,7 @@ test "array flatMap actual stdlib source free recursive copies forced GC O0 O3 a
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array input = {0};
-        \\    void **roots[] = {&input.data};
+        \\    void **roots[] = {&input.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1;
         \\    (void)nov_duplicate(input); return 0;
@@ -12683,18 +12849,18 @@ test "array reduce actual stdlib source free recursive copies forced GC O0 O3 ru
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    input = nov_make(); result = nov_reduce(input);
-        \\    nov_array *a = input.data, *b = result.data, *rows = a[0].data;
-        \\    if (result.len != 3 || b == rows || b[0].data == rows[0].data || b[1].data == rows[1].data) return 1;
-        \\    ((intptr_t *)rows[0].data)[0] = 9;
-        \\    if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)b[2].data)[0] != 3) return 2;
-        \\    ((intptr_t *)b[1].data)[0] = 8;
-        \\    if (((intptr_t *)rows[1].data)[0] != 2) return 3;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(result), *rows = nov_array_data(a[0]);
+        \\    if (nov_array_len(result) != 3 || b == rows || nov_array_data(b[0]) == nov_array_data(rows[0]) || nov_array_data(b[1]) == nov_array_data(rows[1])) return 1;
+        \\    ((intptr_t *)nov_array_data(rows[0]))[0] = 9;
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[2]))[0] != 3) return 2;
+        \\    ((intptr_t *)nov_array_data(b[1]))[0] = 8;
+        \\    if (((intptr_t *)nov_array_data(rows[1]))[0] != 2) return 3;
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    b = result.data;
-        \\    if (((intptr_t *)b[0].data)[0] != 1 || ((intptr_t *)b[1].data)[0] != 8) return 4;
+        \\    b = nov_array_data(result);
+        \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[1]))[0] != 8) return 4;
         \\    fail_allocations = 1;
         \\    if (!nov_empty()) return 5;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -12705,7 +12871,7 @@ test "array reduce actual stdlib source free recursive copies forced GC O0 O3 ru
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array input = {0};
-        \\    void **roots[] = {&input.data}; nov_gc_roots frame = {0};
+        \\    void **roots[] = {&input.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1;
         \\    (void)nov_reduce(input); return 0;
@@ -12870,14 +13036,14 @@ test "array count and array findLastIndex actual stdlib source free recursive ca
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0};
-        \\    void **roots[] = {&input.data}; nov_gc_roots frame = {0};
+        \\    void **roots[] = {&input.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make();
         \\    if (nov_countRows(input) != 2 || calls != 2) return 1;
         \\    if (nov_findRows(input) != 1 || calls != 3) return 2;
-        \\    nov_array *a = input.data, *first = a[0].data, *last = a[1].data;
-        \\    if (((intptr_t *)first[0].data)[0] != 1 || ((intptr_t *)first[1].data)[0] != 2) return 3;
-        \\    if (((intptr_t *)last[0].data)[0] != 3 || ((intptr_t *)last[1].data)[0] != 4) return 4;
+        \\    nov_array *a = nov_array_data(input), *first = nov_array_data(a[0]), *last = nov_array_data(a[1]);
+        \\    if (((intptr_t *)nov_array_data(first[0]))[0] != 1 || ((intptr_t *)nov_array_data(first[1]))[0] != 2) return 3;
+        \\    if (((intptr_t *)nov_array_data(last[0]))[0] != 3 || ((intptr_t *)nov_array_data(last[1]))[0] != 4) return 4;
         \\    fail_allocations = 1;
         \\    if (!nov_empty() || calls != 3) return 5;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -12891,7 +13057,7 @@ test "array count and array findLastIndex actual stdlib source free recursive ca
     for ([_][]const u8{ "countRows", "findRows" }) |name| {
         const harness = try std.fmt.allocPrint(
             test_gpa,
-            "{s}\nint main(void) {{ nov_array input = {{0}}; void **roots[] = {{&input.data}}; nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 1); nov_rt_heap.collect_every_allocation = 1; input = nov_make(); fail_allocations = 1; (void)nov_{s}(input); return 0; }}\n",
+            "{s}\nint main(void) {{ nov_array input = {{0}}; void **roots[] = {{&input.object}}; nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 1); nov_rt_heap.collect_every_allocation = 1; input = nov_make(); fail_allocations = 1; (void)nov_{s}(input); return 0; }}\n",
             .{ mutate, name },
         );
         defer test_gpa.free(harness);
@@ -12933,18 +13099,18 @@ test "array reverse actual stdlib source free recursive copies forced GC O0 O3 a
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, result = {0};
-        \\    void **roots[] = {&input.data, &result.data};
+        \\    void **roots[] = {&input.object, &result.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    input = nov_make(); result = nov_reverse(input);
-        \\    nov_array *a = input.data, *b = result.data;
-        \\    if (result.len != 2 || a == b || a[0].data == b[1].data || a[1].data == b[0].data) return 1;
-        \\    ((int64_t *)a[0].data)[0] = 9;
-        \\    if (((int64_t *)b[1].data)[0] != 1 || ((int64_t *)b[0].data)[0] != 2) return 2;
+        \\    nov_array *a = nov_array_data(input), *b = nov_array_data(result);
+        \\    if (nov_array_len(result) != 2 || a == b || nov_array_data(a[0]) == nov_array_data(b[1]) || nov_array_data(a[1]) == nov_array_data(b[0])) return 1;
+        \\    ((int64_t *)nov_array_data(a[0]))[0] = 9;
+        \\    if (((int64_t *)nov_array_data(b[1]))[0] != 1 || ((int64_t *)nov_array_data(b[0]))[0] != 2) return 2;
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    b = result.data;
-        \\    if (((int64_t *)b[1].data)[0] != 1) return 3;
+        \\    b = nov_array_data(result);
+        \\    if (((int64_t *)nov_array_data(b[1]))[0] != 1) return 3;
         \\    fail_allocations = 1;
-        \\    if (nov_reverse((nov_array){0}).len) return 4;
+        \\    if (nov_array_len(nov_reverse((nov_array){0}))) return 4;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 5;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -12953,7 +13119,7 @@ test "array reverse actual stdlib source free recursive copies forced GC O0 O3 a
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array input = {0};
-        \\    void **roots[] = {&input.data};
+        \\    void **roots[] = {&input.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1;
         \\    (void)nov_reverse(input); return 0;
@@ -13098,15 +13264,15 @@ test "string transform actual stdlib source free retained Unicode NUL subviews f
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array results = {0}; nov_string churn = {0}, repeated = {0};
-        \\    void **roots[] = {&results.data, &churn.owner, &repeated.owner};
+        \\    void **roots[] = {&results.object, &churn.owner, &repeated.owner};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);
         \\    results = nov_retained();
         \\    for (int i = 0; i < 32; ++i) churn = nov_make();
         \\    churn = (nov_string){0}; nov_gc_collect(&nov_rt_heap);
-        \\    nov_string *items = results.data;
+        \\    nov_string *items = nov_array_data(results);
         \\    static const unsigned char original[] = {0xc3,0xa9,0xf0,0x9f,0x98,0x80,0,'e',0xcc,0x81};
         \\    static const unsigned char replaced[] = {0xc3,0xa9,'e',0xcc,0x81,0,'e',0xcc,0x81};
-        \\    if (results.len != 3 || items[0].len != sizeof original || memcmp(items[0].data, original, sizeof original)) return 1;
+        \\    if (nov_array_len(results) != 3 || items[0].len != sizeof original || memcmp(items[0].data, original, sizeof original)) return 1;
         \\    if (items[1].len != sizeof replaced || memcmp(items[1].data, replaced, sizeof replaced)) return 2;
         \\    if (items[2].len != 2*sizeof original || memcmp(items[2].data, original, sizeof original) || memcmp(items[2].data+sizeof original, original, sizeof original)) return 3;
         \\    repeated = items[2]; results = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
@@ -13190,17 +13356,17 @@ test "string byte copies actual stdlib source free retained owners subviews forc
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array bytes = {0}, second = {0}; nov_string text = {0}, snapshot = {0};
-        \\    void **roots[] = {&bytes.data, &second.data, &text.owner, &snapshot.owner};
+        \\    void **roots[] = {&bytes.object, &second.object, &text.owner, &snapshot.owner};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 4);
         \\    static const unsigned char expected[] = {0xc3,0xa9,0xf0,0x9f,0x98,0x80,0};
         \\    bytes = nov_retainedBytes(); text = nov_retainedText();
         \\    nov_gc_collect(&nov_rt_heap);
-        \\    if (bytes.len != sizeof expected || memcmp(bytes.data, expected, sizeof expected)) return 1;
+        \\    if (nov_array_len(bytes) != sizeof expected || memcmp(nov_array_data(bytes), expected, sizeof expected)) return 1;
         \\    if (text.len != 21 || memcmp(text.data + 7, expected, sizeof expected)) return 2;
         \\    snapshot = nov_decode(bytes); second = nov_encode(snapshot);
         \\    if (snapshot.len != sizeof expected || memcmp(snapshot.data, expected, sizeof expected)) return 3;
-        \\    if (snapshot.owner == bytes.data || second.data == bytes.data || second.data == snapshot.owner) return 4;
-        \\    ((unsigned char *)bytes.data)[0] = 0xff; ((unsigned char *)second.data)[0] = 'X';
+        \\    if (snapshot.owner == nov_array_data(bytes) || nov_array_data(second) == nov_array_data(bytes) || nov_array_data(second) == snapshot.owner) return 4;
+        \\    ((unsigned char *)nov_array_data(bytes))[0] = 0xff; ((unsigned char *)nov_array_data(second))[0] = 'X';
         \\    if (nov_accepts(bytes) || memcmp(snapshot.data, expected, sizeof expected)) return 5;
         \\    nov_string rejected = nov_decode(bytes);
         \\    if (rejected.len != 8 || memcmp(rejected.data, "rejected", 8)) return 9;
@@ -13208,7 +13374,7 @@ test "string byte copies actual stdlib source free retained owners subviews forc
         \\    if (memcmp(snapshot.data, expected, sizeof expected)) return 6;
         \\    for (int i = 0; i < 32; ++i) { bytes = nov_encode(snapshot); text = nov_decode(bytes); }
         \\    fail_allocations = 1;
-        \\    if (nov_encode((nov_string){0}).len || nov_decode((nov_array){0}).len || !nov_accepts((nov_array){0})) return 7;
+        \\    if (nov_array_len(nov_encode((nov_string){0})) || nov_decode((nov_array){0}).len || !nov_accepts((nov_array){0})) return 7;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 8;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -13293,14 +13459,14 @@ test "string byte copies actual stdlib differential UTF8 byte boundaries recover
         \\}
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
-        \\    nov_array bytes = {0}; void **roots[] = {&bytes.data};
+        \\    nov_array bytes = {0}; void **roots[] = {&bytes.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    bytes = nov_encode((nov_string){NULL,(const unsigned char *)"abcdef",6});
         \\    static const unsigned lengths[] = {1,2,3,4,3,4,3,3,4,4,4,4,5,6};
         \\    for (unsigned family = 0; family < 14; ++family) {
-        \\        bytes.len = lengths[family];
+        \\        nov_shared_array_header_of(bytes)->len = lengths[family];
         \\        for (unsigned n = 0; n < 65536; ++n) {
-        \\            unsigned char *data = (unsigned char *)bytes.data;
+        \\            unsigned char *data = (unsigned char *)nov_array_data(bytes);
         \\            const unsigned char a = (unsigned char)(n >> 8), b = (unsigned char)n;
         \\            switch (family) {
         \\                case 6: case 7: data[0]=family==6?0xe1:0xed; data[1]=a; data[2]=b; break;
@@ -13341,13 +13507,16 @@ test "approved helpers join actual stdlib source free managed subviews UTF8 NUL 
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_string text = {0}, separator = {0}, result = {0};
         \\    nov_array parts = {0};
-        \\    void **roots[] = {&text.owner, &separator.owner, &result.owner, &parts.data};
+        \\    void **roots[] = {&text.owner, &separator.owner, &result.owner, &parts.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 4);
         \\    text = nov_make(); separator = nov_separator(); parts = nov_inputs(text);
         \\    nov_string sep = {separator.owner, separator.data + 1, 4};
         \\    result = nov_join((nov_array){0}, sep);
         \\    if (result.len) return 1;
-        \\    result = nov_join((nov_array){.data = parts.data, .len = 1, .cap = parts.cap}, (nov_string){0});
+        \\    nov_array one = nov_array_new(1,1,&(nov_gc_descriptor){sizeof(nov_string),_Alignof(nov_string),1,(const size_t[]){offsetof(nov_string,owner)}});
+        \\    ((nov_string*)nov_array_data(one))[0]=((nov_string*)nov_array_data(parts))[0];
+        \\    void **one_roots[]={&one.object};nov_gc_roots one_frame={0};nov_gc_push(&nov_rt_heap,&one_frame,one_roots,1);
+        \\    result = nov_join(one, (nov_string){0});nov_gc_pop(&nov_rt_heap,&one_frame);
         \\    if (result.len != 7 || memcmp(result.data, text.data + 7, 7)) return 2;
         \\    result = nov_join(parts, (nov_string){0});
         \\    if (result.len != 8 || memcmp(result.data, text.data + 7, 7) || result.data[7] != 0) return 6;
@@ -13370,7 +13539,7 @@ test "approved helpers join actual stdlib source free runtime OOM O0 O3" {
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array parts = nov_inputs(nov_make());
-        \\    void **roots[] = {&parts.data}; nov_gc_roots frame = {0};
+        \\    void **roots[] = {&parts.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    fail_allocations = 1;
         \\    if (nov_join((nov_array){0}, (nov_string){0}).len) return 2;
@@ -13445,29 +13614,29 @@ test "array sort actual stdlib source free nested records arrays stable allocati
         \\int main(void) {{
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = {{0}}, sorted = {{0}}, nested = {{0}}, result = {{0}};
-        \\    void **roots[] = {{&source.data, &sorted.data, &nested.data, &result.data}};
+        \\    void **roots[] = {{&source.object, &sorted.object, &nested.object, &result.object}};
         \\    nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 4);
         \\    source = nov_make(); sorted = nov_sort(source);
-        \\    if (source.len != 4 || sorted.len != 4 || source.data == sorted.data) return 1;
-        \\    test_row *s = source.data, *r = sorted.data;
+        \\    if (nov_array_len(source) != 4 || nov_array_len(sorted) != 4 || nov_array_data(source) == nov_array_data(sorted)) return 1;
+        \\    test_row *s = nov_array_data(source), *r = nov_array_data(sorted);
         \\    const uintptr_t order[] = {{1, 3, 0, 2}};
         \\    for (uintptr_t i = 0; i < 4; ++i) {{
         \\        test_row *original = &s[order[i]];
         \\        if (s[i].f1.data[0] != (unsigned char)('a' + i)) return 2;
         \\        if (r[i].f0 != (i < 2 ? 1 : 2) || r[i].f1.data[0] != original->f1.data[0]) return 3;
-        \\        if (!r[i].f1.owner || r[i].f1.owner != original->f1.owner || r[i].f2.data == original->f2.data) return 4;
-        \\        nov_array a = ((nov_array *)original->f2.data)[0], b = ((nov_array *)r[i].f2.data)[0];
-        \\        if (a.data == b.data || ((intptr_t *)a.data)[0] != ((intptr_t *)b.data)[0]) return 5;
-        \\        ((intptr_t *)b.data)[0] = 99;
-        \\        if (((intptr_t *)a.data)[0] == 99) return 6;
+        \\        if (!r[i].f1.owner || r[i].f1.owner != original->f1.owner || nov_array_data(r[i].f2) == nov_array_data(original->f2)) return 4;
+        \\        nov_array a = ((nov_array *)nov_array_data(original->f2))[0], b = ((nov_array *)nov_array_data(r[i].f2))[0];
+        \\        if (nov_array_data(a) == nov_array_data(b) || ((intptr_t *)nov_array_data(a))[0] != ((intptr_t *)nov_array_data(b))[0]) return 5;
+        \\        ((intptr_t *)nov_array_data(b))[0] = 99;
+        \\        if (((intptr_t *)nov_array_data(a))[0] == 99) return 6;
         \\    }}
         \\    nested = s[0].f2; result = nov_nested(nested);
-        \\    if (nested.data == result.data || ((nov_array *)nested.data)[0].data == ((nov_array *)result.data)[0].data) return 7;
-        \\    ((intptr_t *)((nov_array *)result.data)[0].data)[0] = 88;
-        \\    if (((intptr_t *)((nov_array *)nested.data)[0].data)[0] != 20) return 8;
+        \\    if (nov_array_data(nested) == nov_array_data(result) || nov_array_data(((nov_array *)nov_array_data(nested))[0]) == nov_array_data(((nov_array *)nov_array_data(result))[0])) return 7;
+        \\    ((intptr_t *)nov_array_data(((nov_array *)nov_array_data(result))[0]))[0] = 88;
+        \\    if (((intptr_t *)nov_array_data(((nov_array *)nov_array_data(nested))[0]))[0] != 20) return 8;
         \\    source = nested = (nov_array){{0}}; nov_gc_collect(&nov_rt_heap);
-        \\    r = sorted.data;
-        \\    if (memcmp(r[0].f1.data, "b!", 2) || ((intptr_t *)((nov_array *)r[0].f2.data)[0].data)[0] != 99) return 9;
+        \\    r = nov_array_data(sorted);
+        \\    if (memcmp(r[0].f1.data, "b!", 2) || ((intptr_t *)nov_array_data(((nov_array *)nov_array_data(r[0].f2))[0]))[0] != 99) return 9;
         \\    sorted = result = (nov_array){{0}}; nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.live_objects) return 10;
         \\    nov_gc_pop(&nov_rt_heap, &frame);
@@ -13488,10 +13657,10 @@ test "array sort actual stdlib source free recursive backing runtime OOM O0 O3" 
         \\int main(void) {{
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = nov_make();
-        \\    void **roots[] = {{&source.data}}; nov_gc_roots frame = {{0}};
+        \\    void **roots[] = {{&source.object}}; nov_gc_roots frame = {{0}};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    fail_allocations = 1;
-        \\    (void)nov_nested(((test_row *)source.data)[0].f2); return 2;
+        \\    (void)nov_nested(((test_row *)nov_array_data(source))[0].f2); return 2;
         \\}}
     , .{@backingInt(row_type)});
     defer test_gpa.free(harness);
@@ -13538,34 +13707,34 @@ fn testApprovedArraySelection(operation: []const u8) !void {
         \\int main(void) {{
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = {{0}}, take = {{0}}, drop = {{0}}, selected = {{0}};
-        \\    void **roots[] = {{&source.data, &take.data, &drop.data, &selected.data}};
+        \\    void **roots[] = {{&source.object, &take.object, &drop.object, &selected.object}};
         \\    nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 4);
         \\    source = nov_make();
-        \\    if (nov_take(source, 0).len || nov_drop(source, UINTPTR_MAX).len || nov_drop(source, 2).len) return 1;
+        \\    if (nov_array_len(nov_take(source, 0)) || nov_array_len(nov_drop(source, UINTPTR_MAX)) || nov_array_len(nov_drop(source, 2))) return 1;
         \\    take = nov_take(source, UINTPTR_MAX); drop = nov_drop(source, 0);
         \\    selected = nov_{s}(source, 1);
-        \\    if (take.len != 2 || drop.len != 2 || selected.len != 1) return 2;
-        \\    if (source.data == take.data || source.data == drop.data || take.data == drop.data) return 3;
+        \\    if (nov_array_len(take) != 2 || nov_array_len(drop) != 2 || nov_array_len(selected) != 1) return 2;
+        \\    if (nov_array_data(source) == nov_array_data(take) || nov_array_data(source) == nov_array_data(drop) || nov_array_data(take) == nov_array_data(drop)) return 3;
         \\    for (uintptr_t i = 0; i < 2; ++i) {{
-        \\        nov_array s = ((nov_array *)source.data)[i], t = ((nov_array *)take.data)[i], d = ((nov_array *)drop.data)[i];
-        \\        if (s.data == t.data || s.data == d.data || t.data == d.data) return 4;
-        \\        nov_array ss = ((nov_array *)s.data)[0], tt = ((nov_array *)t.data)[0], dd = ((nov_array *)d.data)[0];
-        \\        if (ss.data == tt.data || ss.data == dd.data || tt.data == dd.data) return 5;
-        \\        ((nov_string *)ss.data)[0] = (nov_string){{0}};
-        \\        if (!((nov_string *)tt.data)[0].len || !((nov_string *)dd.data)[0].len) return 6;
-        \\        ((nov_string *)tt.data)[0] = (nov_string){{0}};
-        \\        if (!((nov_string *)dd.data)[0].len) return 7;
+        \\        nov_array s = ((nov_array *)nov_array_data(source))[i], t = ((nov_array *)nov_array_data(take))[i], d = ((nov_array *)nov_array_data(drop))[i];
+        \\        if (nov_array_data(s) == nov_array_data(t) || nov_array_data(s) == nov_array_data(d) || nov_array_data(t) == nov_array_data(d)) return 4;
+        \\        nov_array ss = ((nov_array *)nov_array_data(s))[0], tt = ((nov_array *)nov_array_data(t))[0], dd = ((nov_array *)nov_array_data(d))[0];
+        \\        if (nov_array_data(ss) == nov_array_data(tt) || nov_array_data(ss) == nov_array_data(dd) || nov_array_data(tt) == nov_array_data(dd)) return 5;
+        \\        ((nov_string *)nov_array_data(ss))[0] = (nov_string){{0}};
+        \\        if (!((nov_string *)nov_array_data(tt))[0].len || !((nov_string *)nov_array_data(dd))[0].len) return 6;
+        \\        ((nov_string *)nov_array_data(tt))[0] = (nov_string){{0}};
+        \\        if (!((nov_string *)nov_array_data(dd))[0].len) return 7;
         \\    }}
-        \\    nov_array selected_row = ((nov_array *)selected.data)[0];
+        \\    nov_array selected_row = ((nov_array *)nov_array_data(selected))[0];
         \\    for (uintptr_t i = 0; i < 2; ++i) {{
-        \\        nov_array other_row = ((nov_array *)drop.data)[i];
-        \\        if (selected.data == drop.data || selected_row.data == other_row.data || ((nov_array *)selected_row.data)[0].data == ((nov_array *)other_row.data)[0].data) return 11;
+        \\        nov_array other_row = ((nov_array *)nov_array_data(drop))[i];
+        \\        if (nov_array_data(selected) == nov_array_data(drop) || nov_array_data(selected_row) == nov_array_data(other_row) || nov_array_data(((nov_array *)nov_array_data(selected_row))[0]) == nov_array_data(((nov_array *)nov_array_data(other_row))[0])) return 11;
         \\    }}
         \\    source = take = (nov_array){{0}}; nov_gc_collect(&nov_rt_heap);
-        \\    nov_string retained = ((nov_string *)((nov_array *)((nov_array *)drop.data)[0].data)[0].data)[0];
+        \\    nov_string retained = ((nov_string *)nov_array_data(((nov_array *)nov_array_data(((nov_array *)nov_array_data(drop))[0]))[0]))[0];
         \\    static const unsigned char expected[] = {{0xc3,0xa9,0,0xf0,0x9f,0x98,0x80}};
         \\    if (!retained.owner || retained.len != sizeof expected || memcmp(retained.data, expected, sizeof expected)) return 8;
-        \\    nov_string chosen = ((nov_string *)((nov_array *)((nov_array *)selected.data)[0].data)[0].data)[0];
+        \\    nov_string chosen = ((nov_string *)nov_array_data(((nov_array *)nov_array_data(((nov_array *)nov_array_data(selected))[0]))[0]))[0];
         \\    if (chosen.len != {d} || memcmp(chosen.data, {s}, chosen.len)) return 9;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 10;
@@ -13591,7 +13760,7 @@ fn testApprovedArraySelectionOom(operation: []const u8) !void {
         \\int main(void) {{
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = nov_make();
-        \\    void **roots[] = {{&source.data}}; nov_gc_roots frame = {{0}};
+        \\    void **roots[] = {{&source.object}}; nov_gc_roots frame = {{0}};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    fail_allocations = 1;
         \\    if (nov_{s}((nov_array){{0}}, 0).len) return 2;
@@ -13629,16 +13798,16 @@ test "approved helpers findLast actual stdlib source free managed payload surviv
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array source = {0}, result = {0};
-        \\    void **roots[] = {&source.data, &result.data}; nov_gc_roots frame = {0};
+        \\    void **roots[] = {&source.object, &result.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 2);
-        \\    if (nov_choose((nov_array){0}).len) return 1;
+        \\    if (nov_array_len(nov_choose((nov_array){0}))) return 1;
         \\    source = nov_skipped();
-        \\    if (nov_choose(source).len) return 5;
+        \\    if (nov_array_len(nov_choose(source))) return 5;
         \\    source = nov_make(); result = nov_choose(source);
-        \\    if (result.len != 1 || result.data == ((nov_array *)source.data)[1].data) return 2;
-        \\    ((nov_string *)((nov_array *)source.data)[1].data)[0] = (nov_string){0};
+        \\    if (nov_array_len(result) != 1 || nov_array_data(result) == nov_array_data(((nov_array *)nov_array_data(source))[1])) return 2;
+        \\    ((nov_string *)nov_array_data(((nov_array *)nov_array_data(source))[1]))[0] = (nov_string){0};
         \\    source = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
-        \\    nov_string text = ((nov_string *)result.data)[0];
+        \\    nov_string text = ((nov_string *)nov_array_data(result))[0];
         \\    static const unsigned char expected[] = {0xc3,0xa9,0,0xf0,0x9f,0x98,0x80};
         \\    if (!text.owner || text.len != sizeof expected || memcmp(text.data, expected, sizeof expected)) return 3;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -13654,7 +13823,7 @@ test "approved helpers findLast actual stdlib source free payload copy runtime O
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_array source = nov_make();
-        \\    void **roots[] = {&source.data}; nov_gc_roots frame = {0};
+        \\    void **roots[] = {&source.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    fail_allocations = 1;
         \\    (void)nov_choose(source); return 2;
@@ -14430,7 +14599,7 @@ test "iteration source copied records passed stored captured controls and source
             // though its loop source descriptor now shares the owner backing.
             const operation = try std.fmt.allocPrint(test_gpa, "    v{d} = nov_copy_{d}(v{d});\n", .{ i, @backingInt(instruction.ty), source });
             defer test_gpa.free(operation);
-            const checks = try std.fmt.allocPrint(test_gpa, "{s}    assert(v{d}.f0.data != v{d}.f0.data);\n", .{ operation, i, source });
+            const checks = try std.fmt.allocPrint(test_gpa, "{s}    assert(nov_array_data(v{d}.f0) != nov_array_data(v{d}.f0));\n", .{ operation, i, source });
             defer test_gpa.free(checks);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, library, operation));
             const replaced = try std.mem.replaceOwned(u8, test_gpa, library, operation, checks);
@@ -15916,7 +16085,7 @@ test "array capacity and append length overflow panic before accessing backing" 
     defer test_gpa.free(library);
     for ([_][]const u8{
         "(void)nov_array_new(UINTPTR_MAX, UINTPTR_MAX, &(nov_gc_descriptor){sizeof(uint64_t), _Alignof(uint64_t), 0, NULL});",
-        "(void)nov_array_append((nov_array){NULL, UINTPTR_MAX, UINTPTR_MAX}, (nov_array){NULL, 1, 1}, &(nov_gc_descriptor){1, 1, 0, NULL});",
+        "nov_shared_array_header a={NULL,UINTPTR_MAX,UINTPTR_MAX}, b={NULL,1,1}; (void)nov_array_append((nov_array){&a}, (nov_array){&b}, &(nov_gc_descriptor){1, 1, 0, NULL});",
     }) |operation| {
         const c = try std.fmt.allocPrint(test_gpa, "{s}\nint main(void) {{{s} return 99;}}\n", .{ library, operation });
         defer test_gpa.free(c);
@@ -17012,8 +17181,8 @@ test "range printing runtime bounds nested arrays records unions interpolation f
         \\    nov_range_{d} items[] = {{{{0, 10, false}}, {{5, -5, false}}}};
         \\    nov_gc_descriptor element = {{sizeof items[0], _Alignof(nov_range_{d}), 0, NULL}};
         \\    nov_array array = nov_array_new(2, 2, &element);
-        \\    memcpy(array.data, items, sizeof items);
-        \\    void **roots[] = {{&array.data}};
+        \\    memcpy(nov_array_data(array), items, sizeof items);
+        \\    void **roots[] = {{&array.object}};
         \\    nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    nov_record_{d} record = {{bounds, array}};
         \\    nov_record_{d} choice = {{0}}; choice.f0 = record;
@@ -18534,15 +18703,15 @@ test "last use copy elimination keeps unknown C caller array parameters independ
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0}, output = {0};
-        \\    void **roots[] = {&input.data, &output.data};
+        \\    void **roots[] = {&input.object, &output.object};
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 2);
         \\    const nov_gc_descriptor element = {sizeof(intptr_t), _Alignof(intptr_t), 0, NULL};
         \\    input = nov_array_new(1, 1, &element);
-        \\    ((intptr_t *)input.data)[0] = 1;
+        \\    ((intptr_t *)nov_array_data(input))[0] = 1;
         \\    output = nov_copy(input);
-        \\    if (input.data == output.data || output.len != 1) return 1;
-        \\    ((intptr_t *)output.data)[0] = 9;
-        \\    if (((intptr_t *)input.data)[0] != 1) return 2;
+        \\    if (nov_array_data(input) == nov_array_data(output) || nov_array_len(output) != 1) return 1;
+        \\    ((intptr_t *)nov_array_data(output))[0] = 9;
+        \\    if (((intptr_t *)nov_array_data(input))[0] != 1) return 2;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 3;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -18635,21 +18804,21 @@ test "copy elision forged reused and live storage operands keep independent back
         switch (instruction.op) {
             .array_literal => |elements| {
                 try std.testing.expect(!transfers.canTake(body, elements[0], i));
-                for (elements, 0..) |value, j| try checks.writer.print("    assert(((nov_record_{d} *)v{d}.data)[{d}].f0.data != v{d}.f0.data);\n", .{ @backingInt(ty.array.child), i, j, @backingInt(value) });
+                for (elements, 0..) |value, j| try checks.writer.print("    assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[{d}].f0) != nov_array_data(v{d}.f0));\n", .{ @backingInt(ty.array.child), i, j, @backingInt(value) });
             },
             .array_set => |update| {
                 try std.testing.expect(!transfers.canTake(body, update.array, i));
                 try std.testing.expect(!transfers.canTake(body, update.value, i));
-                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    assert(((nov_record_{d} *)v{d}.data)[1].f0.data != v{d}.f0.data);\n", .{ i, @backingInt(update.array), @backingInt(ty.array.child), i, @backingInt(update.value) });
+                try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n    assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[1].f0) != nov_array_data(v{d}.f0));\n", .{ i, @backingInt(update.array), @backingInt(ty.array.child), i, @backingInt(update.value) });
             },
             .array_append => |append| {
                 try std.testing.expect(!transfers.canTake(body, append.lhs, i));
-                try checks.writer.print("    assert(v{d}.data != v{d}.data);\n    for (uintptr_t j=0; j<v{d}.len; ++j) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[j % v{d}.len].f0.data);\n", .{ i, @backingInt(append.lhs), i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), @backingInt(append.lhs), @backingInt(append.lhs) });
+                try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n    for (uintptr_t j=0; j<nov_array_len(v{d}); ++j) assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[j].f0) != nov_array_data(((nov_record_{d} *)nov_array_len(v{d})a)[j % nov_array_len(v{d})].f0));\n", .{ i, @backingInt(append.lhs), i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), @backingInt(append.lhs), @backingInt(append.lhs) });
             },
             else => continue,
         }
         checked += 1;
-        try checks.writer.print("    for (uintptr_t j=0; j<v{d}.len; ++j) for (uintptr_t k=0; k<j; ++k) assert(((nov_record_{d} *)v{d}.data)[j].f0.data != ((nov_record_{d} *)v{d}.data)[k].f0.data);\n", .{ i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), i });
+        try checks.writer.print("    for (uintptr_t j=0; j<nov_array_len(v{d}); ++j) for (uintptr_t k=0; k<j; ++k) assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[j].f0) != nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[k].f0));\n", .{ i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), i });
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
         const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
         test_gpa.free(instrumented);
@@ -18694,7 +18863,7 @@ test "copy elision forged single static use inside loop cannot consume outer bac
     var operation = std.Io.Writer.Allocating.init(test_gpa);
     defer operation.deinit();
     try writeArrayValue(&sema.ir, &operation.writer, body, transfers, body.instructions[update_index], update_index);
-    const replacement = try std.fmt.allocPrint(test_gpa, "{s}    assert(v{d}.data != v{d}.data);\n", .{ operation.written(), update_index, @backingInt(outer.?) });
+    const replacement = try std.fmt.allocPrint(test_gpa, "{s}    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n", .{ operation.written(), update_index, @backingInt(outer.?) });
     defer test_gpa.free(replacement);
     const library = try emit(test_gpa, &sema.ir, null);
     defer test_gpa.free(library);
@@ -18735,25 +18904,25 @@ fn testTransferTopologyRuntime(ir: *const Ir, take: bool, executions: usize, out
         try writeType(ir, &checks.writer, element);
         try checks.writer.writeAll(" before = ((");
         try writeType(ir, &checks.writer, element);
-        try checks.writer.print(" *)v{d}.data)[selected];\n", .{@backingInt(base)});
+        try checks.writer.print(" *)nov_array_data(v{d}))[selected];\n", .{@backingInt(base)});
         const source = if (take) body.instructions[@backingInt(base)].op.array_clone else base;
         if (take) {
             try checks.writer.writeAll("        ");
             try writeType(ir, &checks.writer, element);
             try checks.writer.writeAll(" source_before = ((");
             try writeType(ir, &checks.writer, element);
-            try checks.writer.print(" *)v{d}.data)[selected];\n", .{@backingInt(source)});
+            try checks.writer.print(" *)nov_array_data(v{d}))[selected];\n", .{@backingInt(source)});
         }
         try checks.writer.writeAll(operation.written());
-        try checks.writer.print("        assert(v{d}.data {s} v{d}.data);\n        assert(v{d}.data != v{d}.data);\n        assert(((", .{ i, if (take) "==" else "!=", @backingInt(base), i, @backingInt(source) });
+        try checks.writer.print("        assert(nov_array_data(v{d}) {s} nov_array_data(v{d}));\n        assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n        assert(((", .{ i, if (take) "==" else "!=", @backingInt(base), i, @backingInt(source) });
         try writeType(ir, &checks.writer, element);
-        try checks.writer.print(" *)v{d}.data)[selected] == {s});\n", .{ @backingInt(source), if (take) "source_before" else "before" });
+        try checks.writer.print(" *)nov_array_data(v{d}))[selected] == {s});\n", .{ @backingInt(source), if (take) "source_before" else "before" });
         if (take) {
             // The detached producer can change, but its live upstream storage
             // cannot. Its old value is still checked to make the write real.
             try checks.writer.writeAll("        assert(before != ((");
             try writeType(ir, &checks.writer, element);
-            try checks.writer.print(" *)v{d}.data)[selected]);\n", .{i});
+            try checks.writer.print(" *)nov_array_data(v{d}))[selected]);\n", .{i});
         }
         try checks.writer.writeAll("        ++test_transfer_updates;\n    }\n");
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
@@ -19369,17 +19538,17 @@ test "array fields insertion replacement and append backing pointers detach at o
     const tree = tree_id.?;
     const leaf = sema.ir.getType(tree).?.record.fields[0].ty;
     const checker = try std.fmt.allocPrint(test_gpa, "static void test_leaf_independent(nov_record_{d} a, nov_record_{d} b) {{\n" ++
-        "assert(a.f0.data != b.f0.data); assert(a.f0.len == b.f0.len);\n" ++
+        "assert(nov_array_data(a.f0) != nov_array_data(b.f0)); assert(nov_array_len(a.f0) == nov_array_len(b.f0));\n" ++
         "assert(a.f1.owner == b.f1.owner); assert(a.f1.data == b.f1.data); assert(a.f1.len == b.f1.len);\n}}\n" ++
         "static void test_tree_independent(nov_record_{d} a, nov_record_{d} b) {{\n" ++
-        "test_leaf_independent(a.f0, b.f0); assert(a.f1.data != b.f1.data); assert(a.f1.len == b.f1.len);\n" ++
-        "nov_record_{d} *x = a.f1.data, *y = b.f1.data;\n" ++
-        "for (uintptr_t i = 0; i < a.f1.len; ++i) {{\n" ++
+        "test_leaf_independent(a.f0, b.f0); assert(nov_array_data(a.f1) != nov_array_data(b.f1)); assert(nov_array_len(a.f1) == nov_array_len(b.f1));\n" ++
+        "nov_record_{d} *x = nov_array_data(a.f1), *y = nov_array_data(b.f1);\n" ++
+        "for (uintptr_t i = 0; i < nov_array_len(a.f1); ++i) {{\n" ++
         "test_leaf_independent(a.f0, x[i]); test_leaf_independent(b.f0, y[i]);\n" ++
-        "for (uintptr_t j = 0; j < b.f1.len; ++j) test_leaf_independent(x[i], y[j]);\n" ++
+        "for (uintptr_t j = 0; j < nov_array_len(b.f1); ++j) test_leaf_independent(x[i], y[j]);\n" ++
         "for (uintptr_t j = 0; j < i; ++j) {{test_leaf_independent(x[i], x[j]); test_leaf_independent(y[i], y[j]);}}\n" ++
         "}}\n}}\n" ++
-        "static void test_tree_transferred(nov_record_{d} a, nov_record_{d} b) {{ assert(a.f0.f0.data == b.f0.f0.data); assert(a.f1.data == b.f1.data); }}\nvoid nov_main(void);", .{ @backingInt(leaf), @backingInt(leaf), @backingInt(tree), @backingInt(tree), @backingInt(leaf), @backingInt(tree), @backingInt(tree) });
+        "static void test_tree_transferred(nov_record_{d} a, nov_record_{d} b) {{ assert(nov_array_data(a.f0.f0) == nov_array_data(b.f0.f0)); assert(nov_array_data(a.f1) == nov_array_data(b.f1)); }}\nvoid nov_main(void);", .{ @backingInt(leaf), @backingInt(leaf), @backingInt(tree), @backingInt(tree), @backingInt(leaf), @backingInt(tree), @backingInt(tree) });
     defer test_gpa.free(checker);
     const library = try emit(test_gpa, &sema.ir, null);
     defer test_gpa.free(library);
@@ -19410,31 +19579,31 @@ test "array fields insertion replacement and append backing pointers detach at o
             .array_literal => |elements| {
                 literals += 1;
                 for (elements, 0..) |value, index| {
-                    try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)v{d}.data)[{d}], v{d});\n", .{ if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i, index, @backingInt(value) });
+                    try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[{d}], v{d});\n", .{ if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i, index, @backingInt(value) });
                 }
             },
             .array_set => |update| {
                 replacements += 1;
-                try checks.writer.print("    assert(v{d}.data {s} v{d}.data);\n", .{ i, if (transfers.canTake(body, update.array, i)) "==" else "!=", @backingInt(update.array) });
-                try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)v{d}.data)[nov_array_index(v{d}, v{d})], v{d});\n", .{ if (transfers.canTake(body, update.value, i)) "transferred" else "independent", @backingInt(tree), i, i, @backingInt(update.index), @backingInt(update.value) });
+                try checks.writer.print("    assert(nov_array_data(v{d}) {s} nov_array_data(v{d}));\n", .{ i, if (transfers.canTake(body, update.array, i)) "==" else "!=", @backingInt(update.array) });
+                try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})], v{d});\n", .{ if (transfers.canTake(body, update.value, i)) "transferred" else "independent", @backingInt(tree), i, i, @backingInt(update.index), @backingInt(update.value) });
                 // A transferred base is the output itself after the write.
-                if (!transfers.canTake(body, update.array, i)) try checks.writer.print("    for (uintptr_t j = 0; j < v{d}.len; ++j) if (j != nov_array_index(v{d}, v{d})) test_tree_independent(((nov_record_{d} *)v{d}.data)[j], ((nov_record_{d} *)v{d}.data)[j]);\n", .{ i, i, @backingInt(update.index), @backingInt(tree), i, @backingInt(tree), @backingInt(update.array) });
+                if (!transfers.canTake(body, update.array, i)) try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) if (j != nov_array_index(v{d}, v{d})) test_tree_independent(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[j]);\n", .{ i, i, @backingInt(update.index), @backingInt(tree), i, @backingInt(tree), @backingInt(update.array) });
             },
             .array_append => |append| {
                 appends += 1;
                 // Projected storage is not a detached temporary, even though
                 // the fresh append result is. Only the literal can transfer.
                 try std.testing.expectEqual(body.instructions[@backingInt(append.rhs)].op == .array_literal, transfers.canTake(body, append.rhs, i));
-                try checks.writer.print("    assert(v{d}.data != v{d}.data && v{d}.data != v{d}.data);\n", .{ i, @backingInt(append.lhs), i, @backingInt(append.rhs) });
+                try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}) && nov_array_data(v{d}) != nov_array_data(v{d}));\n", .{ i, @backingInt(append.lhs), i, @backingInt(append.rhs) });
                 for ([_]Ir.ValueId{ append.lhs, append.rhs }, 0..) |value, side| {
-                    try checks.writer.print("    for (uintptr_t j = 0; j < v{d}.len; ++j) test_tree_{s}(((nov_record_{d} *)v{d}.data)[j + ", .{ @backingInt(value), if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i });
-                    if (side == 0) try checks.writer.writeByte('0') else try checks.writer.print("v{d}.len", .{@backingInt(append.lhs)});
-                    try checks.writer.print("], ((nov_record_{d} *)v{d}.data)[j]);\n", .{ @backingInt(tree), @backingInt(value) });
+                    try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[j + ", .{ @backingInt(value), if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i });
+                    if (side == 0) try checks.writer.writeByte('0') else try checks.writer.print("nov_array_len(v{d})", .{@backingInt(append.lhs)});
+                    try checks.writer.print("], ((nov_record_{d} *)nov_array_data(v{d}))[j]);\n", .{ @backingInt(tree), @backingInt(value) });
                 }
             },
             else => unreachable,
         }
-        try checks.writer.print("    for (uintptr_t j = 0; j < v{d}.len; ++j) for (uintptr_t k = 0; k < j; ++k) test_tree_independent(((nov_record_{d} *)v{d}.data)[j], ((nov_record_{d} *)v{d}.data)[k]);\n", .{ i, @backingInt(tree), i, @backingInt(tree), i });
+        try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) for (uintptr_t k = 0; k < j; ++k) test_tree_independent(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[k]);\n", .{ i, @backingInt(tree), i, @backingInt(tree), i });
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
         const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
         test_gpa.free(instrumented);
@@ -19467,13 +19636,13 @@ test "array fields backing pointers are recursively independent and strings shar
     const driver = try std.fmt.allocPrint(test_gpa, "#include <assert.h>\nint main(void) {{\n" ++
         "nov_rt_heap.collect_every_allocation = 1;\n" ++
         "nov_record_{d} a = nov_tree();\n" ++
-        "void **roots[] = {{ &a.f0.f0.data, &a.f0.f1.owner, &a.f1.data }};\n" ++
+        "void **roots[] = {{ &a.f0.f0.object, &a.f0.f1.owner, &a.f1.object }};\n" ++
         "nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);\n" ++
         "nov_record_{d} b = nov_identity(a);\n" ++
-        "assert(a.f0.f0.data != b.f0.f0.data); assert(a.f1.data != b.f1.data);\n" ++
+        "assert(nov_array_data(a.f0.f0) != nov_array_data(b.f0.f0)); assert(nov_array_data(a.f1) != nov_array_data(b.f1));\n" ++
         "assert(a.f0.f1.owner == b.f0.f1.owner);\n" ++
-        "nov_record_{d} *x = a.f1.data, *y = b.f1.data;\n" ++
-        "for (uintptr_t i = 0; i < a.f1.len; ++i) {{ assert(x[i].f0.data != y[i].f0.data); assert(x[i].f1.owner == y[i].f1.owner); }}\n" ++
+        "nov_record_{d} *x = nov_array_data(a.f1), *y = nov_array_data(b.f1);\n" ++
+        "for (uintptr_t i = 0; i < nov_array_len(a.f1); ++i) {{ assert(nov_array_data(x[i].f0) != nov_array_data(y[i].f0)); assert(x[i].f1.owner == y[i].f1.owner); }}\n" ++
         "nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects); nov_gc_shutdown(&nov_rt_heap); return 0; }}\n", .{ @backingInt(tree_id), @backingInt(tree_id), @backingInt(leaf_id) });
     defer test_gpa.free(driver);
     for ([_][]const u8{ "-O0", "-O3" }) |mode| {

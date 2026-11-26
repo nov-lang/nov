@@ -1,12 +1,17 @@
-/* Opt-in shared outer array objects. Include gc.h and declare nov_rt_heap before
+/* Stable outer array objects. Include gc.h and declare nov_rt_heap before
  * this header. Callers root live handles via void *base slots across allocations;
  * data pointers are borrowed and must be reacquired after extend. Element
  * descriptors describe shallow values, including every managed pointer slot. */
 #ifndef NOV_SHARED_ARRAY_H
 #define NOV_SHARED_ARRAY_H
+#ifndef NOV_GC_H
 #include "gc.h"
+#endif
 
+#ifndef NOV_ARRAY_HANDLE_DEFINED
+#define NOV_ARRAY_HANDLE_DEFINED
 typedef struct { void *object; } nov_shared_array;
+#endif
 typedef struct {
     void *backing;
     uintptr_t len, cap;

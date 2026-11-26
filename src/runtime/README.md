@@ -51,10 +51,10 @@ Empty arrays, including NULL-backed arrays, require no memory access. The elemen
 descriptor must match the backing layout; clearing does not construct defaults,
 resize storage or change append's existing allocation behavior.
 
-## Shared array object foundation (not enabled in production)
+## Stable shared array representation
 
-`shared_array.h` is a separately tested foundation for the pending migration.
-`nov_shared_array` is one word containing a managed header-base pointer; its stable
+`shared_array.h` supplies the representation now used by emitted `nov_array`
+values. `nov_shared_array` is one word containing a managed header-base pointer; its stable
 header owns a traced backing pointer, length and capacity. Every fresh array,
 including empty arrays, gets its own header. Aliases observe element changes,
 append and clear; rebinding a handle does not change other handles.
@@ -66,18 +66,18 @@ capacity and zeros removed managed pointer slots. Roots protect input headers an
 new backing across every allocation. Element pointers must be reacquired after
 extend; this runtime does not replace static borrow checking.
 
-This foundation is not the representation emitted for Nov programs yet. The
-legacy descriptor-backed runtime remains active until C emission, alias-aware
-borrowing and removal of implicit copies are migrated together.
+The physical representation is active, but ordinary Nov value boundaries still
+insert recursive copies. Source-level shared assignment/argument semantics and
+mutating append remain pending the frontend and production borrow-proof switch.
+`array.h` currently supplies the legacy copied-result operations over these handles.
 
 ## Explicit clone memo
 
 On-demand `clone.h` supplies one memo per explicit `@clone`, shared across the
 whole recursive array/struct/active-union walk. Repeated array identities reuse
 one cloned target; readonly/writable handles share memo entries when their child
-layout matches. The current descriptor-backed runtime keys entries by backing
-identity, length and element layout. Null-backed empty arrays have no observable
-identity yet; the shared-object migration must give empty arrays identity too.
+layout matches. Entries are keyed by stable header identity, not backing pointers,
+so empty arrays and aliases surviving backing replacement retain their identity.
 
 Memo entries use `NOV_GC_MALLOC` / `NOV_GC_FREE` for stable scratch addresses.
 Their source and target slots temporarily use the arbitrary-removal root registry,

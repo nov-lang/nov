@@ -98,9 +98,10 @@ and `zig build test-cli-clone` (default/debug/release, formatting, semantic chec
 C emission and rejection cases, including generic callbacks/type queries).
 This does **not** deliver shared-array runtime semantics: existing assignments,
 arguments, returns and aggregate construction still implicitly copy recursively.
-Shared objects and alias-aware borrowing remain migration work described in
-`MEMORY.md`; capability enforcement, top-level weakening and explicit clone are
-incremental delivered steps.
+Stable one-word array headers, traced backing, empty identities, getter-based
+emission and object-keyed clone memos are delivered. Ordinary implicit copying,
+copied-result append and production alias-aware borrowing still need to switch
+together as described in `MEMORY.md`; source-level shared aliasing is not enabled.
 
 Lexical shadowing selects the nearest local/parameter/loop/match binding and
 restores outer user names on scope exit, including types and import namespaces.

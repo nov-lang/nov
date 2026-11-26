@@ -20,8 +20,8 @@ and full capability/alias-safety model below still need implementation.
   parameters are readonly; `[]mut T` permits mutation independently of rebinding.
   Array element references follow the array capability, whole-handle references
   follow binding mutability. Library builders and fixtures have been migrated.
-  Runtime shared array objects are not yet implemented; ordinary transfers still
-  use their old recursive-copy semantics.
+  The emitter now represents arrays as one-word handles to stable shared headers;
+  ordinary transfers still use their old recursive-copy semantics.
 - `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
   readonly arguments, returns, `@as`, exact/pattern generics, callback invariance,
   effect-free queries, direct bindings/expressions and nested constructor fields.
@@ -44,10 +44,13 @@ and full capability/alias-safety model below still need implementation.
   `BorrowCheck.checkSharedArrays` proof uses these in both raw-loan and reference
   dataflow paths; it is not yet the production proof. Calls during live array
   loans remain conservatively rejected until call effects can be proven safe.
-- The standalone `runtime/shared_array.h` foundation implements one-word handles
-  to stable GC-managed headers, independently allocated empty identities, traced
-  backing, shared clear/extend and shallow concatenation. Forced-GC/OOM/overflow
-  tests cover its root discipline. It is not wired into production C emission yet.
+- The emitter now uses `runtime/shared_array.h`: one-word handles to stable
+  GC-managed headers, independently allocated empty identities and traced backing.
+  Roots and element layouts trace the header, not a backing pointer. Runtime clear
+  mutates the header; source-level append still uses the legacy copied-result path.
+  Explicit clone memos use object identity, including empty arrays. The standalone
+  shared extend/concat helpers are ready; ordinary assignment/argument aliasing is
+  not enabled until implicit copies and the production borrow proof switch together.
 - Ordinary runtime assignments, arguments, returns, captures, defaults and
   aggregate construction still retain existing implicit recursive copying.
   Shared array objects, removal of those copies and alias-aware borrow checking

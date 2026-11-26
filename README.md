@@ -2182,9 +2182,11 @@ infers `[]mut int`. An existing readonly source cannot become writable through
 access in an immutable binding. Element-reference mutability follows the array
 capability; a reference to the handle itself follows binding mutability.
 
-This step does **not** introduce runtime shared array objects, alias visibility,
-or alias-aware borrowing. Existing recursive-copy semantics below remain in
-force until the remaining [`MEMORY.md`](MEMORY.md) migration is implemented.
+Emitted arrays now use one-word handles to stable GC-managed headers, including
+independent empty-array identities. Ordinary value boundaries still recursively
+copy, so shared assignment/argument alias visibility and alias-aware borrowing
+are not enabled yet. The existing copy semantics below remain in force until the
+remaining [`MEMORY.md`](MEMORY.md) migration is implemented.
 
 [`tests/array-capabilities.nov`](tests/array-capabilities.nov) and
 `zig build test-cli-array-capabilities` cover formatting, semantic analysis,
@@ -4173,8 +4175,8 @@ value explicitly; cloning does not extend a borrow or duplicate exclusive access
 This is an incremental builtin step, **not** the shared-array migration:
 ordinary runtime assignment and argument passing still use existing implicit
 recursive-copy semantics. Array capability metadata, top-level writable-to-readonly
-weakening and explicit cloning do not imply shared-array objects or alias-aware
-borrowing have been delivered.
+weakening and explicit cloning do not yet enable ordinary aliasing or the
+production alias-aware borrow proof, despite the new stable-header representation.
 See [`tests/clone.nov`](tests/clone.nov) and `zig build test-cli-clone`.
 
 ### Minimum and maximum
