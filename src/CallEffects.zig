@@ -18,6 +18,14 @@ unsafe_functions: []bool,
 writers: []bool,
 flow: CallableFlow,
 arrays: ArrayFlow,
+traversals: []TraversalEffects,
+
+const TraversalEffects = struct {
+    formatting_writer: bool = false,
+    equality_writer: bool = false,
+    formatting_unsafe: bool = false,
+    equality_unsafe: bool = false,
+};
 
 const TypeEffects = struct {
     array: bool = false,
@@ -44,7 +52,10 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
     // Preserve the allocator-only error contract, including flow table overflow.
     var flow = CallableFlow.init(allocator, ir) catch return error.OutOfMemory;
     errdefer flow.deinit();
-    var self: CallEffects = .{ .allocator = allocator, .ir = ir, .types = types, .unsafe_functions = unsafe_functions, .writers = writers, .flow = flow, .arrays = undefined };
+    const traversals = try allocator.alloc(TraversalEffects, types.len);
+    errdefer allocator.free(traversals);
+    @memset(traversals, .{});
+    var self: CallEffects = .{ .allocator = allocator, .ir = ir, .types = types, .unsafe_functions = unsafe_functions, .writers = writers, .flow = flow, .arrays = undefined, .traversals = traversals };
 
     // Propagate over the finite type graph without expanding shared record DAGs.
     var changed = true;
@@ -116,6 +127,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
             }
         }
     }
+    self.solveTraversals();
     const hazards = try allocator.alloc(bool, writers.len);
     defer allocator.free(hazards);
     @memset(hazards, false);
@@ -133,8 +145,98 @@ pub fn deinit(self: *CallEffects) void {
     self.allocator.free(self.unsafe_functions);
     self.allocator.free(self.writers);
     self.arrays.deinit();
+    self.allocator.free(self.traversals);
     self.flow.deinit();
     self.* = undefined;
+}
+
+fn hookWrites(self: *const CallEffects, function: Ir.FunctionId) bool {
+    const f = @backingInt(function);
+    return f >= self.writers.len or self.writers[f];
+}
+
+fn traversalEffects(self: *const CallEffects, ty: Ir.TypeId) TraversalEffects {
+    const t = @backingInt(ty);
+    return if (t < self.traversals.len) self.traversals[t] else .{
+        .formatting_writer = true,
+        .equality_writer = true,
+        .formatting_unsafe = true,
+        .equality_unsafe = true,
+    };
+}
+
+fn mergeTraversal(dst: *TraversalEffects, child: TraversalEffects) void {
+    dst.formatting_writer = dst.formatting_writer or child.formatting_writer;
+    dst.equality_writer = dst.equality_writer or child.equality_writer;
+    dst.formatting_unsafe = dst.formatting_unsafe or child.formatting_unsafe;
+    dst.equality_unsafe = dst.equality_unsafe or child.equality_unsafe;
+}
+
+fn solveTraversals(self: *CallEffects) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (self.ir.types.items, self.traversals, 0..) |ty, *effects, i| {
+            var next: TraversalEffects = .{};
+            switch (ty) {
+                .array => |array| {
+                    next = self.traversalEffects(array.child);
+                    next.formatting_unsafe = next.formatting_unsafe or next.formatting_writer;
+                    next.equality_unsafe = next.equality_unsafe or next.equality_writer;
+                },
+                .record => |record| for (record.fields) |field| mergeTraversal(&next, self.traversalEffects(field.ty)),
+                .reference => |reference| next = self.traversalEffects(reference.child),
+                else => {},
+            }
+            const id_: Ir.TypeId = @fromBackingInt(@intCast(i));
+            // A root hook replaces structural traversal; its own explicit loops
+            // are checked in its body. Nested hooks run under the outer loan.
+            if (self.ir.getTypeFormatting(id_)) |entry| if (entry.formatter) |hook| {
+                next.formatting_writer = self.hookWrites(hook);
+                next.formatting_unsafe = false;
+            };
+            if (self.ir.getTypeEquality(id_)) |entry| if (entry.comparator) |hook| {
+                next.equality_writer = self.hookWrites(hook);
+                next.equality_unsafe = false;
+            };
+            if (!std.meta.eql(next, effects.*)) {
+                effects.* = next;
+                changed = true;
+            }
+        }
+    }
+}
+
+/// Generated container traversals hold readonly object access even when no
+/// explicit loop loan exists. Nested hooks must not write external arrays; root
+/// custom hooks remain ordinary calls, whose own traversals are checked normally.
+pub fn implicitTraversalSafe(self: *const CallEffects, body: Ir.Body, index: usize) bool {
+    if (index >= body.instructions.len) return false;
+    const op = body.instructions[index].op;
+    switch (op) {
+        .to_string => |value| return !self.valueTraversalEffects(body, value).formatting_unsafe,
+        .print => |print| {
+            for (print.args) |arg| if (self.valueTraversalEffects(body, arg).formatting_unsafe) return false;
+        },
+        .binary => |binary| {
+            if (!binary.enum_tag and (binary.op == .eq or binary.op == .ne))
+                return !self.valueTraversalEffects(body, binary.lhs).equality_unsafe;
+        },
+        .array_contains => |contains| {
+            const effects = self.valueTraversalEffects(body, contains.value);
+            return !effects.equality_writer and !effects.equality_unsafe;
+        },
+        .extremum => |extremum| {
+            if (extremum.array) if (extremum.comparator) |hook| return !self.hookWrites(hook);
+        },
+        else => {},
+    }
+    return true;
+}
+
+fn valueTraversalEffects(self: *const CallEffects, body: Ir.Body, value: Ir.ValueId) TraversalEffects {
+    const v = @backingInt(value);
+    return self.traversalEffects(if (v < body.instructions.len) body.instructions[v].ty else @fromBackingInt(std.math.maxInt(u32)));
 }
 
 fn merge(dst: *TypeEffects, src: TypeEffects) void {

@@ -45,6 +45,13 @@ pub fn checkSharedArraysWithEffects(allocator: std.mem.Allocator, body: Ir.Body,
 }
 
 fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, shared_arrays: bool, supplied_effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+    var effects: ?CallEffects = if (shared_arrays and supplied_effects == null) try CallEffects.init(allocator, ir.?) else null;
+    defer if (effects) |*summary| summary.deinit();
+    const call_effects: ?*const CallEffects = supplied_effects orelse (if (effects) |*summary| summary else null);
+    if (call_effects) |summary| for (body.instructions, 0..) |instruction, i| {
+        if (!summary.implicitTraversalSafe(body, i))
+            return .{ .access = instruction.span, .origin = instruction.span };
+    };
     var has_borrows = false;
     for (body.instructions) |instruction| if (instruction.op == .borrow_reserve or instruction.op == .reference_parameter or
         (shared_arrays and instruction.op == .array_loan))
@@ -103,9 +110,6 @@ fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, sh
     var aliases: ?ArrayAliases = if (shared_arrays) try ArrayAliases.init(allocator, ir.?, body, edges) else null;
     defer if (aliases) |*analysis| analysis.deinit();
     const analysis: ?*const ArrayAliases = if (aliases) |*a| a else null;
-    var effects: ?CallEffects = if (shared_arrays and supplied_effects == null) try CallEffects.init(allocator, ir.?) else null;
-    defer if (effects) |*summary| summary.deinit();
-    const call_effects: ?*const CallEffects = supplied_effects orelse (if (effects) |*summary| summary else null);
     if (shared_arrays) {
         if (try TraversalLoans.check(allocator, body, edges, ir.?, analysis.?, call_effects.?)) |conflict| return conflict;
     }
@@ -1469,6 +1473,76 @@ test "traversal source-specific callback writes through wrappers clones and inde
 test "traversal readonly callback readers private builders writers and unknown calls under OOM" {
     try testTraversalCalls(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalCalls, .{});
+}
+
+fn testImplicitTraversalHooks(allocator: std.mem.Allocator, writes: bool) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const boolean = try ir.internType(.boolean);
+    const string = try ir.internType(.string);
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const record = try ir.internType(.{ .record = .{ .identity = 5000, .fields = &.{} } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    try ir.setRecordFields(record, &.{.{ .name = "items", .ty = array, .span = span }});
+    const records = try ir.internType(.{ .array = .{ .child = record } });
+    const wrapper = try ir.internType(.{ .record = .{ .identity = 5001, .fields = &.{} } });
+    try ir.setRecordFields(wrapper, &.{.{ .name = "items", .ty = records, .span = span }});
+    const union_ty = try ir.internType(.{ .record = .{ .identity = 5002, .tagged = true, .fields = &.{} } });
+    try ir.setRecordFields(union_ty, &.{.{ .name = "some", .ty = wrapper, .span = span }});
+    const fmt_ty = try ir.internType(.{ .function = .{ .params = &.{record}, .result = string } });
+    const eq_ty = try ir.internType(.{ .function = .{ .params = &.{ record, record }, .result = boolean } });
+    const formatter = try ir.addFunction("array_hook_format", fmt_ty, span);
+    const comparator = try ir.addFunction("array_hook_compare", eq_ty, span);
+    const text = try ir.internConstant(.{ .ty = string, .value = .{ .string = "value" } });
+    const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    for ([_]Ir.FunctionId{ formatter, comparator }, [_]Ir.TypeId{ string, boolean }, [_]Ir.ConstId{ text, yes }) |hook, result_ty, result| {
+        try ir.setFunctionBody(hook, &.{
+            readonlyInstruction(record, .{ .parameter = 0 }),
+            readonlyInstruction(array, if (writes) .{ .field_read = .{ .base = sharedTestId(0), .index = 0 } } else .{ .array_literal = &.{} }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+            readonlyInstruction(unit, .{ .array_clear = .{ .target = .{ .slot = sharedTestId(2) } } }),
+            readonlyInstruction(result_ty, .{ .constant = result }),
+        }, sharedTestId(4));
+    }
+    try ir.setTypeFormatting(record, "Entry", formatter);
+    try ir.setTypeEquality(record, comparator);
+    var functions: [4]Ir.FunctionId = undefined;
+    for ([_]Ir.TypeId{ record, records, wrapper, union_ty }, 0..) |ty, i| {
+        const signature = try ir.internType(.{ .function = .{ .params = &.{ty}, .result = unit } });
+        functions[i] = try ir.addFunction(([_][]const u8{ "root_hooks", "array_hooks", "struct_hooks", "union_hooks" })[i], signature, span);
+        try ir.setFunctionBody(functions[i], &.{
+            readonlyInstruction(ty, .{ .parameter = 0 }),
+            readonlyInstruction(string, .{ .to_string = sharedTestId(0) }),
+            readonlyInstruction(boolean, .{ .binary = .{ .op = .eq, .lhs = sharedTestId(0), .rhs = sharedTestId(0) } }),
+            readonlyInstruction(unit, .{ .print = .{ .args = &.{sharedTestId(0)}, .newline = true } }),
+        }, sharedTestId(3));
+    }
+    const member_ty = try ir.internType(.{ .function = .{ .params = &.{ records, record }, .result = boolean } });
+    const member = try ir.addFunction("membership_hooks", member_ty, span);
+    try ir.setFunctionBody(member, &.{
+        readonlyInstruction(records, .{ .parameter = 0 }),
+        readonlyInstruction(record, .{ .parameter = 1 }),
+        readonlyInstruction(boolean, .{ .array_contains = .{ .array = sharedTestId(0), .value = sharedTestId(1) } }),
+    }, sharedTestId(2));
+    var effects = try CallEffects.init(allocator, &ir);
+    defer effects.deinit();
+    for (functions, 0..) |function, i| {
+        const body = ir.getFunction(function).?.body.?;
+        for (1..4) |op| try std.testing.expectEqual(!writes or i == 0, effects.implicitTraversalSafe(body, op));
+        // No explicit loans occur here; generated traversals must still check.
+        try std.testing.expectEqual(writes and i != 0, try checkSharedArraysWithEffects(allocator, body, &effects) != null);
+    }
+    const member_body = ir.getFunction(member).?.body.?;
+    try std.testing.expectEqual(writes, try checkSharedArraysWithEffects(allocator, member_body, &effects) != null);
+}
+
+test "traversal implicit formatting equality membership nested structs unions and private hook builders under OOM" {
+    inline for (.{ false, true }) |writes| {
+        try testImplicitTraversalHooks(std.testing.allocator, writes);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testImplicitTraversalHooks, .{writes});
+    }
 }
 
 fn testTraversalBranches(allocator: std.mem.Allocator) !void {

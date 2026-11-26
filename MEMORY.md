@@ -1,14 +1,15 @@
 # Memory and value semantics implementation plan
 
 This records the approved direction; only incremental pieces are implemented.
-Arrays currently have implicit recursive-copy semantics; the shared-array runtime
-and full capability/alias-safety model below still need implementation.
+Ordinary array transfers still have implicit recursive-copy semantics. Stable
+shared runtime objects and opt-in alias-aware proofs are implemented; activating
+shared transfers and the complete production borrow proof remains pending.
 
 ## Incremental implementation progress
 
 - Array capability parser/AST and canonical type metadata distinguish `[]T` and
   `[]mut T`. Referent capability checks and independent binding mutability are
-  enforced; shared runtime storage is not implemented yet.
+  enforced; ordinary shared assignment/argument semantics are not enabled yet.
 - Explicit writable-to-readonly **top-level value** weakening is implemented in
   `BodyChecker` and `GenericFunctions`, lowering via zero-copy `Ir.array_readonly`.
   Child types remain exact; nested conversions, function-signature variance and
@@ -214,6 +215,15 @@ writes, last uses and exhaustion. Incoming handles are distinguished from fresh
 private builders; unrelated child types cannot alias. User whole-handle references
 remain binding borrows, distinct from element/object loans. The production sharing
 switch remains pending.
+
+The opt-in checker also guards compiler-generated array traversals used by
+formatting, structural equality, membership and array extrema, even in bodies
+without explicit loop/reference loans. Nested user hooks must be proven not to
+mutate external arrays; private builder mutations are allowed. This initially
+conservative restriction protects cached backing pointers, including through
+nested struct/union fields. Root custom formatters/comparators remain ordinary
+calls rather than being mistaken for generated container traversal. Production
+activation of shared transfers and whole-program proof remains pending.
 
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.
