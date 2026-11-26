@@ -51,8 +51,15 @@ and full capability/alias-safety model below still need implementation.
 - Readonly-loan call summaries now permit array reads and writes to proven fresh
   private builder arrays, while rejecting mutations of possibly external/shared
   objects. Actual callback targets flow through helpers and higher-order wrappers;
-  unknown/extern calls and unresolved user hooks remain conservative. These rules
-  are used by the opt-in shared checker, not the production copying mode yet.
+  unknown/extern calls and unresolved user hooks remain conservative. Source-aware
+  readonly proofs now compare transitive writes against the actual borrowed array:
+  traversing a clone while a callback mutates its original is allowed, including
+  through higher-order wrappers. Actual source mutation still rejects. Unknown
+  callbacks taint incoming array flow rather than proving false disjointness.
+  Origin columns cover fresh array-bearing sites only; type properties use a
+  finite fixed point rather than recursively expanding shared record layouts.
+  These rules are used by traversal and element loans in the opt-in shared
+  checker, not the production copying mode yet.
 - `CallableFlow.zig` propagates function-handle targets across actual callsites,
   formal parameters, captures, returned callbacks, higher-order wrappers and
   recursive SCCs. Unknown/escaped handles remain conservative; signatures alone

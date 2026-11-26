@@ -322,6 +322,34 @@ pub fn hasTargets(self: *const CallableFlow, body: Ir.Body, value: Ir.ValueId) b
     return false;
 }
 
+/// Concrete may-target set for a published handle. Null means unknown, empty,
+/// invalid, or temporary; callers must not treat it as an empty effect set.
+pub fn possibleCallees(self: *const CallableFlow, body: Ir.Body, value: Ir.ValueId) ?[]const bool {
+    const flow = self.owner(body) orelse return null;
+    const node = valueNode(flow, body, value) orelse return null;
+    if (self.nodes[node].unknown) return null;
+    const targets = self.targetSlice(node);
+    for (targets) |present| if (present) return targets;
+    return null;
+}
+
+/// Foreign callbacks may receive arguments without an IR callsite; unknown
+/// closures may additionally carry environments not built by closure_init.
+/// Unlike parameterUnknown, this query applies to non-callable inputs too.
+pub fn externalInputs(self: *const CallableFlow, function: Ir.FunctionId) struct { parameters: bool, captures: bool } {
+    const f = @backingInt(function);
+    if (f >= self.functions.len) return .{ .parameters = true, .captures = true };
+    var parameters = self.ir.functions.items[f].export_name != null;
+    var captures = false;
+    for (self.nodes, 0..) |node, n| {
+        if (self.targetSlice(n)[f]) {
+            parameters = parameters or node.escaped;
+            captures = captures or node.unknown;
+        }
+    }
+    return .{ .parameters = parameters, .captures = captures };
+}
+
 pub fn parameterUnknown(self: *const CallableFlow, function: Ir.FunctionId, parameter: usize) bool {
     const f = @backingInt(function);
     if (f >= self.functions.len or parameter >= self.functions[f].parameter_count) return true;

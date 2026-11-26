@@ -195,7 +195,7 @@ fn provenArrayCallSafe(aliases: ?*const ArrayAliases, effects: ?*const CallEffec
     const analysis = aliases orelse return false;
     const summary = effects orelse return false;
     return analysis.isArrayReservation(reservation) and
-        (if (mutable) summary.arrayLoanSafe(body, access) else summary.arrayReadLoanSafe(body, access));
+        (if (mutable) summary.arrayLoanSafe(body, access) else summary.arrayReadLoanSafeFor(body, access, body.instructions[reservation].op.borrow_reserve));
 }
 
 fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: usize, access: usize, ir: ?*const Ir, effects: ?*const CallEffects, mutable: bool) bool {
@@ -1393,6 +1393,60 @@ fn testTraversalCalls(allocator: std.mem.Allocator) !void {
         // Exclusive permissions cannot forward the whole source to any reader.
         try std.testing.expect(try checkSharedArrays(allocator, .{ .instructions = &exclusive, .result = sharedTestId(5) }, &ir) != null);
     }
+}
+
+fn testTraversalSourceCalls(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const unit = try ir.internType(.void);
+    const callback_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const wrapper_ty = try ir.internType(.{ .function = .{ .params = &.{callback_ty}, .result = unit } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const writer = try ir.addFunction("captured_writer", callback_ty, span);
+    ir.functions.items[@backingInt(writer)].is_closure = true;
+    ir.functions.items[@backingInt(writer)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = array, .mutable = false }});
+    try ir.setFunctionBody(writer, &.{
+        readonlyInstruction(array, .{ .capture_value = 0 }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(0) }),
+        readonlyInstruction(unit, .{ .array_clear = .{ .target = .{ .slot = sharedTestId(1) } } }),
+    }, sharedTestId(2));
+    const wrapper = try ir.addFunction("writer_wrapper", wrapper_ty, span);
+    try ir.setFunctionBody(wrapper, &.{
+        readonlyInstruction(callback_ty, .{ .parameter = 0 }),
+        readonlyInstruction(unit, .{ .call = .{ .callee = sharedTestId(0), .args = &.{} } }),
+    }, sharedTestId(1));
+    for (0..3) |mode| {
+        const entry = try ir.addFunction(([_][]const u8{ "same_source_entry", "cloned_source_entry", "fresh_source_entry" })[mode], callback_ty, span);
+        const code = [_]Ir.Instruction{
+            readonlyInstruction(array, .{ .array_literal = &.{} }),
+            readonlyInstruction(readonly, switch (mode) {
+                0 => .{ .array_readonly = sharedTestId(0) },
+                1 => .{ .value_clone = sharedTestId(0) },
+                else => .{ .array_literal = &.{} },
+            }),
+            readonlyInstruction(callback_ty, .{ .closure_init = .{ .function = writer, .captures = &.{sharedTestId(0)} } }),
+            readonlyInstruction(wrapper_ty, .{ .function_ref = wrapper }),
+            readonlyInstruction(unit, .{ .array_loan = .{ .array = sharedTestId(1), .mutable = false } }),
+            readonlyInstruction(unit, .{ .call = .{ .callee = sharedTestId(3), .args = &.{sharedTestId(2)} } }),
+            readonlyInstruction(unit, .{ .loan_use = sharedTestId(4) }),
+        };
+        try ir.setFunctionBody(entry, &code, sharedTestId(5));
+        const body = ir.getFunction(entry).?.body.?;
+        try std.testing.expectEqual(mode == 0, try checkSharedArrays(allocator, body, &ir) != null);
+        var exclusive = code;
+        exclusive[4].op.array_loan = .{ .array = sharedTestId(0), .mutable = true };
+        const exclusive_entry = try ir.addFunction(([_][]const u8{ "exclusive_same_entry", "exclusive_cloned_entry", "exclusive_fresh_entry" })[mode], callback_ty, span);
+        try ir.setFunctionBody(exclusive_entry, &exclusive, sharedTestId(5));
+        try std.testing.expect(try checkSharedArrays(allocator, ir.getFunction(exclusive_entry).?.body.?, &ir) != null);
+    }
+}
+
+test "traversal source-specific callback writes through wrappers clones and independent arrays under OOM" {
+    try testTraversalSourceCalls(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalSourceCalls, .{});
 }
 
 test "traversal readonly callback readers private builders writers and unknown calls under OOM" {

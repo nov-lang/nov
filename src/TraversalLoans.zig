@@ -133,7 +133,7 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
     const exclusive = body.instructions[origin].op.array_loan.mutable;
     const op = body.instructions[access].op;
     if (effects.mayInvokeUserCode(body, access))
-        return !(if (exclusive) effects.arrayLoanSafe(body, access) else effects.arrayReadLoanSafe(body, access));
+        return !(if (exclusive) effects.arrayLoanSafe(body, access) else effects.arrayReadLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array));
     switch (op) {
         .loan_use => return false,
         .array_loan => |loan| return (exclusive or loan.mutable) and aliases.valueMayAlias(origin, loan.array),
