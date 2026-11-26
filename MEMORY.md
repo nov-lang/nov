@@ -48,6 +48,10 @@ and full capability/alias-safety model below still need implementation.
   and implicit-hook effects remain conservative. Summaries require complete callee
   bodies and must be rebuilt after IR/type/hook changes. Boxed or borrowed callback
   slots are not mistaken for immutable statically known call targets.
+- `CallableFlow.zig` propagates function-handle targets across actual callsites,
+  formal parameters, captures, returned callbacks, higher-order wrappers and
+  recursive SCCs. Unknown/escaped handles remain conservative; signatures alone
+  are not treated as proof of a callback's effects.
 - The emitter now uses `runtime/shared_array.h`: one-word handles to stable
   GC-managed headers, independently allocated empty identities and traced backing.
   Roots and element layouts trace the header, not a backing pointer. Runtime clear
