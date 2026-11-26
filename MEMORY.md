@@ -42,8 +42,12 @@ and full capability/alias-safety model below still need implementation.
 - `ArrayAliases.zig` provides CFG-aware outer-array identity sets, reservation
   snapshots, slot rebinding/joins and conservative unknown aliases. The opt-in
   `BorrowCheck.checkSharedArrays` proof uses these in both raw-loan and reference
-  dataflow paths; it is not yet the production proof. Calls during live array
-  loans remain conservatively rejected until call effects can be proven safe.
+  dataflow paths; it is not yet the production proof. `CallEffects.zig` now
+  permits statically known scalar-only calls during array loans, including scalar
+  reference writes and safe recursive SCCs. Array-bearing, extern, unknown callback
+  and implicit-hook effects remain conservative. Summaries require complete callee
+  bodies and must be rebuilt after IR/type/hook changes. Boxed or borrowed callback
+  slots are not mistaken for immutable statically known call targets.
 - The emitter now uses `runtime/shared_array.h`: one-word handles to stable
   GC-managed headers, independently allocated empty identities and traced backing.
   Roots and element layouts trace the header, not a backing pointer. Runtime clear
