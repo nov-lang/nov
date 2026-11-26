@@ -185,6 +185,8 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
             .borrow => |borrow| if (try authorized(body, borrow, access, origin)) false else borrowTouches(body, origin, borrow, ir, aliases, effects),
         },
         .array_set => |set| return arrayValue(body, origin, set.array, ir, aliases, effects),
+        .array_extend => |extend| return arrayValue(body, origin, extend.array, ir, aliases, effects) or
+            (exclusive and arrayValue(body, origin, extend.rhs, ir, aliases, effects)),
         // Replacing scalar/handle storage is not an object mutation. The
         // frontend separately protects direct rebinding of a foreach source.
         .local_store, .field_store, .reference_rebind => return false,

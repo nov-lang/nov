@@ -73,8 +73,14 @@ shared transfers and the complete production borrow proof remains pending.
   Roots and element layouts trace the header, not a backing pointer. Runtime clear
   mutates the header; source-level append still uses the legacy copied-result path.
   Explicit clone memos use object identity, including empty arrays. The standalone
-  shared extend/concat helpers are ready; ordinary assignment/argument aliasing is
-  not enabled until implicit copies and the production borrow proof switch together.
+  shared extend/concat helpers are ready. Unit-result `Ir.array_extend` now lowers
+  to in-place shared-object extension with shallow element handles; its verifier
+  requires a writable target and identical child types, allowing readonly RHS
+  handles. Borrow/effect analyses classify it as an object write, including
+  transitive callback effects. Source-free regressions cover aliases, self-extend,
+  readonly sources, nested child sharing, GC and O0/O3. The frontend still uses
+  copied-result append: assignment/argument aliasing and `+=` switch only when
+  implicit copies and the production borrow proof switch together.
 - Ordinary runtime assignments, arguments, returns, captures, defaults and
   aggregate construction still retain existing implicit recursive copying.
   Shared array objects, removal of those copies and alias-aware borrow checking

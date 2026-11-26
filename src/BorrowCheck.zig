@@ -243,6 +243,7 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
         .array_slice => |*v| &.{v.base},
         .array_len, .iteration_len, .array_clone, .value_clone, .array_readonly, .to_string, .bytes_to_string => |*v| v[0..1],
         .array_append => |*v| &.{ v.lhs, v.rhs },
+        .array_extend => |*v| if (mutable) &.{ v.array, v.rhs } else &.{v.array},
         .array_contains => |*v| &.{ v.array, v.value },
         .iteration_equal_length => |*v| &.{ v.lhs, v.rhs },
         .binary => |*v| &.{ v.lhs, v.rhs },
@@ -293,7 +294,7 @@ fn accessMutable(body: Ir.Body, index: usize, ir: *const Ir) bool {
         .local_load, .borrow_read => false,
         .borrow_reserve, .reference_argument => capabilityMutable(body, index, ir),
         .array_loan => |loan| loan.mutable,
-        .array_set, .array_clear, .borrow_store, .local_store, .field_store, .closure_init => true,
+        .array_set, .array_extend, .array_clear, .borrow_store, .local_store, .field_store, .closure_init => true,
         else => false,
     };
 }
@@ -345,6 +346,7 @@ fn testReadonlyLoans(allocator: std.mem.Allocator) !void {
         }
         const writes = [_]Ir.Operation{
             .{ .array_set = .{ .array = sharedTestId(7), .index = sharedTestId(0), .value = sharedTestId(0) } },
+            .{ .array_extend = .{ .array = sharedTestId(7), .rhs = sharedTestId(1) } },
             .{ .array_clear = .{ .target = .{ .slot = sharedTestId(3) } } },
             .{ .local_store = .{ .slot = sharedTestId(2), .value = sharedTestId(1) } },
         };
@@ -1170,6 +1172,7 @@ fn testTraversalCfg(allocator: std.mem.Allocator) !void {
             .{ .array_index = .{ .array = sharedTestId(4), .index = sharedTestId(0) } },
             .{ .array_clear = .{ .target = .{ .slot = sharedTestId(6) } } },
             .{ .local_store = .{ .slot = sharedTestId(3), .value = sharedTestId(5) } },
+            .{ .array_extend = .{ .array = sharedTestId(5), .rhs = sharedTestId(4) } },
         };
         for (reads) |op| {
             code[10].op = op;
@@ -1177,6 +1180,7 @@ fn testTraversalCfg(allocator: std.mem.Allocator) !void {
         }
         const writes = [_]Ir.Operation{
             .{ .array_set = .{ .array = sharedTestId(4), .index = sharedTestId(0), .value = sharedTestId(0) } },
+            .{ .array_extend = .{ .array = sharedTestId(4), .rhs = sharedTestId(5) } },
             .{ .array_clear = .{ .target = .{ .slot = sharedTestId(3) } } },
         };
         for (writes) |op| {
@@ -1186,6 +1190,10 @@ fn testTraversalCfg(allocator: std.mem.Allocator) !void {
             try std.testing.expectEqual(code[10].span, conflict.access);
         }
     }
+    code[7].op.array_loan.mutable = true;
+    code[10].op = .{ .array_extend = .{ .array = sharedTestId(5), .rhs = sharedTestId(4) } };
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    code[7].op.array_loan.mutable = false;
     code[10].op = .loop_continue;
     code[11].op = .{ .array_clear = .{ .target = .{ .slot = sharedTestId(3) } } };
     try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);

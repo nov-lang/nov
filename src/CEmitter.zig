@@ -500,6 +500,56 @@ test "array_readonly source free assignment no allocation managed children roots
         try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
 }
 
+test "array_extend source free shared identity shallow children self extension and GC O0 O3" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const child = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const writable = try ir.internType(.{ .array = .{ .child = child, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = child } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ writable, readonly }, .result = readonly } });
+    const function = try ir.addFunction("extend", signature, span);
+    try ir.setFunctionBody(function, &.{
+        .{ .ty = writable, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = readonly, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = unit, .span = span, .op = .{ .array_extend = .{ .array = @fromBackingInt(0), .rhs = @fromBackingInt(1) } } },
+        .{ .ty = readonly, .span = span, .op = .{ .array_readonly = @fromBackingInt(0) } },
+    }, @fromBackingInt(3));
+    const library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "nov_shared_array_extend(v0, v1,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, library, " = nov_copy_") == null);
+    const driver =
+        \\int main(void) {
+        \\ nov_array a={0}, b={0}, child={0}, alias={0};
+        \\ void **slots[]={&a.object,&b.object,&child.object,&alias.object};nov_gc_roots frame={0};
+        \\ nov_gc_push(&nov_rt_heap,&frame,slots,4);nov_rt_heap.collect_every_allocation=1;
+        \\ const nov_gc_descriptor ints={sizeof(int32_t),_Alignof(int32_t),0,NULL};
+        \\ const size_t offsets[]={offsetof(nov_array,object)};
+        \\ const nov_gc_descriptor arrays={sizeof(nov_array),_Alignof(nov_array),1,offsets};
+        \\ child=nov_array_new(1,1,&ints);((int32_t *)nov_array_data(child))[0]=7;
+        \\ a=nov_array_new(1,1,&arrays);((nov_array *)nov_array_data(a))[0]=child;
+        \\ b=nov_array_new(1,1,&arrays);((nov_array *)nov_array_data(b))[0]=child;
+        \\ alias=nov_extend(a,b);
+        \\ if(alias.object!=a.object || nov_array_len(alias)!=2 || nov_array_len(b)!=1) return 1;
+        \\ if(((nov_array *)nov_array_data(a))[0].object!=child.object || ((nov_array *)nov_array_data(a))[1].object!=child.object) return 2;
+        \\ alias=nov_extend(a,a);if(alias.object!=a.object || nov_array_len(a)!=4) return 3;
+        \\ alias=nov_extend(a,(nov_array){0});if(nov_array_len(alias)!=4) return 4;
+        \\ ((int32_t *)nov_array_data(child))[0]=9;
+        \\ b=(nov_array){0};child=(nov_array){0};a=(nov_array){0};nov_gc_collect(&nov_rt_heap);
+        \\ for(uintptr_t i=0;i<4;++i) if(((int32_t *)nov_array_data(((nov_array *)nov_array_data(alias))[i]))[0]!=9) return 5;
+        \\ alias=(nov_array){0};nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects) return 6;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}
+    ;
+    const program = try std.mem.concat(test_gpa, u8, &.{ library, "\n", driver });
+    defer test_gpa.free(program);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
+}
+
 test "array_readonly copy optimizer preserves alias provenance" {
     var ir = Ir.init(test_gpa);
     defer ir.deinit();
@@ -868,6 +918,7 @@ fn usesElementLayout(ir: *const Ir, element: Ir.TypeId) bool {
         const body = function.body orelse continue;
         for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
             .array_literal, .array_slice, .array_set, .array_append => if (ir.getType(instruction.ty).?.array.child == element) return true,
+            .array_extend => |extend| if (ir.getType(body.instructions[@backingInt(extend.array)].ty).?.array.child == element) return true,
             .array_clone => {},
             .array_clear => |clear| {
                 var ty = switch (clear.target) {
@@ -2358,6 +2409,10 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             value_used[@backingInt(r.index)] = true;
             value_used[@backingInt(r.value)] = true;
         },
+        .array_extend => |r| {
+            value_used[@backingInt(r.array)] = true;
+            value_used[@backingInt(r.rhs)] = true;
+        },
         .array_append => |r| {
             value_used[@backingInt(r.lhs)] = true;
             value_used[@backingInt(r.rhs)] = true;
@@ -2635,6 +2690,14 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                     try w.print("    return v{d};\n", .{@backingInt(value)});
                 } else try w.writeAll("    return;\n");
             } else try w.writeAll("    return;\n");
+            continue;
+        }
+        if (instruction.op == .array_extend) {
+            const extend = instruction.op.array_extend;
+            const element = ir.getType(body.instructions[@backingInt(extend.array)].ty).?.array.child;
+            try w.print("    nov_shared_array_extend(v{d}, v{d}, ", .{ @backingInt(extend.array), @backingInt(extend.rhs) });
+            try writeElementLayout(ir, w, element);
+            try w.writeAll(");\n");
             continue;
         }
         if (instruction.op == .array_clear) {
@@ -2943,7 +3006,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 }
             },
             .array_contains => |r| try w.print("nov_array_contains_{d}(v{d}, v{d})", .{ @backingInt(body.instructions[@backingInt(r.value)].ty), @backingInt(r.value), @backingInt(r.array) }),
-            .array_literal, .array_clone, .value_clone, .array_slice, .array_set, .array_append, .array_clear, .to_string, .string_to_bytes, .bytes_to_string, .field_store => unreachable,
+            .array_literal, .array_clone, .value_clone, .array_slice, .array_set, .array_append, .array_extend, .array_clear, .to_string, .string_to_bytes, .bytes_to_string, .field_store => unreachable,
             .constant => |id| try writeConstant(w, ir.constants.items[@backingInt(id)], ty),
             .parameter => |index| try w.print("p{d}", .{index}),
             .local_slot, .local_load, .array_readonly => |value| try w.print("v{d}", .{@backingInt(value)}),

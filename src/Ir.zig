@@ -130,6 +130,8 @@ pub const Operation = union(enum) {
     array_contains: struct { value: ValueId, array: ValueId },
     array_set: struct { array: ValueId, index: ValueId, value: ValueId },
     array_append: struct { lhs: ValueId, rhs: ValueId },
+    /// Extend a writable shared object, preserving its identity. Unit result.
+    array_extend: struct { array: ValueId, rhs: ValueId },
     array_clear: struct { target: union(enum) { slot: ValueId, borrow: ValueId }, path: []const u32 = &.{} },
     /// Terminal control flow, never a value. Its optional operand is body-local.
     return_value: ?ValueId,
@@ -1600,6 +1602,14 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     target_ty = record.record.fields[index].ty;
                 }
                 if (self.getType(target_ty).? != .array) return error.InvalidOperation;
+            },
+            .array_extend => |r| {
+                if (ty != .void) return error.InvalidOperation;
+                const target = self.getType(try operandType(body, r.array, i)).?;
+                const source = self.getType(try operandType(body, r.rhs, i)).?;
+                if (target != .array or source != .array) return error.OperandTypeMismatch;
+                if (!target.array.mutable) return error.InvalidOperation;
+                if (target.array.child != source.array.child) return error.OperandTypeMismatch;
             },
             .array_append => |r| {
                 if (ty != .array) return error.InvalidOperation;
@@ -3273,6 +3283,39 @@ test "value_clone verifies capability changes only at the outer array and reject
             ins(unit, .{ .value_clone = @fromBackingInt(operand) }),
         }, @fromBackingInt(4)));
     }
+}
+
+fn testArrayExtend(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const readonly = try ir.internType(.{ .array = .{ .child = integer } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ writable, readonly }, .result = unit } });
+    const span: Span = .{ .start = 0, .end = 0 };
+    const function = try ir.addFunction("extend", signature, span);
+    const code = [_]Instruction{
+        .{ .ty = writable, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = readonly, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = unit, .span = span, .op = .{ .array_extend = .{ .array = @fromBackingInt(0), .rhs = @fromBackingInt(1) } } },
+    };
+    try ir.setFunctionBody(function, &code, @fromBackingInt(2));
+    try ir.verify();
+    var invalid = code;
+    invalid[2].op.array_extend.array = @fromBackingInt(1);
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = @fromBackingInt(2) }));
+    invalid = code;
+    invalid[2].ty = writable;
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = @fromBackingInt(2) }));
+    invalid = code;
+    invalid[2].op.array_extend.rhs = @fromBackingInt(2);
+    try std.testing.expectError(error.InvalidValueId, ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = @fromBackingInt(2) }));
+}
+
+test "array_extend verifies writable target readonly source unit result and allocation failures" {
+    try testArrayExtend(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayExtend, .{});
 }
 
 test "scalar array types operations and owned operands are verified" {

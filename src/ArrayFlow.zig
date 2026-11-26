@@ -136,8 +136,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
         for (ir.functions.items, functions, 0..) |function, f, index| {
             const body = function.body orelse continue;
             for (body.instructions) |instruction| switch (instruction.op) {
-                // Future in-place extend operations must also contribute their
-                // target here; array_append currently allocates a fresh object.
+                .array_extend => |extend| self.write(index, node(f, body, extend.array)),
                 .array_set => |s| self.write(index, node(f, body, s.array)),
                 .array_clear => |clear| {
                     // An indexed reference can designate a nested array, not

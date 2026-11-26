@@ -461,6 +461,7 @@ fn readInstructionSafe(self: *const CallEffects, body: Ir.Body, index: usize, ex
     return switch (op) {
         .call => self.arrayReadLoanSafe(body, index),
         .array_set => |set| !isExternal(external, set.array),
+        .array_extend => |extend| !isExternal(external, extend.array),
         .array_clear => |clear| clear.path.len == 0 and switch (clear.target) {
             .slot => |slot| !isExternal(external, slot),
             .borrow => false,
@@ -479,7 +480,7 @@ fn instructionSafe(self: *const CallEffects, body: Ir.Body, index: usize) bool {
         .call => self.arrayLoanSafe(body, index),
         .reference_parameter => |parameter| !self.typeEffects(parameter.ty).array,
         .reference_argument => |argument| !self.typeEffects(argument.ty).array,
-        .array_literal, .array_clone, .array_readonly, .array_slice, .array_contains, .array_set, .array_append, .array_clear, .string_to_bytes, .bytes_to_string => false,
+        .array_literal, .array_clone, .array_readonly, .array_slice, .array_contains, .array_set, .array_append, .array_extend, .array_clear, .string_to_bytes, .bytes_to_string => false,
         .binary => |binary| binary.enum_tag or (binary.op != .eq and binary.op != .ne) or
             !self.operandEffects(body, binary.lhs).equality,
         .to_string => |value| !self.operandEffects(body, value).formatting,
@@ -1047,7 +1048,7 @@ fn testReadOrigins(allocator: std.mem.Allocator) !void {
     try std.testing.expect(external[1] and external[3] and external[6]);
 }
 
-const SourceTarget = enum { same, different, hidden, escaped, escaped_record, set_same, set_different };
+const SourceTarget = enum { same, different, hidden, escaped, escaped_record, set_same, set_different, extend_same, extend_different };
 
 fn testSourceTargets(allocator: std.mem.Allocator, mode: SourceTarget) !void {
     var ir = Ir.init(allocator);
@@ -1077,6 +1078,12 @@ fn testSourceTargets(allocator: std.mem.Allocator, mode: SourceTarget) !void {
             ins(array, .{ .array_set = .{ .array = id(0), .index = id(1), .value = id(1) } }),
             ins(unit, .{ .constant = void_value }),
         }, id(3));
+    } else if (mode == .extend_same or mode == .extend_different) {
+        try ir.setFunctionBody(writer, &.{
+            ins(array, .{ .parameter = 0 }),
+            ins(array, .{ .array_literal = &.{} }),
+            ins(unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }),
+        }, id(2));
     } else try ir.setFunctionBody(writer, &.{
         ins(array, .{ .parameter = 0 }),
         ins(array, .{ .local_slot = id(0) }),
@@ -1099,8 +1106,8 @@ fn testSourceTargets(allocator: std.mem.Allocator, mode: SourceTarget) !void {
         ins(array, .{ .field_read = .{ .base = id(4), .index = 0 } }),
         ins(identity_ty, .{ .function_ref = identity }),
         ins(array, .{ .call = .{ .callee = id(6), .args = &.{switch (mode) {
-            .same, .set_same => id(1),
-            .different, .escaped, .escaped_record, .set_different => id(3),
+            .same, .set_same, .extend_same => id(1),
+            .different, .escaped, .escaped_record, .set_different, .extend_different => id(3),
             .hidden => id(5),
         }} } }),
         ins(writer_ty, .{ .function_ref = writer }),
@@ -1116,7 +1123,7 @@ fn testSourceTargets(allocator: std.mem.Allocator, mode: SourceTarget) !void {
     defer effects.deinit();
     const body = ir.getFunction(main).?.body.?;
     try std.testing.expect(!effects.arrayReadLoanSafe(body, 9));
-    try std.testing.expectEqual(mode == .different or mode == .set_different, effects.arrayReadLoanSafeFor(body, 9, id(1)));
+    try std.testing.expectEqual(mode == .different or mode == .set_different or mode == .extend_different, effects.arrayReadLoanSafeFor(body, 9, id(1)));
     try std.testing.expect(!effects.arrayReadLoanSafeFor(body, 9, id(0)));
     try std.testing.expect(!effects.arrayReadLoanSafeFor(body, 9, id(5)));
 }
