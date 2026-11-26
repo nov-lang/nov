@@ -44,7 +44,63 @@ pub fn checkSharedArraysWithEffects(allocator: std.mem.Allocator, body: Ir.Body,
     return checkInternal(allocator, body, effects.ir, true, effects);
 }
 
-fn checkInternal(allocator: std.mem.Allocator, body: Ir.Body, ir: ?*const Ir, shared_arrays: bool, supplied_effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+pub const ProgramConflict = struct { function: Ir.FunctionId, conflict: Ir.BorrowConflict };
+
+/// Check structurally verified IR only after every non-extern body is published.
+/// Missing bodies are not evidence of harmless effects. One snapshot serves the
+/// complete pass; the result retains source-qualified access/origin spans.
+pub fn checkSharedProgram(allocator: std.mem.Allocator, ir: *const Ir) Ir.VerifyError!?ProgramConflict {
+    for (ir.functions.items) |function| {
+        if (function.body == null and function.extern_name == null) return error.MissingFunctionBody;
+    }
+    var effects = try CallEffects.init(allocator, ir);
+    defer effects.deinit();
+    for (ir.functions.items, 0..) |function, i| {
+        const body = function.body orelse continue;
+        if (try checkSharedArraysWithEffects(allocator, body, &effects)) |conflict|
+            return .{ .function = @fromBackingInt(@intCast(i)), .conflict = conflict };
+    }
+    return null;
+}
+
+fn canonicalGlobals(allocator: std.mem.Allocator, body: Ir.Body) Ir.VerifyError!?[]Ir.Instruction {
+    var global_borrow = false;
+    for (body.instructions) |instruction| {
+        if (instruction.op == .borrow_reserve and body.instructions[@backingInt(instruction.op.borrow_reserve)].op == .global_slot) global_borrow = true;
+    }
+    if (!global_borrow) return null;
+    const instructions = try allocator.dupe(Ir.Instruction, body.instructions);
+    for (instructions) |*instruction| {
+        // Calls can touch hidden global storage just as they can captured cells.
+        if (instruction.op == .global_slot) instruction.boxed = true;
+        const slot: ?*Ir.ValueId = switch (instruction.op) {
+            .local_load, .borrow_reserve => |*slot| slot,
+            .local_store => |*store| &store.slot,
+            .field_store => |*store| &store.slot,
+            .array_clear => |*clear| switch (clear.target) {
+                .slot => |*target| target,
+                .borrow => null,
+            },
+            else => null,
+        };
+        if (slot) |operand| {
+            const owner = body.instructions[@backingInt(operand.*)];
+            if (owner.op != .global_slot) continue;
+            for (body.instructions, 0..) |candidate, i| {
+                if (candidate.op == .global_slot and candidate.op.global_slot == owner.op.global_slot) {
+                    operand.* = @fromBackingInt(@intCast(i));
+                    break;
+                }
+            }
+        }
+    }
+    return instructions;
+}
+
+fn checkInternal(allocator: std.mem.Allocator, source_body: Ir.Body, ir: ?*const Ir, shared_arrays: bool, supplied_effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+    const globals = try canonicalGlobals(allocator, source_body);
+    defer if (globals) |instructions| allocator.free(instructions);
+    const body: Ir.Body = if (globals) |instructions| .{ .instructions = instructions, .result = source_body.result } else source_body;
     var effects: ?CallEffects = if (shared_arrays and supplied_effects == null) try CallEffects.init(allocator, ir.?) else null;
     defer if (effects) |*summary| summary.deinit();
     const call_effects: ?*const CallEffects = supplied_effects orelse (if (effects) |*summary| summary else null);
@@ -1551,6 +1607,92 @@ test "traversal implicit formatting equality membership nested structs unions an
         try testImplicitTraversalHooks(std.testing.allocator, writes);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testImplicitTraversalHooks, .{writes});
     }
+}
+
+fn testSharedProgram(allocator: std.mem.Allocator, writes: bool, helper_first: bool) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    try ir.source_lengths.appendSlice(allocator, &.{ 32, 32 });
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const entry_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const helper_ty = try ir.internType(.{ .function = .{ .params = &.{array}, .result = unit } });
+    const helper_span: Ir.Span = .{ .start = 0, .end = 1 };
+    const entry_span: Ir.Span = .{ .source = @fromBackingInt(1), .start = 0, .end = 1 };
+    const first = try ir.addFunction(if (helper_first) "helper" else "entry", if (helper_first) helper_ty else entry_ty, if (helper_first) helper_span else entry_span);
+    const second = try ir.addFunction(if (helper_first) "entry" else "helper", if (helper_first) entry_ty else helper_ty, if (helper_first) entry_span else helper_span);
+    const entry = if (helper_first) second else first;
+    const helper = if (helper_first) first else second;
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    var code = [_]Ir.Instruction{
+        readonlyInstruction(array, .{ .array_literal = &.{} }),
+        readonlyInstruction(unit, .{ .array_loan = .{ .array = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(helper_ty, .{ .function_ref = helper }),
+        readonlyInstruction(unit, .{ .call = .{ .callee = sharedTestId(2), .args = &.{sharedTestId(0)} } }),
+        readonlyInstruction(unit, .{ .loan_use = sharedTestId(1) }),
+        readonlyInstruction(unit, .{ .constant = empty }),
+    };
+    for (&code, 0..) |*instruction, i| instruction.span = .{ .source = entry_span.source, .start = @intCast(i + 1), .end = @intCast(i + 2) };
+    try ir.setFunctionBody(entry, &code, sharedTestId(5));
+    try std.testing.expectError(error.MissingFunctionBody, checkSharedProgram(allocator, &ir));
+    try ir.setFunctionBody(helper, &.{
+        readonlyInstruction(array, .{ .parameter = 0 }),
+        readonlyInstruction(array, .{ .array_literal = &.{} }),
+        readonlyInstruction(unit, if (writes) .{ .array_extend = .{ .array = sharedTestId(0), .rhs = sharedTestId(1) } } else .{ .constant = empty }),
+    }, sharedTestId(2));
+    try ir.verify();
+    const conflict = try checkSharedProgram(allocator, &ir);
+    if (writes) {
+        try std.testing.expectEqual(entry, conflict.?.function);
+        try std.testing.expectEqual(code[1].span, conflict.?.conflict.origin);
+        try std.testing.expectEqual(code[3].span, conflict.?.conflict.access);
+    } else try std.testing.expect(conflict == null);
+}
+
+test "shared program proof waits for complete bodies preserves source spans and ignores declaration order under OOM" {
+    inline for (.{ false, true }) |writes| inline for (.{ false, true }) |helper_first| {
+        try testSharedProgram(std.testing.allocator, writes, helper_first);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testSharedProgram, .{ writes, helper_first });
+    };
+}
+
+fn testSharedGlobals(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = integer } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const initializer = try ir.addFunction("global_initializer", signature, span);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    try ir.setFunctionBody(initializer, &.{readonlyInstruction(integer, .{ .constant = zero })}, sharedTestId(0));
+    const global = try ir.addGlobal("counter", integer, span, initializer);
+    const entry = try ir.addFunction("global_borrow", signature, span);
+    var code = [_]Ir.Instruction{
+        readonlyInstruction(integer, .{ .global_slot = global }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(0) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(1), .index = null, .mutable = true } }),
+        readonlyInstruction(integer, .{ .global_slot = global }),
+        readonlyInstruction(integer, .{ .local_load = sharedTestId(3) }),
+        readonlyInstruction(integer, .{ .borrow_read = sharedTestId(2) }),
+    };
+    const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(5) };
+    try ir.verifyBodyStructure(entry, body);
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+    code[2].op.borrow_start.mutable = false;
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+    code[2].op.borrow_start.mutable = true;
+    code[3].ty = signature;
+    code[3].op = .{ .function_ref = initializer };
+    code[4].op = .{ .call = .{ .callee = sharedTestId(3), .args = &.{} } };
+    try ir.verifyBodyStructure(entry, body);
+    try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+}
+
+test "shared global storage canonicalizes aliases and retains hidden scalar call protection under OOM" {
+    try testSharedGlobals(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testSharedGlobals, .{});
 }
 
 fn testTraversalBranches(allocator: std.mem.Allocator) !void {

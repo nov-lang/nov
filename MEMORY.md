@@ -62,8 +62,12 @@ shared transfers and the complete production borrow proof remains pending.
   These rules are used by traversal and element loans in the opt-in shared
   checker, not the production copying mode yet. `checkSharedArraysWithEffects`
   lets all body checks reuse one complete-IR snapshot; publishing bodies or
-  changing types/hooks requires rebuilding it. Reuse has traversal/callback
-  regression and allocation-failure coverage.
+  changing types/hooks requires rebuilding it. `checkSharedProgram` rejects
+  incomplete non-extern bodies and checks the completed program using one snapshot,
+  returning the owning function and source-qualified conflict spans. Tests cover
+  late body publication, declaration-order independence and allocation failures.
+  Global storage canonicalization now lives in the common checker so both shared
+  and legacy paths protect repeated global slots and hidden scalar-call accesses.
 - `CallableFlow.zig` propagates function-handle targets across actual callsites,
   formal parameters, captures, returned callbacks, higher-order wrappers and
   recursive SCCs. Unknown/escaped handles remain conservative; signatures alone

@@ -1096,40 +1096,7 @@ fn validateBody(self: *const Ir, function: Function, body: Body) VerifyError!voi
 
 pub const BorrowConflict = struct { access: Span, origin: Span };
 pub fn borrowConflict(self: *const Ir, body: Body) VerifyError!?BorrowConflict {
-    var global_borrow = false;
-    for (body.instructions) |instruction| {
-        if (instruction.op == .borrow_reserve and body.instructions[@backingInt(instruction.op.borrow_reserve)].op == .global_slot) global_borrow = true;
-    }
-    if (!global_borrow) return BorrowCheck.checkWithIr(self.allocator, body, self);
-    // Global identities may be materialized repeatedly. Canonicalize storage
-    // operands for the CFG checker, and conservatively treat calls as accesses
-    // to globals just as they are accesses to hidden captured cells.
-    const instructions = try self.allocator.dupe(Instruction, body.instructions);
-    defer self.allocator.free(instructions);
-    for (instructions) |*instruction| {
-        if (instruction.op == .global_slot) instruction.boxed = true;
-        const slot: ?*ValueId = switch (instruction.op) {
-            .local_load, .borrow_reserve => |*slot| slot,
-            .local_store => |*store| &store.slot,
-            .field_store => |*store| &store.slot,
-            .array_clear => |*clear| switch (clear.target) {
-                .slot => |*target| target,
-                .borrow => null,
-            },
-            else => null,
-        };
-        if (slot) |operand| {
-            const owner = body.instructions[@backingInt(operand.*)];
-            if (owner.op != .global_slot) continue;
-            for (body.instructions, 0..) |candidate, i| {
-                if (candidate.op == .global_slot and candidate.op.global_slot == owner.op.global_slot) {
-                    operand.* = @fromBackingInt(@intCast(i));
-                    break;
-                }
-            }
-        }
-    }
-    return BorrowCheck.checkWithIr(self.allocator, .{ .instructions = instructions, .result = body.result }, self);
+    return BorrowCheck.checkWithIr(self.allocator, body, self);
 }
 
 /// Raw borrow_start only. Dynamic snapshots do not have a single static owner.
