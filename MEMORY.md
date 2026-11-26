@@ -197,8 +197,13 @@ readonly callback effects. Loop lowering now emits unit-typed `array_loan` and
 `loan_use` metadata after evaluating sources and checking zip lengths. Condition
 uses keep source loans live across traversal, ending before exhaustion/else;
 element and continuation references identify their verified parent traversal.
-The emitter erases this metadata without runtime borrowing. Traversal-loan proof
-integration and the production sharing switch remain pending.
+The emitter erases this metadata without runtime borrowing. `TraversalLoans.zig`
+now verifies these lifetimes in the opt-in shared checker, including readonly/
+exclusive zip combinations, authorized element references, aliases, callback
+writes, last uses and exhaustion. Incoming handles are distinguished from fresh
+private builders; unrelated child types cannot alias. User whole-handle references
+remain binding borrows, distinct from element/object loans. The production sharing
+switch remains pending.
 
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.
