@@ -1717,7 +1717,7 @@ const Context = struct {
             break :blk try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_reserve = slot });
         } else null;
         if (scalar) {
-            const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = null } }) else null;
+            const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = null, .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
             return .{ .known = .{ .ty = reference }, .name_span = name_span, .mutable = decl.is_mutable, .borrowed = true, .borrow = borrow, .loan_owner = .{ .owner = owner.name_span, .origin = self.irSpan(decl.init_node) } };
         }
         const index_ty = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
@@ -1730,7 +1730,7 @@ const Context = struct {
         defer self.reservation = parent_reservation;
         if (try self.expression(access.rhs, .{ .ty = index_ty }, depth + 1) == null) return null;
         if (self.terminated) return null;
-        const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = try emitter.value(access.rhs) } }) else null;
+        const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = try emitter.value(access.rhs), .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
         return .{ .known = .{ .ty = reference }, .name_span = name_span, .mutable = decl.is_mutable, .borrowed = true, .borrow = borrow, .loan_owner = .{ .owner = owner.name_span, .origin = self.irSpan(decl.init_node) } };
     }
 
@@ -5087,7 +5087,7 @@ const Context = struct {
         if (source.by_ref) {
             const unit = try self.ir.internType(.void);
             const reservation = try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = source.owner.?.slot.? });
-            binding.borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index } });
+            binding.borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(source.ty).?.array.mutable } });
         } else binding.value = switch (self.ir.getType(source.ty).?) {
             .array => try emitter.append(source.element, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(source.node), .index = index } }),
             .string => try emitter.append(source.element, self.irSpan(node), .{ .string_decode = .{ .array = try emitter.value(source.node), .index = index } }),
@@ -5240,7 +5240,7 @@ const Context = struct {
                 const index = try emitter.append(state.index_type, location_span, .{ .local_load = state.counter });
                 if (state.by_ref) {
                     const reservation = if (loop.continuation != 0) try emitter.append(unit, location_span, .{ .borrow_reserve = state.owner.?.slot.? }) else state.loan.?;
-                    loan = try emitter.append(unit, location_span, .{ .borrow_start = .{ .reservation = reservation, .index = index } });
+                    loan = try emitter.append(unit, location_span, .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(state.ty).?.array.mutable } });
                 } else value = switch (self.ir.getType(state.ty).?) {
                     .array => try emitter.append(state.element, location_span, .{ .array_index = .{ .array = try emitter.value(state.node), .index = index } }),
                     .string => try emitter.append(state.element, location_span, .{ .string_decode = .{ .array = try emitter.value(state.node), .index = index } }),
@@ -5434,7 +5434,7 @@ const Context = struct {
             const index = try emitter.append(index_type, self.irSpan(node), .{ .local_load = counter });
             if (by_ref) {
                 const reservation = if (loop.continuation != 0) try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = owner.?.slot.? }) else loan.?;
-                element_loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index } });
+                element_loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = source.array.mutable } });
             } else current = if (source == .array)
                 try emitter.append(element_type, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(loop.source), .index = index } })
             else if (source == .string)
@@ -6344,6 +6344,70 @@ fn testArrayCapabilityEnforcement(allocator: std.mem.Allocator) !void {
     try std.testing.expect(!module.hasErrors());
     try std.testing.expect(result.lowering_complete);
     try result.ir.verify();
+}
+
+fn testBorrowPermissionMetadata(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "borrow-permissions.nov",
+        \\let scalar:()={let mut n=1
+        \\let p:&int=&n
+        \\@println(p.*)}
+        \\let scalarMut:()={let mut n=1
+        \\let p=&n
+        \\p.*=2}
+        \\let element:()={let a:[]mut int=[1]
+        \\let p:&int=&a[0]
+        \\@println(p.*)}
+        \\let elementMut:()={let a:[]mut int=[1]
+        \\let p=&a[0]
+        \\p.*=2}
+        \\let handle:()={let a:[]mut int=[1]
+        \\let p:&[]mut int=&a
+        \\@println(@len(p.*))}
+        \\let iterate:()={let a=[1]
+        \\loop &x in a {@println(x.*)}}
+        \\let iterateMut:()={let a:[]mut int=[1]
+        \\loop &x in a {x.*=2}}
+        \\let continuation:()={let a=[1]
+        \\loop &x in a : @println(x.*) {@println(x.*)}}
+        \\let continuationMut:()={let a:[]mut int=[1]
+        \\loop &x in a : x.*=2 {x.*=3}}
+        \\let zip:()={let a=[1]
+        \\let b=[2]
+        \\loop &x,&y in a,b : @println(x.*,y.*) {@println(x.*,y.*)}}
+        \\let zipMut:()={let a:[]mut int=[1]
+        \\let b:[]mut int=[2]
+        \\loop &x,&y in a,b : {x.*=2
+        \\y.*=3} {x.*=4
+        \\y.*=5}}
+    );
+    defer module.deinit();
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var loans: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        const mutable = std.mem.indexOf(u8, function.name, "Mut") != null;
+        var count: usize = 0;
+        for (body.instructions, 0..) |instruction, index| {
+            if (instruction.op != .borrow_start) continue;
+            count += 1;
+            try std.testing.expectEqual(mutable, instruction.op.borrow_start.mutable);
+            try std.testing.expectEqual(mutable, try result.ir.borrowMutable(body, @fromBackingInt(@intCast(index)), index + 1));
+        }
+        const expected: usize = if (std.mem.indexOf(u8, function.name, "zip") != null) 4 else if (std.mem.indexOf(u8, function.name, "continuation") != null) 2 else 1;
+        try std.testing.expectEqual(expected, count);
+        loans += count;
+    }
+    try std.testing.expectEqual(@as(usize, 19), loans);
+}
+
+test "borrow permission metadata follows annotations array capability and continuation under OOM" {
+    try testBorrowPermissionMetadata(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testBorrowPermissionMetadata, .{});
 }
 
 fn testExplicitCloneBoundaries(allocator: std.mem.Allocator) !void {

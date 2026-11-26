@@ -172,6 +172,19 @@ copy elimination against the new semantics instead of retaining old copies.
 
 ## Static borrowing across aliases
 
+Approved iteration rule: ordinary value iteration holds a readonly borrow of each
+array source for the whole traversal. Element replacement, clear and resizing
+through any alias are forbidden. Reference iteration holds the appropriate
+readonly or exclusive borrow. This includes mutation through callback captures:
+`std.array.map(items, (item) { @clear(items); item })` must reject. Infer and
+propagate callback effects across function boundaries rather than rejecting all
+callbacks. Traversal borrows end before the exhaustion/else branch.
+
+`borrow_start` now carries a verified readonly/writable permission. The frontend
+emits it from annotations and array capabilities; IR rejects readonly stores,
+mutable argument upgrades and permission-changing reference rebinding. Shared
+readonly coexistence and traversal-loan enforcement are still integration work.
+
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.
 
