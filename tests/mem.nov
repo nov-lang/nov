@@ -35,14 +35,14 @@ let Row = struct {
 let swap_aggregates_preserves_independence: () = {
     let mut a = [[1], [2]]
     let mut b: []mut []int = []
-    let saved = a
+    let saved = @clone(a)
     std.mem.swap(&a, &b)
     @assert(a == [] and @as([][]int, b) == saved)
     b[0] = [9]
     @assert(saved == [[1], [2]])
     let mut left = Row.[ values = [1] ]
     let mut right = Row.[ values = [2, 3] ]
-    let original = left
+    let original = @clone(left)
     std.mem.swap(&left, &right)
     left.values[0] = 8
     right.values[0] = 9

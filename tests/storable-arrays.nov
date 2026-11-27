@@ -1,6 +1,6 @@
 ; nov run tests/storable-arrays.nov
 ; nov test tests/storable-arrays.nov
-; Managed values copy recursively; copied closures keep their shared cells.
+; Arrays share storage; explicit clones detach arrays but keep closure cells shared.
 
 let Color = enum {
     red,
@@ -34,7 +34,7 @@ let counters = () -> []() -> int {
 
 let main: () = {
     let mut rows: []mut []mut str = [["Ada"], ["Grace"]]
-    let saved = rows
+    let saved = @clone(rows)
     let first = &rows[0]
     first.*[0] = first.*[0] + "!"
     @println("Rows:", saved[0][0], rows[0][0])
@@ -49,7 +49,7 @@ let main: () = {
 @[test]
 let enum_membership_and_refs: () = {
     let mut colors: []mut Color = [.red]
-    let saved = colors
+    let saved = @clone(colors)
     colors += [.blue]
     let first = &colors[0]
     first.* = .blue
@@ -69,9 +69,9 @@ let enum_membership_and_refs: () = {
 @[test]
 let nested_copies_and_iteration: () = {
     let mut rows: []mut []mut str = [["a" + "b"], ["c"]]
-    let saved = rows
+    let saved = @clone(rows)
     let mut assigned: []mut []mut str = []
-    assigned = rows
+    assigned = @clone(rows)
     let first = &rows[0]
     first.*[0] = first.*[0] + "!"
     first.* += ["d"]
@@ -94,16 +94,16 @@ let nested_copies_and_iteration: () = {
 @[test]
 let union_active_payload_copies: () = {
     let mut source = Row.[ values = ["old" + "!"] ]
-    let mut items: []mut Payload = [.row[source], .text["hel" + "lo"], .none[]]
-    let saved = items
+    let mut items: []mut Payload = [.row[@clone(source)], .text["hel" + "lo"], .none[]]
+    let saved = @clone(items)
     source.values[0] = "source"
     let mut extracted = match items[0] {
-        .row[row] => row
+        .row[row] => @clone(row)
         .text => Row.[ values = [] ]
         .none => Row.[ values = [] ]
     }
     extracted.values[0] = "new"
-    items[0] = .row[extracted]
+    items[0] = .row[@clone(extracted)]
     extracted.values[0] = "later"
     @assert(match saved[0] {
         .row[row] => row.values[0] == "old!"
@@ -130,7 +130,7 @@ let union_active_payload_copies: () = {
 @[test]
 let ordinary_function_arrays: () = {
     let mut functions: []mut (int) -> int = [increment, double]
-    let saved = functions
+    let saved = @clone(functions)
     functions[0] = double
     functions += [increment]
     @assert(saved[0](3) == 4 and functions[0](3) == 6)
@@ -162,7 +162,7 @@ let range_bounds_and_loops: () = {
     let mut start: int = 1
     let mut end: int = 3
     let mut ranges = [start..end, start..=end]
-    let saved = ranges
+    let saved = @clone(ranges)
     start = 9
     end = 10
     ranges[0] = start..end

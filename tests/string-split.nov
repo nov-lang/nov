@@ -1,7 +1,7 @@
 ; nov run tests/string-split.nov
 ; nov test tests/string-split.nov
 ; Separators match exact Unicode scalars, without normalization or case folding.
-; Fields are immutable shared-owner views; copying the result copies the array.
+; Fields are immutable shared-owner views; use @clone to detach the result array.
 
 let std = @import("std")
 

@@ -72,7 +72,7 @@ let explicit_dereference_and_reference_parameter: () = {
 @[test]
 let array_element_receiver_evaluates_once: () = {
     let mut counters = [Counter.[ value = 1 ], Counter.[ value = 10 ]]
-    let saved = counters
+    let saved = @clone(counters)
     let mut index: int = 0
     let mut events: int = 0
     counters[{

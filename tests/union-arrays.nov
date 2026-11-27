@@ -39,7 +39,7 @@ let forward: (value: Result([]int, []str)) -> Result([]int, []str) = {
 @[test]
 let binding_assignment_arguments_and_returns: () = {
     let mut source: []mut int = [1, 2]
-    let wrapped: Option([]int) = .some[source]
+    let wrapped: Option([]int) = .some[@clone(source)]
     let bound = wrapped
     let mut assigned: Option([]int) = .none[]
     assigned = wrapped
@@ -84,7 +84,7 @@ let match_and_success_error_propagation: () = {
 @[test]
 let nested_strings_and_arrays_of_unions: () = {
     let mut words: []mut []str = [["hel" + "lo"], []]
-    let mut payload: Payload = .words[words]
+    let mut payload: Payload = .words[@clone(words)]
     let saved = payload
     let items: []Payload = [payload, .numbers[[1, 2]], .none[]]
     words[0] = ["source"]

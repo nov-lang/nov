@@ -43,7 +43,7 @@ let main: () = {
     count += 2
     @println("Live:", live(), read(), "Snapshot:", snapshot)
 
-    let saved = record
+    let saved = @clone(record)
     record.label = "updated"
     record.rows[1] = 9
     @println("Record:", record.label, record.rows, "Saved:", saved.rows)
@@ -85,7 +85,7 @@ let live_global_reads: () = {
 @[test]
 let aggregate_copies_and_replacement: () = {
     record = Record.[ label = "test", rows = [1, 2, 3] ]
-    let saved = record
+    let saved = @clone(record)
     record.rows[0] = 99
     @assert(saved.rows[0] == 1 and record.rows[0] == 99)
     message = .values[[8, 9]]
@@ -106,7 +106,7 @@ let imported_storage_identity: () = {
     same.count += 3
     @assert(shared.count == 13 and same.count == 13)
     shared.counter = shared.Counter.[ value = 1, samples = [2, 3] ]
-    let saved = shared.counter
+    let saved = @clone(shared.counter)
     same.counter.value = 8
     shared.counter.samples[1] = 9
     @assert(shared.counter.value == 8 and same.counter.samples[1] == 9)

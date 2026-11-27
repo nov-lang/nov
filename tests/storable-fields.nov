@@ -1,6 +1,6 @@
 ; nov run tests/storable-fields.nov
 ; nov test tests/storable-fields.nov
-; Finite storable fields copy values recursively, but share closure environments.
+; Inline fields copy by value; array fields and closure environments share storage.
 
 let std = @import("std")
 
@@ -79,13 +79,13 @@ let constructors_updates_and_nested_paths: () = {
 @[test]
 let union_field_arrays_copy_across_calls: () = {
     let mut source: []mut int = [1, 2]
-    let mut report = Report.[ outcome = .ok[source] ]
+    let mut report = Report.[ outcome = .ok[@clone(source)] ]
     let saved = report
     let returned = reportEcho(report)
     source[0] = 90
     let mut extracted = @clone(values(report))
     extracted[0] = 7
-    report.outcome = .ok[extracted]
+    report.outcome = .ok[@clone(extracted)]
     extracted[0] = 99
     @assert(values(report)[0] == 7)
     @assert(values(saved)[0] == 1 and values(returned)[0] == 1)
@@ -113,7 +113,7 @@ let escaping_closures_aliases_and_snapshots: () = {
     @assert(saved.run(2) == 3 and roots[0].value.run(3) == 6)
     @assert(counter().run(1) == 1)
     let mut items: []mut int = [2]
-    let snapshot = items
+    let snapshot = @clone(items)
     let captured = Processor.[ run = (n: int) -> int {
         snapshot[0] + n
     }, outcome = .ok[items], interval = 0..0 ]

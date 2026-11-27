@@ -66,10 +66,20 @@ capacity and zeros removed managed pointer slots. Roots protect input headers an
 new backing across every allocation. Element pointers must be reacquired after
 extend; this runtime does not replace static borrow checking.
 
-The physical representation is active, but ordinary Nov value boundaries still
-insert recursive copies. Source-level shared assignment/argument semantics and
-mutating append remain pending the frontend and production borrow-proof switch.
-`array.h` currently supplies the legacy copied-result operations over these handles.
+Production assignments, arguments, returns, control-flow results and captures
+share these handles. `array.h` routes updates to the shared object: element stores,
+append and clear mutate it; `=` only rebinds the source handle. Structs/unions are
+inline shallow values with shared array fields. Scalars/enums/ranges copy by value;
+strings copy shared immutable descriptors. Array defaults materialize fresh objects
+per constructor. Only explicit `@clone` and retained copied slices detach arrays.
+
+Whole-program alias/borrow proof runs after all bodies and emits source-qualified
+diagnostics. Readonly value traversals protect source objects; reference iteration
+uses array permissions and roots the evaluated object, so callbacks may rebind the
+original variable without redirecting borrowed elements. Cloned/unrelated writer
+callbacks are permitted; true source writes reject. Implicit formatting, equality
+and extrema hooks participate in traversal protection; nested unknown hooks remain
+conservative. No runtime borrow checks or COW are introduced.
 
 ## Explicit clone memo
 
@@ -84,8 +94,9 @@ Their source and target slots temporarily use the arbitrary-removal root registr
 not the LIFO frame stack, so recursive helper frames can pop normally. All memo
 registrations and scratch entries are removed before the clone returns. Cloned
 backing remains GC-managed. Allocation failure uses the standard panic contract.
-Scalar/string/closure-only clones need no memo allocation. Implicit legacy copies
-remain separate and do not use this graph memo.
+Scalar/string/closure-only clones need no memo allocation. Ordinary transfers
+share handles and do not use the memo. References cannot be cloned; `@clone(p.*)`
+explicitly clones a borrowed value without copying its reference capability.
 
 ## Root discipline and C boundaries
 
@@ -143,7 +154,8 @@ reused cannot be distinguished from a current allocation.
 ## Explicit local and parameter reference capabilities
 
 The source contract uses readonly `&T` and mutable-pointee `&mut T`, not `&const T`.
-`&a` infers the mutable-pointee form iff owner `a` is mutable. An explicit
+For whole-local loans, `&a` infers the mutable-pointee form iff binding `a` is
+mutable; array-element loans instead use `[]mut T` versus `[]T` access. An explicit
 `let p: &T = &mutableOwner` downgrades to readonly. Binding mutability is separate:
 `let p = &a` cannot rebind, but `p.* = value` is valid for `&mut T`; `let mut p`
 permits `p = &b` with the same exact reference type (including any explicit
@@ -173,7 +185,7 @@ prototypes are not a source-level foreign ABI. `@[extern]` / `@[export]` referen
 parameters and results remain forbidden. A load snapshots the current target
 before dereference RHS effects. Thus rebinding `p` inside the RHS of `p.* += ...` does not redirect
 the pending store: it updates the old pointee. Explicit reads still yield child
-values with normal recursive-copy semantics and may allocate; borrow creation
+values with normal shallow semantics, including shared array handles; borrow creation
 itself does not clone/allocate its target.
 
 Static NLL/CFG checks keep the captured target loan live through compound RHS
@@ -204,8 +216,9 @@ parameters are not themselves managed roots. Callee mutation updates rooted owne
 storage under the existing root discipline. Multiple reference arguments must not
 possibly alias, even when readonly: `f(p, p)` / `f(&a, &a)` reject. Whole-array
 loans do not infer element disjointness. Unsafe owner changes in later arguments
-reject. Conservative boxed/captured-owner call protection may also reject safe
-calls; no interprocedural effect analysis is promised.
+reject. Whole-program alias/call-effect proof permits cloned/unrelated writers
+and rejects true source writes. Nested unknown hooks and unresolved effects remain
+conservative; acceptance of every safe call is not promised.
 
 Copying (`let q = p`), returning, storing, capturing and reborrowing references
 remain rejected. Reference types are not storable array elements, aggregate
@@ -236,13 +249,12 @@ use adapters with NULL environments. The Nov function type and scalar foreign
 ABI are unchanged; function-valued foreign boundaries remain unsupported.
 
 Environments are repeated arrays of real `void *` fields, rooted before any
-capture allocation. Immutable captures use typed snapshot boxes: array backing is
-cloned recursively through nested records, record elements and union record payloads
-at capture creation; immutable strings share. Mutable captures point to shared typed
+capture allocation. Immutable captures use typed snapshot boxes with shallow
+inline values and shared array handles/string descriptors. Mutable captures point to shared typed
 cells: the defining local and all closures access the same GC allocation, never a
 stack address.
-Ordinary reads of a mutable capture still recursively copy array-bearing values;
-cell sharing is not permission to alias ordinary value results.
+Ordinary reads of mutable captures also copy values shallowly; array results share
+object handles. Static alias proof controls conflicting access, not eager detachment.
 Descriptors trace the managed fields of each box/cell, including nested record
 owners, array backing, strings and function environments. Cells created in loop
 iterations are distinct allocations. Unreachable environment/cell cycles are
@@ -283,7 +295,7 @@ outstanding host allocations to check deterministic cleanup.
 record fields, active union payloads, function signatures and closure captures.
 Native `float` aliases `f32` on 32-bit targets and `f64` on 64-bit targets.
 Both widths are supported by the scalar extern/export ABI. They introduce no GC
-roots or managed pointer fields; existing recursive copy boundaries, closure
+roots or managed pointer fields; existing shallow value boundaries, closure
 sharing and stringify-hook behavior are unchanged.
 
 Generated C guards IEEE storage widths, binary radix, subnormal support and
@@ -308,26 +320,23 @@ Bounded plain/generic records use inline C value structs, not GC allocations for
 the records themselves. Fields support bool/integer/float/rune/enum scalars, immutable
 `nov_string`, acyclic nested records and arrays of supported elements. Record arrays
 and struct payloads of unions may contain these array-bearing records. Nested
-arrays are supported. Layout cycles (including through arrays), direct union/function
-record fields and managed foreign retention remain unsupported. Aggregate depth
+arrays and direct union/function record fields are supported. Layout cycles
+(including through arrays) and managed foreign retention remain unsupported. Aggregate depth
 is bounded at 128, counting nested array edges.
 
-Ordinary value boundaries preserve recursive array independence; immutable string
-backing shares. Storage reads clone when producing independent values, while fresh
-expression temporaries transfer through initialization, argument, return and
-control-flow boundaries without another clone. Readonly field/simple-index
-projections avoid copying the enclosing aggregate. Effectful indices retain
-pre-effect snapshots, including when shared closure cells can mutate the source. Generated typed copy helpers
-clone outer backing and recursively detach array-bearing elements/fields, including
-nested arrays. Tagged unions recursively detach only the active payload's array
-backing, including record payloads; direct array/union/function union payloads
-remain unsupported under the unchanged payload rules. Function values share their
-existing closure environment and captured cells, rather than deep-cloning a
-closure; immutable snapshot/mutable shared-cell capture rules remain unchanged.
-Range values copy bounds and inclusivity by value. Helpers root both input and partially copied
-output across allocations; nested allocations can trigger collection/retry. The
-scalar array helper's one-backing-per-call property does not bound allocations of a
-recursive generated copy.
+Ordinary value boundaries copy records and active union payloads inline and
+shallowly. Array fields share stable object handles; strings share immutable
+descriptors and functions share environments/captured cells. Ranges copy bounds
+and inclusivity by value. Reads, constructors, by-value receivers, arguments,
+returns and captures do not implicitly detach array fields. Effectful evaluation
+retains snapshots of values/handles, not recursively independent backing.
+
+Explicit `@clone` graph-copies reachable arrays through records and active union
+payloads with one memo, preserving repeated aliases. Helpers root both source and
+partially cloned output across allocations and collection/retry. Ordinary transfers
+do not use these recursive helpers. Direct array/union/function union payloads
+are supported; references remain nonstorable. Array defaults materialize separately
+per constructor rather than sharing one prebuilt default object.
 
 Constructor-field shorthand `Type.[width, height]` is an ordinary same-name
 scoped read at the exact expected field type, not an ownership transfer.
@@ -336,12 +345,11 @@ shorthand `Type.[.width]` is rejected. Inferred all-bare `.[x, y]` is positional
 while an explicit assignment plus bare names is named. Contextual named entries
 map to the expected layout regardless of source order. Mixing
 explicit fields preserves source order; omitted defaults follow supplied fields.
-Imported types and generic aliases use the same path. Array backing still copies
-recursively on ordinary reads, borrowed values produce normal read copies, and
-immutable/mutable closure captures retain their existing snapshot/shared-cell
-rules. Explicit constructors use `Type.[field = value]`; contextual named
+Imported types and generic aliases use the same path. Ordinary and borrowed-value
+reads copy array handles shallowly; immutable captures retain handles and mutable
+captures share cells. Explicit constructors use `Type.[field = value]`; contextual named
 `.[field = value]` keeps the expected type and scalar/array literal defaults.
-Anonymous named `.[a = 1]` and positional `.[1, "a"]` values use the same recursive
+Anonymous named `.[a = 1]` and positional `.[1, "a"]` values use the same shallow
 copy/rooting and closure-field sharing rules. Structural identity is ordered names
 and canonical exact types, distinct from nominal types. Even homogeneous `.[1, 2]`
 is a struct, not an array. No tuple access/destructuring, mixed entries, anonymous
@@ -352,8 +360,8 @@ constructor spelling. See `tests/constructor-shorthand.nov` and
 `tests/anonymous-structs.nov`.
 
 The emitter predeclares instruction/slot/merge storage at function scope,
-zero-initializes it, and roots actual `void *owner` and `void *data` fields, flattened
-through inline records and parameters. Repeated element maps trace backing fields
+zero-initializes it, and roots actual string-owner and array-header pointer fields,
+flattened through inline records and parameters. Repeated element maps trace header fields
 inside record elements; each backing allocation traces its own elements. Skipped
 branches therefore contain initialized NULL roots. No `T **` cast, string byte
 pointer or derived interior address is traced. Record/element loans retain their
@@ -362,65 +370,34 @@ added. Whole-record/record-element loans support array-field replacement/append;
 indexed array-field updates through these loans remain unsupported.
 
 Nested mutable-local field paths support replacement, append and indexed updates.
-Append/index updates capture independent target-array snapshots before index/RHS
-effects and store only that field into the current record slot, preserving siblings.
-A terminal index/RHS skips the pending store. Borrowing and GC do not introduce
+Append/index updates retain the evaluated target object before index/RHS effects
+and mutate it; rebinding the field does not redirect the pending update or cause
+snapshot writeback. A terminal index/RHS skips the pending update. Borrowing and GC do not introduce
 implicit mutable receivers. Allocation retry, panic, shutdown and immutable-string
 contracts apply unchanged.
 
-### Last-use transfers and remaining recursive-copy costs
+### Shared transfers and deferred performance work
 
-Last-use copy elimination is approved; broader optimizations remain deferred.
-Copy-on-write is an unaccepted proposal, and explicit `@move` remains deferred.
-Separately, `defer` implementation and array API redesign remain postponed.
+The earlier last-use transfer proof is not the production array ownership contract:
+ordinary boundaries share handles regardless of last use. Runtime payload validity
+checks and precise rooted destinations remain required. Dead temporary roots can
+retain objects until slot reuse/function exit; early root clearing is not implied.
+Explicit graph clones and retained copied slices can still allocate recursively.
+Append still allocates fresh backing in the same header and repeated builders can
+be quadratic; capacity reuse and amortized growth are not promised.
 
-Eager recursive backing copies are a major performance concern, not an optimized
-ownership strategy. Reads, snapshots and updates may copy entire reachable array
-contents repeatedly and keep temporary backing rooted until function exit/reuse.
-Targeted fresh-value and projection elision is implemented and allocation-count
-regressions cover it at O0/O3 with forced GC. Membership projects its RHS without
-cloning existing backing; computed-base effects retain their internal snapshots,
-and managed inputs stay rooted. Contextual literals/construction may still allocate.
-The backend additionally transfers
-proven-detached single-use elements/bases into insertion/replacement, and append
-retains its freshly allocated outer buffer while recursively copying only unproven
-input portions. Append's final RHS read is a rooted readonly projection, avoiding
-an extra outer-buffer clone. Projected backing is not ownership evidence: unproven
-nested portions still copy into the fresh result. The LHS remains a pre-RHS snapshot,
-as do computed RHS bases evaluated before effectful indices. Unproven assignments
-and arbitrary RHS block/control-flow evaluation retain recursive copies.
-The proof counts all IR references and checks recursive freshness.
-A detached indexed-update base may have earlier scalar/length observations before
-exactly one consuming array_set, provided all share conditional/loop execution
-regions. Later reads, escaping projections, repeated consuming operands and region
-crossings reject transfer. Calls, merges and arbitrary storage reads cannot establish
-ownership. It does not trust lowering to have inserted copies in forged IR.
+Whole-program static proof covers aliases, callable effects and traversal loans
+after all top-level and child bodies are available. Value iteration yields shallow
+element values and protects its source graph; reference iteration roots the
+evaluated object and index, independent of later variable rebinding. Source writes
+from callbacks reject, while writers to cloned/unrelated objects are allowed.
+Implicit formatting/equality/extrema hooks protect traversal loans too; nested
+unknown hooks remain conservative. Diagnostics identify the originating source.
+The large struct/union reference-callsite audit remains pending.
 
-A clone may also transfer at a value's last use. Fresh values and final loads of
-private, unboxed local slots are eligible within matching conditional/loop regions.
-Slot initialization/latest assignment must itself transfer owned backing. Earlier
-raw loads may have only completed independent copies or nonescaping scalar reads;
-other aliases, loans, field writes, mutable captures, future loads and globals
-reject the proof. Unknown C caller parameters stay independent. Recursive record
-and active union backing follow the same rules; strings and closure environments
-retain their existing shared semantics.
-
-Elided copies still run allocation-free payload validity checks, including for
-unused results. The normal rooted destination receives the transferred descriptor
-without an intervening safepoint. Dead source root slots can still retain backing
-until function exit; early root clearing is not implemented. O0/O3 allocation-count,
-forged-alias, forced-GC and OOM tests cover these transfers. Snapshot/conservative
-fallback copies remain potentially expensive. No COW, reference counting, source
-move operator or new array API is delivered. See `tests/last-use.nov`.
-
-Ordinary iteration over a direct unborrowed local array retains a rooted readonly
-backing descriptor, avoiding a recursive source clone. Per-element ordinary copies
-still detach when passed, stored or captured. Computed and borrowed sources retain
-snapshot evaluation. The checker prohibits source mutation/conflicting loans and
-centralizes call protection (including methods/conversions/pipes). Pending checks
-retain stable owner slot IDs and validate final boxing state after top-level and
-child bodies are lowered; captures discovered later cannot invalidate earlier
-call checks across loop backedges. Without effect summaries this remains conservative.
+Capacity reuse/APIs, stack promotion, `Seq`, `@move`, truncation and final slice
+views remain deferred. COW is an unaccepted proposal, not the implementation;
+reference counting and broader optimization are not delivered. `defer` remains postponed.
 
 ## Generated storable-value arrays
 
@@ -432,7 +409,9 @@ backend leaves and function signatures still require 8/16/32/64-bit widths; nati
 `int/uint` retain their pointer-width contract. There is no new range annotation
 syntax. Storage support does not grant equality, membership or printing: enums
 retain exact nominal equality/membership alongside existing scalar/string support;
-functions, unions, records, arrays and ranges reject comparisons/membership. Arrays
+records, unions and nested arrays compare structurally when their contents are
+comparable, with nominal equality hooks. Functions, references and ranges have no
+default equality/membership. Arrays
 print recursively when their elements are printable, using scalar/default aggregate
 formatting or exact `(SelfType) -> str` container methods marked `@[stringify]`.
 Marked converters override a value at any depth and stop recursion; malformed or
@@ -461,33 +440,35 @@ operands are checked but not executed and `@TypeOf(@len(...))` yields native
 `uint`. Unbounded range length is rejected. Semantic 128-bit integers do not
 extend the existing reachable backend width support beyond 8/16/32/64 bits.
 
-The array representation uses `nov_array { void *data; uintptr_t len, cap; }`.
+The array representation is a one-word `nov_array` handle to a stable managed
+header containing a traced backing pointer, length and capacity.
 The emitter declares this type for any transitively reachable array type, including
 arrays nested in callback parameter/result signatures. Signature-only callback
 uses need neither the GC helpers nor root frames; unreferenced pooled types emit
 nothing. Runtime emission and function rooting instead depend on direct managed
 parameters, results, or instruction values.
-Only backing storage is managed. Each nonempty allocation has an exact descriptor
+Headers and backing storage are managed. Each nonempty backing has an exact descriptor
 of `cap * sizeof(element)` bytes and element alignment. Scalar elements have zero
 pointer fields; managed elements use owned expanded pointer maps over the entire
-zero-initialized capacity. Maps trace actual string owners, nested-array backing,
+zero-initialized capacity. Maps trace actual string owners, nested-array headers,
 closure environments and managed record/union payload fields, never code pointers,
 static byte pointers or interior addresses.
-Empty backing is NULL and requires no allocation. Size addition/multiplication
-are checked before allocation; self-append copies from rooted inputs into fresh
-backing. Copies and updates are eager, not a copy-on-write or amortized-growth
-optimization. Bool elements are ordinary C bool objects, not bit-packed.
+Empty backing may be NULL, but each fresh empty array has its own allocated
+header identity. Size addition/multiplication are checked before allocation;
+self-append shallow-copies rooted inputs into new backing published in the same
+header. Ordinary handle copies do not allocate. This is neither COW nor an
+amortized-growth optimization. Bool elements are ordinary C bool objects, not bit-packed.
 
 Typed IR owns literal operand lists and represents clone, len, index, slice,
 replacement and append explicitly, with exact element/index/result types and region privacy.
-Array value boundaries clone unless a last-use transfer is proven; returns transfer backing without an
-intervening safepoint after popping the callee frame. The low-level C array helper
-allocates at most one outer backing per call and relies on compiler-rooted inputs;
-recursive generated copies may allocate additional nested backing.
+Ordinary array boundaries share handles; returns transfer rooted handles without
+an intervening safepoint after popping the callee frame. Helpers rely on rooted
+input headers and root replacement backing across allocation. Explicit graph
+clones and retained copied slices may allocate recursively.
 
 The emitter predeclares every managed instruction result at **function scope**,
-initializes all data fields to NULL, and pushes one frame containing their actual
-`void *data` addresses plus every managed parameter's data field before executing
+initializes all managed pointer fields to NULL, and pushes one frame containing
+actual array-header and string-owner slots, including managed parameters, before executing
 any body instruction. No typed-pointer-to-void-pointer slot casts are used.
 Locals, prior arguments, branch merges, snapshots and return values thus remain
 rooted across all allocations, including retry collection. Slots outlive nested
@@ -505,10 +486,11 @@ on **every** allocation, injected allocation failures/retries, strict C11/UBSan,
 
 Array slicing returns the base's exact `[]T` type for every ordinary storable
 element type. It creates fresh recursively independent array backing, not an
-interior pointer, borrowed view or alias. Selected elements use ordinary recursive
-value copies, including nested arrays in records and active union payloads;
-immutable strings and closure environments retain their shared semantics. The
-base is evaluated and snapshotted before start and end, each once left-to-right,
+interior pointer, borrowed view or alias. This retained slice-specific copy path
+recursively copies selected arrays in records and active union payloads, unlike
+ordinary shallow value transfers; immutable strings and closure environments
+retain their shared semantics. The base is evaluated and snapshotted before start
+and end, each once left-to-right,
 so bound effects cannot alter the captured input. Both the base snapshot and
 selected contents may require recursive copies and allocations; this is not an
 optimized or allocation-free view operation.
@@ -534,9 +516,10 @@ costs above. See `tests/array-slices.nov` (five tests),
 regression with the sliced implementation. Immutable string slicing remains an
 allocation-free shared-owner view, not an array-style recursive copy.
 
-Array view/invalidation redesign and alias proposals remain deferred and
-unaccepted. Array truncation APIs, length growth initialization, general pointer
-elements and managed FFI remain deferred. Local references and
+Final array view/invalidation redesign remains deferred and unapproved; shared
+array object handles and production alias-aware proof are active. Array truncation
+APIs, length growth initialization, general pointer elements and managed FFI remain
+deferred. Local references and
 call-scoped reference parameters are delivered; returning and storing references
 remain accepted but unimplemented, as described above. These are not general
 storable aliases.
@@ -545,10 +528,10 @@ arbitrary computed-base writes remain unsupported. Existing scoped stable-owner
 loans allow supported nested-array element updates and replacement; no new borrow
 syntax, reborrows or escaping capabilities are added.
 Managed elements and array-valued record fields use precise element maps and
-recursive generated copies as described above. `tests/storable-arrays.nov` is
-being added; parent validation gates for this expansion remain pending. Existing
-validation descriptions above do not claim that those gates have passed.
-Optimizations beyond approved last-use transfers remain paused; `defer` remains postponed. Namespace `use`
+shallow handle transfers; explicit clones use recursive graph-copy helpers.
+See `tests/storable-arrays.nov` for the element matrix. The large struct/union
+reference-callsite audit is still pending, not a delivered validation claim.
+Broader optimizations remain paused; `defer` remains postponed. Namespace `use`
 syntax remains undecided and its unfinished work stashed, not implemented.
 See the main README for delivered source syntax and copy/evaluation contracts.
 
@@ -591,22 +574,22 @@ sequences, overlong encodings, surrogates, and code points above U+10FFFF with
 `panic: invalid UTF-8`. Validation precedes its output allocation, including for
 direct builtin calls. The public `std.string.fromBytes` first validates in Nov
 and returns `.err[Utf8Error.invalidUtf8]` for malformed input without entering the
-primitive. That recoverable error is not an OOM guarantee: ordinary array-value
-argument/snapshot copies can still allocate and fail before validation.
+primitive. That recoverable error is not an OOM guarantee: ordinary argument
+evaluation can still allocate and fail before validation; ordinary
+array handle snapshots themselves do not allocate.
 
-Each runtime helper allocates at most one exact-length, byte-aligned backing with
-no traced fields; the array result has capacity equal to its length. Array size
-checks and GC allocation overflow/OOM checks apply normally. Generated callers
-root string `owner` or array `data` operands and zero-initialized output slots
-before any allocating operation. There is no safepoint between the helper's
-allocation and installing its returned owner in the rooted output slot. Internal
-C callers must follow the same discipline and must supply valid buffers/lengths;
+Each conversion allocates exact-length byte backing with no traced fields;
+string-to-bytes also creates a stable array header, with capacity equal to length.
+Array size and GC allocation overflow/OOM checks apply normally. Generated callers
+root string-owner or array-header operands and zero-initialized output slots;
+helpers root intermediate backing across header allocation. There is no safepoint
+between a helper's return and installing its returned owner/header in a rooted slot.
+Internal C callers must follow the same discipline and must supply valid buffers/lengths;
 UTF-8 checking does not make this a checked foreign-memory API.
 
 Neither conversion can be elided into input storage, even for single-use input.
-A fresh `string_to_bytes` result is ownership evidence for subsequent array
-transfers only under the emitter's existing use-count and control-region proof;
-reused snapshots still require independent backing.
+Each conversion creates independent storage; later array transfers and snapshots
+share its stable handle without a last-use ownership proof.
 
 Source-free generated-C tests exercise the actual stdlib at O0/O3 with collection
 on every allocation, retained results, managed subviews, mutation isolation,

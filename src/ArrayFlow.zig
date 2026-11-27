@@ -18,8 +18,12 @@ ir: *const Ir,
 functions: []Function,
 types: []TypeFlags,
 origins: []bool,
+deep_origins: []bool,
+contents: []bool,
+contents_unknown: []bool,
 unknown: []bool,
 writes: []bool,
+reads: []bool,
 unsafe_functions: []bool,
 width: usize,
 changed: bool = false,
@@ -89,21 +93,34 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
     const origins = try allocator.alloc(bool, try std.math.mul(usize, count, width));
     errdefer allocator.free(origins);
     @memset(origins, false);
+    const deep_origins = try allocator.alloc(bool, width);
+    errdefer allocator.free(deep_origins);
+    @memset(deep_origins, false);
+    const contents = try allocator.alloc(bool, try std.math.mul(usize, width, width));
+    errdefer allocator.free(contents);
+    @memset(contents, false);
+    const contents_unknown = try allocator.alloc(bool, width);
+    errdefer allocator.free(contents_unknown);
+    @memset(contents_unknown, false);
     const unknown = try allocator.alloc(bool, count);
     errdefer allocator.free(unknown);
     @memset(unknown, false);
     const writes = try allocator.alloc(bool, try std.math.mul(usize, functions.len, width));
     errdefer allocator.free(writes);
     @memset(writes, false);
+    const reads = try allocator.alloc(bool, writes.len);
+    errdefer allocator.free(reads);
+    @memset(reads, false);
     const unsafe_functions = try allocator.dupe(bool, hazards);
     errdefer allocator.free(unsafe_functions);
-    var self: ArrayFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .types = types, .origins = origins, .unknown = unknown, .writes = writes, .unsafe_functions = unsafe_functions, .width = width };
+    var self: ArrayFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .types = types, .origins = origins, .deep_origins = deep_origins, .contents = contents, .contents_unknown = contents_unknown, .unknown = unknown, .writes = writes, .reads = reads, .unsafe_functions = unsafe_functions, .width = width };
     // Rows cover every flow node; columns cover only fresh array-bearing sites.
     var origin: usize = 0;
     for (ir.functions.items, functions) |function, f| {
         if (function.body) |body| for (body.instructions, 0..) |instruction, i| {
             if (freshArraySite(types, instruction)) {
                 self.set(f.values + i)[origin] = true;
+                deep_origins[origin] = instruction.op == .value_clone or instruction.op == .array_clone;
                 origin += 1;
             }
         };
@@ -136,7 +153,35 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
         for (ir.functions.items, functions, 0..) |function, f, index| {
             const body = function.body orelse continue;
             for (body.instructions) |instruction| switch (instruction.op) {
-                .array_extend => |extend| self.write(index, node(f, body, extend.array)),
+                .array_extend => |extend| {
+                    self.write(index, node(f, body, extend.array));
+                    self.read(index, node(f, body, extend.rhs));
+                },
+                .array_index => |read_| self.read(index, node(f, body, read_.array)),
+                .array_len, .iteration_len, .array_clone, .value_clone, .bytes_to_string, .to_string => |value| {
+                    if (self.hasArrays(body.instructions[@backingInt(value)].ty)) self.read(index, node(f, body, value));
+                },
+                .array_slice => |slice| self.read(index, node(f, body, slice.base)),
+                .array_append => |append| {
+                    self.read(index, node(f, body, append.lhs));
+                    self.read(index, node(f, body, append.rhs));
+                },
+                .array_contains => |contains| self.read(index, node(f, body, contains.array)),
+                .binary => |binary| {
+                    if (self.hasArrays(body.instructions[@backingInt(binary.lhs)].ty)) self.read(index, node(f, body, binary.lhs));
+                    if (self.hasArrays(body.instructions[@backingInt(binary.rhs)].ty)) self.read(index, node(f, body, binary.rhs));
+                },
+                .print => |print| for (print.args) |arg| {
+                    if (self.hasArrays(body.instructions[@backingInt(arg)].ty)) self.read(index, node(f, body, arg));
+                },
+                .extremum => |extremum| for (extremum.args) |arg| {
+                    if (self.hasArrays(body.instructions[@backingInt(arg)].ty)) self.read(index, node(f, body, arg));
+                },
+                .borrow_read => |borrow| {
+                    if (node(f, body, borrow)) |n| {
+                        if (self.unknown[n] or nonempty(self.set(n))) self.read(index, n);
+                    }
+                },
                 .array_set => |s| self.write(index, node(f, body, s.array)),
                 .array_clear => |clear| {
                     // An indexed reference can designate a nested array, not
@@ -156,6 +201,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
                     for (targets, 0..) |present, target| if (present) {
                         if (self.unsafe_functions[target]) self.markUnsafe(index);
                         self.unionBits(self.writeSet(index), self.writeSet(target));
+                        self.unionBits(self.readSet(index), self.readSet(target));
                     };
                 },
                 else => {},
@@ -169,8 +215,12 @@ pub fn deinit(self: *ArrayFlow) void {
     self.allocator.free(self.functions);
     self.allocator.free(self.types);
     self.allocator.free(self.origins);
+    self.allocator.free(self.deep_origins);
+    self.allocator.free(self.contents);
+    self.allocator.free(self.contents_unknown);
     self.allocator.free(self.unknown);
     self.allocator.free(self.writes);
+    self.allocator.free(self.reads);
     self.allocator.free(self.unsafe_functions);
     self.* = undefined;
 }
@@ -179,6 +229,9 @@ fn set(self: *const ArrayFlow, n: usize) []bool {
 }
 fn writeSet(self: *const ArrayFlow, f: usize) []bool {
     return self.writes[f * self.width ..][0..self.width];
+}
+fn readSet(self: *const ArrayFlow, f: usize) []bool {
+    return self.reads[f * self.width ..][0..self.width];
 }
 fn unionBits(self: *ArrayFlow, dst: []bool, src: []const bool) void {
     for (dst, src) |*to, from| if (from and !to.*) {
@@ -236,6 +289,39 @@ fn forwardArrays(self: *ArrayFlow, dst: usize, f: Function, body: Ir.Body, value
     // scalars/function handles cannot alias an array merely by sharing a record.
     if (self.hasArrays(body.instructions[i].ty)) self.forward(dst, f, body, value);
 }
+fn projectClone(self: *ArrayFlow, dst: usize, f: Function, body: Ir.Body, source: Ir.ValueId, ty: Ir.TypeId) void {
+    if (!self.hasArrays(ty)) return;
+    const src = node(f, body, source) orelse {
+        self.mark(dst);
+        return;
+    };
+    if (self.unknown[src]) self.mark(dst);
+    // A recursive clone site represents every array it detached, not just the
+    // outer object. Ordinary projections remain unknown: their child handles
+    // may also be reachable through unrelated objects.
+    for (self.set(src), self.deep_origins) |present, deep| if (present and !deep) {
+        self.mark(dst);
+    };
+    self.merge(dst, src);
+    for (self.set(src), 0..) |present, origin| if (present) {
+        self.unionBits(self.set(dst), self.contents[origin * self.width ..][0..self.width]);
+        if (self.contents_unknown[origin]) self.mark(dst);
+    };
+}
+
+fn storeContents(self: *ArrayFlow, f: Function, body: Ir.Body, owner: Ir.ValueId, value: Ir.ValueId) void {
+    if (@backingInt(value) >= body.instructions.len or !self.hasArrays(body.instructions[@backingInt(value)].ty)) return;
+    const dst = node(f, body, owner) orelse return;
+    const src = node(f, body, value) orelse return;
+    for (self.set(dst), 0..) |present, origin| if (present) {
+        self.unionBits(self.contents[origin * self.width ..][0..self.width], self.set(src));
+        if (self.unknown[src] and !self.contents_unknown[origin]) {
+            self.contents_unknown[origin] = true;
+            self.changed = true;
+        }
+    };
+}
+
 fn hasCallable(self: *const ArrayFlow, ty: Ir.TypeId) bool {
     return typeFlags(self.types, ty).callable;
 }
@@ -274,9 +360,28 @@ fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Funct
                 self.link(slot, node(f, body, r.borrow));
             },
             .borrow_store => |s| if (node(f, body, s.borrow)) |borrow| {
+                self.storeContents(f, body, s.borrow, s.value);
                 self.forwardArrays(borrow, f, body, s.value);
             },
-            .array_set => |s| self.forward(dst, f, body, s.array),
+            .field_read, .union_payload => |projection| self.projectClone(dst, f, body, projection.base, instruction.ty),
+            .array_index => |projection| self.projectClone(dst, f, body, projection.array, instruction.ty),
+            .array_set => |s| {
+                self.forward(dst, f, body, s.array);
+                self.storeContents(f, body, s.array, s.value);
+            },
+            .array_extend => |extend| {
+                const ty = self.ir.getType(body.instructions[@backingInt(extend.rhs)].ty);
+                if (ty != null and ty.? == .array and self.hasArrays(ty.?.array.child)) {
+                    // The added children may themselves be shared outside the
+                    // recursively cloned object. Do not retain private proof.
+                    if (node(f, body, extend.array)) |owner| for (self.set(owner), 0..) |present, origin| {
+                        if (present and !self.contents_unknown[origin]) {
+                            self.contents_unknown[origin] = true;
+                            self.changed = true;
+                        }
+                    };
+                }
+            },
             .local_store => |s| if (node(f, body, s.slot)) |slot| {
                 self.forward(slot, f, body, s.value);
             },
@@ -338,12 +443,16 @@ fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Funct
                 self.forward(f.result, f, body, source);
             },
             .call => |call| {
-                const targets = callable.possibleCallees(body, call.callee) orelse {
+                if (callable.possibleCallees(body, call.callee) == null) {
                     self.mark(dst);
-                    // Unknown targets can invoke defined functions with inputs
-                    // absent from the concrete call graph, including array values.
-                    self.taintParameters();
                     self.escapeReferences(f, body, call.args);
+                }
+                // Unknown handles still have exact-signature incoming edges.
+                // Forward actual arguments to those candidates, not TOP to every
+                // formal in the compilation. Escaped callbacks and unknown
+                // environments are separately covered by externalInputs.
+                const targets = callable.incomingCallees(body, call.callee) orelse {
+                    self.taintParameters();
                     continue;
                 };
                 for (targets, 0..) |present, target| if (present) {
@@ -396,8 +505,7 @@ fn write(self: *ArrayFlow, f: usize, source: ?usize) void {
     self.unionBits(self.writeSet(f), self.set(n));
 }
 
-pub fn readSafeFor(self: *const ArrayFlow, callable: *const CallableFlow, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
-    if (instruction >= body.instructions.len or body.instructions[instruction].op != .call) return false;
+fn sourceNode(self: *const ArrayFlow, body: Ir.Body, source: Ir.ValueId) ?usize {
     var owner: ?Function = null;
     for (self.ir.functions.items, self.functions) |function, f| if (function.body) |stored| {
         if (stored.instructions.ptr == body.instructions.ptr and stored.instructions.len == body.instructions.len) {
@@ -405,9 +513,43 @@ pub fn readSafeFor(self: *const ArrayFlow, callable: *const CallableFlow, body: 
             break;
         }
     };
-    const n = node(owner orelse return false, body, source) orelse return false;
-    const ty = self.ir.getType(body.instructions[@backingInt(source)].ty) orelse return false;
-    if (ty != .array or self.unknown[n] or !nonempty(self.set(n))) return false;
+    const n = node(owner orelse return null, body, source) orelse return null;
+    const ty = self.ir.getType(body.instructions[@backingInt(source)].ty) orelse return null;
+    if (ty != .array or self.unknown[n] or !nonempty(self.set(n))) return null;
+    return n;
+}
+
+fn read(self: *ArrayFlow, f: usize, source: ?usize) void {
+    const n = source orelse {
+        self.markUnsafe(f);
+        return;
+    };
+    if (self.unknown[n] or !nonempty(self.set(n))) self.markUnsafe(f);
+    self.unionBits(self.readSet(f), self.set(n));
+}
+
+pub fn exclusiveSafeFor(self: *const ArrayFlow, callable: *const CallableFlow, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
+    if (instruction >= body.instructions.len or body.instructions[instruction].op != .call) return false;
+    const n = self.sourceNode(body, source) orelse return false;
+    const targets = callable.possibleCallees(body, body.instructions[instruction].op.call.callee) orelse return false;
+    for (targets, 0..) |present, target| if (present) {
+        if (self.unsafe_functions[target]) return false;
+        for (self.set(n), self.writeSet(target), self.readSet(target)) |origin, written, read_| if (origin and (written or read_)) return false;
+    };
+    return true;
+}
+
+pub fn functionReadSafeFor(self: *const ArrayFlow, body: Ir.Body, source: Ir.ValueId, function: Ir.FunctionId) bool {
+    const target = @backingInt(function);
+    if (target >= self.functions.len or self.unsafe_functions[target]) return false;
+    const n = self.sourceNode(body, source) orelse return false;
+    for (self.set(n), self.writeSet(target)) |origin, written| if (origin and written) return false;
+    return true;
+}
+
+pub fn readSafeFor(self: *const ArrayFlow, callable: *const CallableFlow, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
+    if (instruction >= body.instructions.len or body.instructions[instruction].op != .call) return false;
+    const n = self.sourceNode(body, source) orelse return false;
     const targets = callable.possibleCallees(body, body.instructions[instruction].op.call.callee) orelse return false;
     for (targets, 0..) |present, target| if (present) {
         if (self.unsafe_functions[target]) return false;

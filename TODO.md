@@ -1,70 +1,46 @@
 # TODO
 
-## Last-use copy elimination; other optimizations deferred
+## Production shared arrays; other optimizations deferred
 
-Last-use copy elimination is approved and implemented for proven fresh values
-and final private-local reads in matching execution regions. Independent value
-semantics remain unchanged; live or unproven sources retain recursive copies.
-Copy-on-write is a deferred **unaccepted proposal**. Explicit moves via `@move`
-are deferred, as are array truncation, capacity APIs and array/slice rework.
-`@clear` is implemented for writable array places, retaining direct-place backing
-and releasing removed managed elements; `+=` still allocates new backing.
-Preserve delivered optimizations and correctness/performance cautions below.
+Ordinary assignments, arguments, returns, control-flow results and captures share
+stable one-word array object handles. Scalars/enums/ranges copy by value; strings
+copy shared immutable descriptors; structs/unions copy inline and shallowly with
+shared array fields. `=` rebinds only; element stores, `+=` and `@clear` mutate
+the shared object. `+` creates a fresh outer object with shallow children.
+Array defaults materialize separately per constructor. Only explicit `@clone`
+and the currently retained copied-slice behavior detach array storage.
 
-Array-valued struct fields are implemented.
-The copy-depth question is settled: ordinary value boundaries eagerly create
-recursively independent array backing through nested arrays, structs, record elements
-and active union record payloads; immutable strings share. These recursive copies are a major
-performance concern, especially repeated snapshots and updates. Targeted copy
-elision now transfers fresh temporaries rather than recloning at binding/call/return
-boundaries; readonly field/simple-index projections avoid enclosing aggregate copies.
-Effectful indices retain snapshots. Readonly membership also projects the RHS
-without cloning existing arrays/fields/borrowed values; contextual literals still
-work, and effectful computed bases retain required internal snapshots. Exact
-allocation-count regressions cover these paths.
-Insertion/replacement now adopt proven-detached single-use temporaries. Append
-keeps its fresh outer buffer and recursively copies only unproven input portions.
-Append's final RHS read projects existing storage without cloning its outer buffer;
-LHS/internal effect snapshots remain, and plain assignments still copy. This does
-not extend projection through arbitrary RHS blocks/control-flow expressions.
-All IR references are counted. Indexed compounds may transfer a detached snapshot
-with one consuming update after earlier nonescaping scalar/length observations in
-the same conditional/loop region. Later reads, aggregate projections, repeated
-consumption and region crossings retain copies. Calls/merges/storage reads are not
-ownership evidence.
-Snapshot copies, conservative fallbacks and more general update paths remain
-potentially costly. The current `std.array.map`/`filter` implementations build
-results by repeated append, which can be quadratic; ordinary by-value argument,
-element and accumulator copies add overhead. Track these costs without changing
-the algorithms now; further optimization is **PAUSED**.
-The approved last-use pass extends these proofs to private unboxed local storage:
-only its final read may transfer, with no surviving raw aliases, borrows, field
-writes or captured cells. Earlier detached copies and scalar observations are
-allowed. Calls/parameters, globals, projections and ambiguous region crossings
-remain conservative. Runtime validity checks and function-scope GC rooting are
-preserved. See `tests/last-use.nov` and `zig build test-cli-last-use`.
-Broader strategies, explicit moves and copy-on-write remain deferred; copy-on-write
-is specifically unaccepted. Preserve observable independence, borrowing and GC safety.
-Separately, `defer` implementation remains explicitly postponed until the user asks to resume.
+Whole-program static proof runs after all bodies, with source-qualified diagnostics.
+Readonly value traversals protect source objects and reachable arrays; reference
+iteration enforces access permissions and snapshots the evaluated array object.
+Callbacks may rebind the original variable without redirecting borrowed elements.
+Writers to cloned or unrelated arrays are allowed; true source writes reject.
+Implicit formatting/equality/extrema hooks protect traversals too; nested unknown
+hooks remain conservative. The large struct/union reference-callsite audit is
+still pending, not completed by this migration.
+
+The earlier last-use copy-elimination work is not the production ownership contract.
+Explicit graph clones and copied slices remain potentially expensive; repeated
+append in map/filter can still be quadratic. Append allocates new backing inside
+the same stable object; `@clear` retains capacity and drops removed managed children.
+Capacity reuse/APIs, stack promotion, `Seq`, `@move`, truncation and final slice
+views remain deferred; COW remains a deferred **unaccepted proposal**. No broader
+optimization work is resumed. `defer` remains explicitly postponed.
 
 Plain/generic acyclic struct array fields support reads, replacement, append and
-indexed replacement/integer compounds on nested mutable-local paths. Updates snapshot
-the array before index/RHS effects, then replace only the target field in the current
-record; sibling changes survive. Existing whole-record/record-element stable loans
-support array-field replacement/append and ordinary recursively copied reads, but
-not indexed field updates. No field-specific loans are added; bounded method
-receiver borrowing is described in the delivered status below. Nested arrays are
-supported; recursive layouts through arrays still reject, and every nested array edge counts toward the aggregate depth bound. Immutable closure
-captures snapshot recursively; mutable captures share a cell, not ordinary read
-results. See `tests/array-fields.nov`.
+supported indexed updates. Updates retain the evaluated object before index/RHS
+effects rather than writing a detached snapshot back into the field. Existing
+whole-record/record-element loans support array-field replacement/append and shallow
+reads, but not indexed field updates. No field-specific loans are added. Nested
+arrays retain layout/depth limits. Immutable captures copy values shallowly with
+shared array handles; mutable captures share cells. See `tests/array-fields.nov`.
 
 ## Current delivered status
 
-Array capabilities are an **incremental enforcement step**, not the full
-`MEMORY.md` migration. Explicit `[]mut T` and `[]T` remain distinct, and
+Production array capabilities use distinct `[]mut T` and `[]T` types, and
 `BodyChecker` / `GenericFunctions` now support writable-to-readonly top-level
 value weakening with exact child types. `Ir.array_readonly` is a zero-copy
-conversion; surrounding ordinary transfers still copy as before. Reverse and
+conversion; surrounding ordinary transfers also share the array object. Reverse and
 nested conversions and function-signature variance reject. Bare generic `T`
 preserves the exact capability; a readonly `[]T` pattern accepts writable outer
 handles. Array access is now enforced independently of binding mutability:
@@ -72,17 +48,17 @@ handles. Array access is now enforced independently of binding mutability:
 parameters; `let mut` permits rebinding. Unannotated `let` arrays infer readonly,
 `let mut` arrays infer writable without upgrading readonly sources. Fresh literals,
 clones and concatenations accept writable context. Element loans use array access;
-whole-handle loans use binding mutability. Runtime shared objects and alias-aware
-safety remain TODO. Library builders and regression fixtures use writable buffers
-and explicit clones where independent writable working storage is needed.
+whole-handle loans use binding mutability. Runtime shared objects and production
+alias-aware static safety are active. Library builders and regression fixtures use
+writable buffers and explicit clones where independent working storage is needed.
 `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
 readonly parameters, returns, `@as`, exact/pattern generics, invariant callbacks,
 effect-free `@TypeOf`, direct bindings/expressions and nested constructor fields.
 The gate runs actual Nov tests in default/debug/release plus semantic and emit-C
 negative cases, including capability inference and mutation rejection.
-Mixed-capability conditionals pass. No future alias visibility is asserted.
+Mixed-capability conditionals pass; shared alias visibility is active.
 
-`@clone(value)` is delivered incrementally: exactly one ordinary operand,
+`@clone(value)` is delivered: exactly one ordinary operand,
 evaluated once, recursively detaching arrays, struct fields and active union
 payloads. Scalars/enums/ranges retain their values; strings share immutable bytes,
 and closures share their existing environment. Explicit cloning preserves repeated
@@ -96,12 +72,10 @@ Expected `[]mut T` / `[]T` annotations can select a fresh top-level array clone'
 capability, but nested child types are invariant. Coverage is in `tests/clone.nov`
 and `zig build test-cli-clone` (default/debug/release, formatting, semantic checks,
 C emission and rejection cases, including generic callbacks/type queries).
-This does **not** deliver shared-array runtime semantics: existing assignments,
-arguments, returns and aggregate construction still implicitly copy recursively.
-Stable one-word array headers, traced backing, empty identities, getter-based
-emission and object-keyed clone memos are delivered. Ordinary implicit copying,
-copied-result append and production alias-aware borrowing still need to switch
-together as described in `MEMORY.md`; source-level shared aliasing is not enabled.
+Stable one-word array headers, traced backing, fresh empty identities, getter-based
+emission and object-keyed clone memos support active shared-array semantics.
+Ordinary transfers preserve aliases; explicit cloning graph-copies arrays while
+preserving internal alias topology, shared strings and closure environments.
 
 Lexical shadowing selects the nearest local/parameter/loop/match binding and
 restores outer user names on scope exit, including types and import namespaces.
@@ -132,7 +106,7 @@ conversions. Numeric wrapping/division/IEEE rules, structural equality and
 array/string addition remain the underlying operators' rules. Predicate negation
 is now named `negate(predicate)`; arithmetic negation uses `neg(value)`. No shifts, new operators, builtins or bit-not hook are added.
 Arguments evaluate eagerly once left-to-right; apply invokes its callback once,
-including void/error results. Recursive result copies remain independent,
+including void/error results. Array results share handles through shallow aggregates,
 closure copies share cells, and `@TypeOf` runs no effects or hooks.
 See `lib/README.md`, `tests/fn.nov` (thirteen tests) and the curated
 `examples/functions.nov` (stdlib apply, arithmetic and add fold callback).
@@ -142,8 +116,8 @@ This does not change slice semantics or settle the unresolved array-view design.
 Array slicing is implemented for all ordinary storable element types, returning
 the base's exact `[]T` type with fresh, recursively independent array backing,
 not a borrow/view. Nested arrays, record fields and active union payloads follow
-ordinary recursive-copy rules; strings and closure environments retain their
-usual sharing. String slicing remains an immutable shared-owner view unchanged.
+the retained recursive slice-copy rules; strings and closure environments retain
+their usual sharing. String slicing remains an immutable shared-owner view unchanged.
 Bounds are exact native signed `int`; negatives are relative to length, omitted
 start is 0 and omitted end is length. `..` is exclusive; `..=` normalizes an
 explicit end, requires it below length, then adds 1. An omitted inclusive end
@@ -160,7 +134,7 @@ suffixes such as `[1, 2][..]` remain unsupported; use a named array or `@as`
 expression, without a grammar expansion. Recursive copies, including the base
 snapshot, remain potentially expensive; no slicing optimization is claimed.
 See `tests/array-slices.nov` (five tests) and `zig build test-cli-array-slices`.
-Array/slice view redesign and alias proposals remain deferred and unaccepted.
+Final array/slice views remain deferred and unapproved; shared object handles are active.
 
 ``std.array.reduce(items: []`T, combine: (`T, `T) -> `T) -> Option(`T)`` is
 implemented as ordinary Nov, without a compiler builtin. Empty input returns
@@ -168,11 +142,12 @@ implemented as ordinary Nov, without a compiler builtin. Empty input returns
 first element seeds a stable left fold, calling `combine(accumulator, item)`
 left-to-right exactly `n - 1` times. Exact element/callback types are required;
 all ordinary storable types work without equality or ordering. Eager once-only
-arguments snapshot the input before callback construction/effects. Recursive
-managed backing is independent, closure cells stay shared, panics propagate,
+arguments retain the evaluated input handle before callback construction/effects.
+Traversals protect source objects; cloned/unrelated writers are allowed. Array
+results otherwise share handles, closure cells stay shared, panics propagate,
 and `@TypeOf` has no effects. Its user-library implementation can now traverse
 `items[1..]` after seeding; the existing reduce regression works with that sliced
-implementation. Ordinary recursive-copy costs, including slicing, remain. See
+implementation. Its retained copied slice can still be expensive. See
 `tests/array-reduce.nov` (five tests), `zig build test-cli-array-reduce`
 (all modes, relocated stdlib, import aliases and negative check/emit-C fixtures),
 and actual-stdlib source-free forced-GC O0/O3/runtime-OOM backend tests.
@@ -197,8 +172,8 @@ Nov with exact same-type arguments and accessible ordering. It validates
 otherwise; then returns lower, upper, or the original value with inclusive bounds.
 Builtin float `<=` rejects either NaN bound (IEEE); a NaN input survives valid
 bounds, as does in-range signed zero. Nominal `<=` is `!(upper < lower)` and needs
-no equality hook. Eager left-to-right arguments, snapshots, independent managed
-results, shared closure cells and effect-free queries retain ordinary semantics.
+no equality hook. Eager left-to-right arguments, shallow snapshots/results,
+shared array handles/closure cells and effect-free queries retain ordinary semantics.
 See `tests/math-clamp.nov` (six tests), `zig build test-cli-math-clamp`
 (all three modes, relocated imports, negative fixtures and reversed/NaN panics),
 and the actual-stdlib source-free forced-GC O0/O3 backend test. No new builtin
@@ -209,7 +184,7 @@ ordinary Nov wrappers: empty input returns `.none[]`, otherwise
 `.some[@min(items)]` / `.some[@max(items)]`. No new builtins or ordering rules:
 even empty input requires ordered `T` (builtin integers/floats or accessible exact
 nominal less-than hooks; no mixed-only/private imported hooks). Exact types,
-first ties/NaNs/signed zero, eager input snapshots, independent recursive backing,
+first ties/NaNs/signed zero, eager input handles, shallow shared-array results,
 shared callback cells and effect-free `@TypeOf` queries follow existing extrema
 and value-copy semantics. See `tests/array-extrema.nov` (six tests),
 `zig build test-cli-array-extrema` (semantic/emit-C rejection fixtures and relocated
@@ -219,8 +194,9 @@ No optimization work is resumed.
 `@min` / `@max` accept one `[]T` or at least two exact `T` values, returning `T`.
 Ordering uses builtin integers/floats or an accessible exact `(T,T)->bool`
 `@[operator(.less_than)]` nominal hook, not mixed-only hooks. Eager left-to-right
-snapshots precede comparisons; array input and managed results preserve ordinary
-copy independence. Stable left folds retain first ties/signed zero, retain leading
+snapshots precede comparisons; array input/results retain shared handles. Static
+traversal checks reject true source writes, allow cloned/unrelated writers and
+remain conservative for nested unknown hooks. Stable left folds retain first ties/signed zero, retain leading
 NaN and ignore later NaNs. Empty typed arrays panic in every mode. Readonly
 `@TypeOf` validates without effects; globals allow known data but reject reached
 custom comparator calls. See `tests/extrema.nov` and `zig build test-cli-extrema`.
@@ -251,11 +227,11 @@ function called from it, including Option's factory.
 
 `std.mem.take(&value)` wraps ``replace(dst, @default(`T))``. It evaluates the
 destination once and the default source before `replace` reads the old value or
-stores the replacement. It returns the old value under ordinary recursive
-value-copy rules, not move semantics: arrays/records retain independent backing,
-while closure copies share captured cells. A factory panic precedes the store.
+stores the replacement. It returns the old value under ordinary shallow
+value rules, not move semantics: arrays share handles, records copy inline,
+and closures share captured cells. A factory panic precedes the store.
 `tests/defaults.nov` contains seven tests covering builtin and declared defaults,
-aliases/generic containers, custom factories, Option, managed-copy independence,
+aliases/generic containers, custom factories, Option, managed-value sharing,
 runtime effects, readonly queries, inferred generics and reference places.
 
 Union match payload bindings use `.variant[name] => expression`, replacing the
@@ -361,7 +337,8 @@ builtins or conversions. See `tests/integer-parsing.nov` (five tests) and
 Array `+` concatenation is implemented for exact matching element types, including
 all ordinary storable elements, contextual empty literals, generic callbacks,
 unevaluated `@TypeOf` and known-data global initializers. Operands evaluate once,
-left to right; recursive value copies remain independent. Existing append runtime
+left to right; the result has a fresh outer object with shallow shared children.
+Existing append runtime
 allocates fresh backing; in-place capacity reuse remains deferred. See
 `tests/array-concat.nov` and `test-cli-array-concat`.
 
@@ -431,9 +408,10 @@ is an ordinary Nov stable insertion sort returning an independent copy. Required
 `less(a, b)` orders a before b (`a < b` ascending, `a > b` descending); ties
 (false both ways) retain source order. All ordinary storable element families
 work with suitable comparisons/keys. Empty/singleton inputs make no comparisons.
-Worst-case O(n²) comparisons/shifts, plus recursive-copy overhead; no builtins or
-optimizations. Source snapshots, eager left-to-right arguments, independent nested
-backing, shared closure environments and natural comparator failure/panic
+Worst-case O(n²) comparisons/shifts, plus explicit graph-clone costs; no builtins or
+optimizations. An explicit clone supplies independent working storage with internal
+alias topology preserved. Eager arguments, traversal protection, shared closure
+environments and natural comparator failure/panic
 propagation retain ordinary language semantics. See `tests/array-sort.nov`
 (nine tests covering boundaries, duplicates/stability, storable types, recursive
 copies, captures, comparison effects and source snapshots). No new string helpers
@@ -467,9 +445,10 @@ source order and returns zero for empty input. Last-index search visits last-to-
 stops immediately on a match and returns its original zero-based unsigned index,
 not a reverse offset; empty/no-match inputs return none. Both require an exact
 `(T) -> bool` predicate and support all storable types without equality or ordering.
-Eager left-to-right arguments snapshot input before callback construction effects;
-callbacks may replace captured owners safely. Recursive copies remain independent,
-closure cells remain shared, and `@TypeOf` performs no argument/callback effects.
+Eager left-to-right arguments retain the input object before callback construction;
+callbacks may rebind captured variables safely, but true traversal-source writes
+reject. Cloned/unrelated writers are allowed. Array handles and closure cells
+remain shared, and `@TypeOf` performs no argument/callback effects.
 See `tests/array-count.nov` and `tests/array-find-last-index.nov` (four tests
 each), covering boundaries, visitation, managed copies, storable families, captures,
 aliases, inference and pure queries. No new builtin or optimization is introduced.
@@ -480,7 +459,7 @@ at the first reverse-order match, and returns canonical `std.Option(T)` or none.
 Empty input invokes no predicate. `take` keeps the first `min(count, len)` elements;
 `drop` discards them. Counts are `uint`, clamped even at maximum `uint`; zero count
 and empty input follow those rules. Results preserve source order and existing
-recursive independent array backing; closure copies still share environments.
+fresh outer arrays with shallow shared children; closures still share environments.
 Inputs are not mutated, and arguments remain eager and left-to-right. See
 `tests/array-selection.nov` (eight tests). These helpers add no compiler
 builtins, reverse iterator, borrowing, extra APIs or optimizations. Repeated string
@@ -491,9 +470,9 @@ case-sensitive, non-overlapping Unicode-scalar separator matching preserves
 leading/trailing/adjacent empty fields. Empty input with nonempty separator gives
 one empty field; no match gives the whole input. Empty separator returns `[text]`,
 including `[""]` for empty text. Arguments remain eager and left-to-right. Field contents are zero-copy
-immutable views with retained owners; output arrays allocate/copy independently.
+immutable views with retained owners; split allocates a fresh outer array.
 Source-free generated-C tests check owner/data identity, forced-GC retention,
-independent array copies and runtime OOM at O0/O3. No compiler semantics,
+fresh split results and runtime OOM at O0/O3. Later array transfers share handles. No compiler semantics,
 normalization or optimization changes were needed for split. See tests/string-split.nov (five tests).
 
 Positional anonymous structs support zero-based `.0`, `.1`, etc. for reads,
@@ -527,8 +506,8 @@ arguments or new compile-time/default evaluation is implemented. Direct callable
 fields evaluate receiver/callee once before argument effects with no injected
 receiver, taking precedence over method lookup. Noncallable fields do not fall
 back to methods. Aliases, pipes, explicit dereferences, generic expected callbacks
-and reference-parameter forwarding preserve ordinary call rules. Copies recurse
-through active union arrays, share closure environments/cells, and copy range
+and reference-parameter forwarding preserve ordinary call rules. Shallow copies
+share active union array handles and closure environments/cells, and copy range
 bounds/inclusivity; exact field replacement and supported nested paths work.
 Formatting accepts direct function-type fields; default printability still requires
 an enclosing hook for functions; ranges print their numeric bounds. See tests/storable-fields.nov (six tests).
@@ -550,10 +529,10 @@ Direct nested union payloads are supported, including Option(Result(T,E)),
 Result(Option(T),E), plain nested tags and std.array.find on union elements.
 Existing exact nominal constructor/capture types and one-layer .! rules apply;
 no automatic flattening, Option/Result conversion or nested pattern syntax.
-Recursive active-payload copies detach nested array backing; inactive by-value
+Shallow active-payload copies share nested array handles; inactive by-value
 fields are zeroed and inactive tags are not inspected. Nonallocating active-tag
-validation precedes allocating copies and formatting; detached array-element
-normalization preserves source backing. Static GC descriptors retain the existing
+validation precedes explicit cloning and formatting; value normalization preserves
+source backing. Static GC descriptors retain the existing
 zero-inactive-pointer-slot invariant in rooted backing (not arbitrary foreign
 poisoned GC pointers). Default printing retains nested tags and user hooks.
 Finite acyclic layout/depth rules remain; direct union struct fields work, while
@@ -562,11 +541,11 @@ tests/nested-unions.nov (six tests).
 
 Direct array union payloads are implemented, including Option([]T), Result([]T,E),
 array-valued errors and nested arrays. Arrays may contain any currently storable
-element within finite acyclic layouts. Existing independent recursive copies,
-active-payload-only cloning, zeroed inactive fields, precise managed-owner roots,
+element within finite acyclic layouts. Shallow shared-array transfers,
+active-payload-only explicit cloning, zeroed inactive fields, precise managed-owner roots,
 matching, .!, type queries, captures and structural printing apply. Immutable
-strings share backing and closure elements share environments. No optimizer or
-alias changes were needed; one shared IR payload gate enables existing machinery.
+strings share descriptors and closure elements share environments. One shared
+IR payload gate enables the payload machinery.
 Nested unions, functions/closures and ranges now work as payloads. Reference
 payloads and recursive array-layout cycles remain unsupported. See tests/union-arrays.nov (six tests).
 
@@ -596,7 +575,7 @@ copy/capture and panic behavior apply. Both can return void success payloads;
 Result can preserve void errors, while the callback input must be nonvoid. No
 compiler or optimizer changes. tests/container-map.nov now has six tests,
 including chained operations, static calls, skipped callbacks, eager construction,
-void outputs and recursive record copies; CLI negatives enforce exact callback
+void outputs and shallow record copies; CLI negatives enforce exact callback
 container/error types and active callback panics propagate in every mode.
 
 Stdlib container transformations are implemented as ordinary generic methods:
@@ -604,8 +583,8 @@ Option.map transforms some; Result.map transforms ok and mapErr transforms err.
 Only the active matching variant invokes its callback, once; other payloads
 propagate unchanged. Receiver snapshots precede eager callback construction.
 Inferred closures, static/instance calls, canonical imported aliases, shared cells
-and recursively independent array-bearing record payloads retain current rules.
-No catching/aliasing or optimizer changes are introduced. Callback parameters and
+and shallow inline record payloads with shared array fields retain current rules.
+No error-catching or optimizer changes are introduced. Callback parameters and
 mapped outputs must be nonvoid supported payload types. Result.map preserves void
 errors via .!; mapErr cannot yet reconstruct a void success payload with existing
 payload-expression syntax. Methods remain demand-specialized. See
@@ -633,8 +612,8 @@ nonnegative literal starts default uint, negative starts int, typed starts retai
 their type. Increment overflow only panics when another value is needed, including
 on continue; completing at MAX is valid. Sources evaluate once left-to-right in
 outer scope. Existing copy/capture/control/result and owner-loan contracts apply,
-including disjoint-owner reference pairs and conservative later-source/captured
-owner checks. Open ranges remain loop-header-only. General iterators and stepped/
+including disjoint-object reference pairs and alias/effect-aware later-source
+checks; safe variable rebinding does not redirect reference sources. Open ranges remain loop-header-only. General iterators and stepped/
 descending ranges remain deferred. See `tests/zip-iteration.nov` (six tests).
 
 `std.array` now also provides `any`, `all`, `find`, `findIndex` and `each`.
@@ -643,7 +622,7 @@ Predicates short-circuit at the first decisive element in source order; empty
 and `std.Option(uint)` respectively, with a zero-based pointer-sized unsigned
 index; absence yields none. `each` requires a void callback and constructs no
 result array. Empty input invokes no callback, but argument expressions remain
-eager and left-to-right. Existing recursive-copy/shared-capture contracts apply.
+eager and left-to-right. Existing shared-array/shallow-value capture contracts apply.
 `find`, `findIndex` and the other helpers support all current array element types,
 including nested arrays, unions, functions/closures and ranges. No new borrowing or optimization is introduced. See
 `tests/array-search.nov` and `lib/README.md`.
@@ -684,7 +663,7 @@ and `%.17g` for `f64`, normalizing `nan`, `inf`, `-inf`, `-0`, not shortest outp
 Generated C guards IEEE width/radix/subnormal support and `FLT_EVAL_METHOD == 0`,
 rejects fast-math and disables FP contraction. Embedding assumes the C numeric
 locale and normal round-to-nearest rounding. Float leaves add no GC roots;
-recursive copying and stringify hooks remain unchanged. See README's
+shallow value transfers and stringify hooks remain unchanged. See README's
 [float contract](README.md#floats) and `tests/floats.nov`.
 
 Bounded `@TypeOf(x)` is implemented in `TypeResolver`, `BodyChecker` and
@@ -747,7 +726,7 @@ remain eager and left-to-right, even on empty input.
 Ordinary functions, capturing closures and inferred generic closures/local generic
 functions work within bounded inference; typed inputs/seeds supply exact constraints
 before integer fallback, with remaining ambiguity diagnosed and no coercion. Ordinary
-recursive array independence remains intact through structs/union payloads;
+shared array handles remain intact through shallow structs/union payloads;
 function/closure copies share environments and mutable cells. No aliasing pointer
 mutation or error/panic catching is added; callback failures propagate normally.
 `tests/array-helpers.nov` contains a runnable regression and six tests; see README
@@ -797,8 +776,8 @@ exact nominal snapshots evaluated once before explicit arguments; reference
 receivers use the step 3 call-scoped borrowing rules. Fields retain lookup precedence.
 Ordinary closures inside generic bodies capture substituted concrete types;
 local generic signatures can also introduce their own inferred variables.
-Generic template captures happen once at creation: immutable values snapshot
-recursively independent arrays (strings share), while mutable cells are shared
+Generic template captures happen once at creation: immutable values copy shallowly
+with shared array handles and strings, while mutable cells are shared
 across all specializations and copied specialized functions. Specialization and
 copying never recapture. Runtime factory/loop evaluations have distinct
 environments; escaping specialized values retain them and their contents through
@@ -827,8 +806,8 @@ storable; `f32`/`f64` are supported. Semantic integers extend through 128 bits;
 reachable backend widths remain 8/16/32/64, including nested layouts and function
 signatures. Range arrays can be annotated `[]..T`; integer fallback follows the
 context-first rules above.
-Nested arrays copy recursively independently; tagged union copies detach only
-active payload array backing, including record payloads containing arrays. Existing
+Nested arrays share object handles; tagged unions copy inline and shallowly,
+sharing array handles in active payloads, including record fields. Existing
 union payloads now include arrays, nested unions, functions/closures and ranges;
 reference payloads remain unsupported. Function copies share existing environments/captured cells rather
 than deep-cloning closures; immutable capture snapshots and mutable shared cells
@@ -858,7 +837,7 @@ reads ordinary same-name scoped values with the field's exact expected type.
 It mixes with explicit fields in source order; omitted defaults follow supplied
 fields. Imported types and generic aliases work. Unknown/out-of-scope names
 reject even when a default exists; unknown/duplicate/missing/mistyped fields retain
-normal diagnostics. Array deep-copy/read-copy behavior, borrowed-value reads and
+normal diagnostics. Shared array-handle reads, borrowed-value reads and
 closure capture rules are unchanged. Union/enum payload grammar is unchanged;
 no new `use`/`pub` syntax is added. Contextual and anonymous structs are now
 supported under the breaking constructor contract below.
@@ -905,8 +884,9 @@ See tests/tests.nov and README.
 
 Explicit local references cover every supported non-void runtime value type:
 bool, integers, floats, runes, strings, enums, structs/unions, arrays, ranges and
-functions. `let p = &a` infers `&mut T` iff owner `a` is mutable, otherwise `&T`
-(readonly, not `&const T`). Readonly locals/parameters are borrowable. An explicit
+functions. Whole-local `let p = &a` infers `&mut T` iff binding `a` is mutable,
+otherwise `&T` (readonly, not `&const T`); array-element loans instead follow
+`[]mut T` versus `[]T` access. Readonly locals/parameters are borrowable. An explicit
 `let p: &T = &mutableOwner` safely downgrades to readonly; an immutable owner cannot
 provide `&mut T`. Binding `mut` is independent: `let p = &a` cannot rebind but
 `p.* = value` works for a mutable pointee; `let mut p = &a` allows `p = &b` with
@@ -948,9 +928,9 @@ Caller loans and managed-owner
 roots span remaining argument evaluation and the entire call, including forwarding.
 Multiple reference arguments must not possibly alias even when readonly:
 `f(p, p)` / `f(&a, &a)` reject, as do unsafe later-argument owner changes. Array
-loans remain whole-owner, without element disjointness. Existing conservative
-boxed/captured-owner call protection may reject safe calls; no interprocedural
-effect analysis is promised.
+loans remain whole-object, without element disjointness. Whole-program alias and
+call-effect proof permits cloned/unrelated writers and rejects true source writes;
+nested unknown hooks and unresolved effects remain conservative.
 
 Runtime target loads capture the current handle before dereference RHS effects:
 rebinding `p` to `b` inside `p.* += ...` still updates the old pointee. The captured
@@ -970,7 +950,8 @@ ordinary first-class reference values. Internal Nov C prototypes use typed point
 but source `@[extern]` / `@[export]` reference parameters/results remain forbidden.
 Stable owner roots retain managed backing for handles and captured target
 snapshots. No runtime reference-validity checks or interior GC roots are
-introduced; ordinary copies and pre-borrow snapshots remain independent. Nonlocal,
+introduced; ordinary copies and pre-borrow snapshots share array handles,
+with conflicting alias access checked statically. Nonlocal,
 void and temporary sources, references to references and general pointers remain
 unsupported. No manual memory management, pointer arithmetic, null references or
 unsafe dereference is introduced.
@@ -1016,12 +997,12 @@ parameters, canonical declaration+argument identity through aliases/imports,
 concrete fields/defaults, finite nested instances, direct Box(T).[...] constructors,
 @This/Self and demand-specialized methods. They work in arrays and Option/Result
 payloads with existing value-copy/GC rules. See tests/generic-structs.nov.
-Array-valued fields now use recursive independent copies, including concrete array
+Array-valued fields share stable object handles, including concrete array
 type arguments; contextual named constructors are supported. Value generics and
 general comptime remain deferred.
 
-Growable []str and acyclic nested-record arrays are executable with independent
-element storage and shared immutable string backing. Index values and replacements,
+Growable []str and acyclic nested-record arrays share stable objects at ordinary
+value boundaries, with shared immutable string descriptors. Index values and replacements,
 append, literal inference, copies/returns and managed owner tracing work. String
 membership compares bytes, including UTF-8/NUL; record membership/equality now
 uses recursive structural comparison or explicit nominal hooks. Indexed string
@@ -1029,7 +1010,7 @@ compounds remain unsupported. Owned expanded GC pointer maps cover
 all managed capacity slots, with checked alignment/size/OOM and zeroed owners.
 Nested/enum/union/function/closure and inferred range arrays now work under the
 storable-array contract above; escaping element aliases remain unsupported. Record
-elements may contain supported array fields with recursively independent backing.
+elements may contain supported array fields with shared object handles.
 See tests/managed-arrays.nov. Generic structs now work with supported field types.
 
 Acyclic nested nominal struct fields and mutable-local nested field paths now work,
@@ -1046,7 +1027,8 @@ Direct mutable-local struct fields support exact bool/integer/float/rune/string/
 integer +=/-=/*=//=/%= and string +=. Compounds snapshot the old field before RHS;
 final stores change only that field in the current local, preserving other-field
 and whole-record RHS changes. Terminal RHS skips the pending operation/store.
-Copies remain independent, strings share immutable storage, and string owners stay
+Inline record copies remain separate but array fields share; strings share
+immutable storage, and string owners stay
 rooted. Bounded local element borrows also mutate fields; ordinary immutable
 parameters and general temporary/pointer mutation remain unsupported. Exact
 reference-receiver methods use the bounded step 3 borrowing rules.
@@ -1170,9 +1152,10 @@ display `iN`/`uN` at native width, and generic instances display `Box(bool)`.
 Inline `[]int` in interpolation remains outside the existing parser grammar;
 a type alias works.
 
-After ordinary evaluation/value copies, direct default aggregate printing streams
-without building a formatting string, but nested hooks can allocate, copy values
-and have user-code effects. Interpolation uses one-pass rooted string accumulation
+After ordinary evaluation/shallow value transfers, default aggregate printing
+streams without building a formatting string. Nested hooks may allocate and run
+user code, but traversal protection rejects source writes, permits cloned/unrelated
+writers and remains conservative for nested unknown hooks. Interpolation uses one-pass rooted string accumulation
 and concatenations, not measurement plus one allocation; hooks execute once, not
 once per pass. Outer chunk concatenations retain their existing costs. See `tests/printing.nov` and
 `tests/structured-errors.nov` for printing and record success/error payloads,
@@ -1242,7 +1225,7 @@ visibility. C value layouts/root frames retain every string owner in
 parameters, temporaries, local slots, global storage and control-flow merges.
 Record globals support data-only initialization; container constants/types and
 general C FFI layouts remain deferred. Nested structs, array fields and record
-arrays are delivered under the recursive value-copy rules above. See README's executable struct
+arrays are delivered under the shallow value-transfer rules above. See README's executable struct
 contract; the older broader syntax examples below are not delivery claims.
 
 Executable scalar status: integer binary `&`, `|`, `^` and unary `~` support
@@ -1609,7 +1592,7 @@ let Todo = struct {
 Implemented: `(value: int) -> int { ... }` and `() { ... }` function expressions,
 inferred function bindings, nonrecursive local definitions, higher-order calls and
 escaping automatic captures. Immutable bindings/parameters snapshot by value
-(independent arrays, shared immutable strings); mutable bindings share GC-managed
+(shared array handles and immutable string descriptors); mutable bindings share GC-managed
 cells. Function copies/arguments share environments, without recopying captures.
 Transitive captures, generic methods, source-free IR and forced-GC/OOM paths have
 regression coverage. Local generic expressions and typed local declarations now
@@ -1733,22 +1716,22 @@ if expr |val| {
 
 Growable `[]T` value arrays now cover all existing storable runtime types under
 the current delivered contract above, with
-pointer-sized uint len/cap, native int negative indexing, independent copies at
-value boundaries, literals (including context-typed empty arrays),
+pointer-sized uint len/cap, native int negative indexing, shared one-word object
+handles at value boundaries, literals (including context-typed empty arrays),
 `@len(values)` element counts as native `uint`, mutable element replacement and
 self-safe `+=` append and nonmutating `+` concatenation. Formatting now covers supported array annotations (including
 nested arrays), literals, indexing, `@len(value)` calls and direct
 indexed replacement and integer element `+=`, `-=`, `*=`, `/=`, `%=`, with
 token/comment/AST preservation and first-pass idempotence. Integer element compounds
 now execute using one pre-index array snapshot and one index evaluation, reading
-the old element before the RHS and replacing the local with the updated snapshot
-afterwards. Plain replacement retains its final-update bounds check; compounds
+the old element before the RHS and mutating the captured object afterwards;
+rebinding the original local does not redirect the pending update. Plain replacement retains its final-update bounds check; compounds
 check on the pre-RHS read. No new memory forms are introduced. See README's
 executable subset for precise limits and evaluation order. The proposals below
 remain proposals; array truncation APIs, length growth initialization,
-array views/redesign, general pointer elements/aliases
+final array views/redesign, general pointer elements
 and capacity APIs are still deferred. Copied array slicing is delivered; the
-view/alias proposals remain unaccepted. Safe reference passing is delivered alongside
+final-view proposals remain unaccepted; shared handles are delivered. Safe reference passing is delivered alongside
 local `&T` / `&mut T` references. Returning/storage remain accepted future work;
 reference returns are explicitly postponed pending an escape-lifetime decision.
 All further optimizations remain paused.
@@ -1763,10 +1746,11 @@ but user equality hooks may allocate or have side effects. Formatter support is
 syntactic only. Functions/closures, references and ranges have no default equality;
 pointer elements, conversions and general iterator protocols remain unsupported.
 
-Side note about mutability. A constant array cannot be modified in any way, its
-values are constant too. A mutable array can be reassigned/extanded and its
-values can be modified. Explicit local references to arrays use readonly `&[]T`
-or mutable-pointee `&mut []T`, with `p.*[i]` access and independent binding `mut`;
+Array access and binding mutability are independent: `[]T` is readonly through
+that handle, while `[]mut T` permits element stores/append/clear even on `let`
+bindings and parameters. `let mut` permits handle rebinding, not capability upgrades.
+References to array handles use `&[]T` / `&mut []T` (or writable array types),
+with `p.*[i]` access governed by array capability and handle rebinding by the loan;
 see the delivered reference contract above. Older `*` / `*mut` sketches below
 remain separate proposals, not current reference syntax.
 
@@ -1786,7 +1770,7 @@ TODO:
   - `let x: []uint = [1].repeat(50)` x is an array of 50 uint with value 1
 
 Approved executable storage contracts supersede the earlier shared-layout proposal:
-arrays have independent scalar backing with native `uint` len/cap; strings share
+arrays share stable one-word objects owning backing and native `uint` len/cap; strings share
 immutable UTF-8 byte backing and no exposed capacity; public `@len(text)` scans for the
 native `uint` Unicode scalar count, not the internal byte length.
 See README and src/runtime/README.md for the implemented root/ownership model.
@@ -1838,7 +1822,7 @@ String slicing is implemented as immutable shared-owner views (see above).
 Array slicing is implemented as fresh recursively copied `[]T` values, not views
 or references; see the current delivered status and README's Slice section.
 
-Deferred, unaccepted view/alias redesign reference:
+Deferred, unaccepted final-view redesign reference:
 https://docs.vlang.io/v-types.html#array-slices
 
 Unaccepted array proposal (not current semantics): slicing creates a ref by
@@ -1918,8 +1902,8 @@ an exactly compatible break or exhaustion result with bidirectional inference.
 `else` runs on condition false, including zero iterations, and is skipped by break
 or return. It is outside the completed loop's control scope: its break/continue
 target an outer loop or diagnose. Terminal exhaustion paths do not contribute a
-merge value. Arrays copy at value boundaries; strings share. Conditional loops
-without `else` remain void and reject value breaks; unconditional `else` remains
+merge value. Arrays share handles at value boundaries; strings share descriptors.
+Conditional loops without `else` remain void and reject value breaks; unconditional `else` remains
 rejected. Bounded ascending `loop i in start..end { ... }` and
 `loop i in start..=end { ... }` are implemented with
 once-only left-to-right endpoint snapshots, an immutable per-iteration index (or
@@ -1936,8 +1920,8 @@ without `else` yield void and reject value breaks. Both range forms now support
 generic loop semantics. Normal exhaustion (including empty/reversed ranges and
 inclusive MAX completion/continue) runs fallback once; source break/return skip it.
 The fallback is outside the completed loop's control scope and cannot see its
-index; bounds retain the parent scope. Arrays copy, strings share rooted storage,
-and terminal fallback paths contribute no merge value. See
+index; bounds retain the parent scope. Arrays share handles, strings share rooted
+storage, and terminal fallback paths contribute no merge value. See
 `tests/range-search.nov`. Explicit range continuations,
 stored unbounded ranges, stepped/descending ranges, general iterators, reference
 iteration over ranges and labels remain rejected. Zip and loop-only open range
@@ -1947,22 +1931,24 @@ membership containers. See README for syntax.
 
 Array/string iteration is implemented:
 `loop item in items` evaluates the iterable once. Array items are immutable
-copies using normal element-copy rules; source array mutation and new conflicting
-loans are statically rejected. Direct unborrowed local arrays now retain rooted
-readonly descriptors without deep-copying their source backing; yielded values
-retain normal copy semantics. Computed/borrowed sources keep snapshot evaluation.
-All calls (methods/conversions/pipes included) are checked against finalized boxing
-state, so later captures cannot bypass protection on loop backedges.
+shallow values, including shared handles for array-valued items. The source object
+is rooted and protected statically, including aliases and reachable arrays.
+Whole-program proof runs after all bodies, including callback and implicit-hook
+effects: actual source writes reject, cloned/unrelated writers are allowed,
+and nested unknown hooks remain conservative. Computed/borrowed sources retain
+once-only evaluation.
 Strings yield scalar `rune` values using a forward
 UTF-8 cursor, O(n) for the full traversal; rebinding the immutable string source
 is safe and cannot change the captured traversal.
 
 `loop &item in items` accepts only unborrowed local array owners. Its scoped,
-nonescaping reference uses a stable owner/index; mutable locals permit element
-writes and immutable locals permit only reads. The exclusive whole-array loan
-makes the owner unavailable in the body, including readonly iteration. No
+nonescaping reference retains the evaluated object/index; `[]mut T` permits writes
+and `[]T` permits only reads, independent of binding mutability. The exclusive
+whole-object loan protects the source even for readonly iteration. A callback may
+rebind the original variable safely without redirecting borrowed elements, but
+may not write the borrowed object through an alias. No
 reference iteration over strings, ranges, temporaries or references/reborrows.
-Reference bindings have owner-derived `&T` / `&mut T` types; all element reads
+Reference bindings have array-capability-derived `&T` / `&mut T` types; all element reads
 and writes use `item.*` (for example `item.* += 1`). Bare `item` cannot be copied,
 passed, returned, stored or captured. Explicit pointee reads copy values normally.
 Both forms preserve exhaustion `else`
@@ -2010,9 +1996,11 @@ protocol.
 
 ## Use after realloc / iterator invalidation
 Current array iteration prevents source mutation/new conflicting loans statically;
-reference iteration exclusively borrows its local array owner. It does not promise
-that mutation-during-iteration examples below work. General iterator invalidation
-and growable aliases remain future design work.
+reference iteration exclusively borrows the evaluated array object, not the current
+variable binding. Callbacks may safely rebind that variable without redirecting
+borrowed elements; true object writes still reject, while cloned/unrelated writers
+are allowed. This does not approve the mutation-during-iteration examples below
+or general iterator/invalidation APIs.
 
 Historical proposal:
 - make it work by definition for all primitives (i.e. everything but iterators)
@@ -2196,8 +2184,8 @@ use the delivered call-scoped borrowing rules above.
 Local generic expressions ``(value: `T) -> `T { ... }`` and typed local declarations
 ``let identity: (value: `T) -> `T = { value }`` support direct calls, concrete
 expected-function-type specialization and contextual generic callbacks. Captures
-happen once at creation, including for unused templates: independent immutable
-array snapshots/shared strings, and mutable cells shared across specializations
+happen once at creation, including for unused templates: shallow value snapshots
+with shared arrays/strings, and mutable cells shared across specializations
 and copied specialized values. Factory/loop evaluations create distinct
 environments; GC retains escaped specialized values and transitive captures.
 Existing inference limits, borrowing restrictions and exact-type rules still apply.

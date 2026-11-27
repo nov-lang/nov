@@ -38,7 +38,7 @@ let constructions_have_independent_arrays: () = {
 @[test]
 let explicit_overrides_and_value_copies: () = {
     let mut value = Settings.[ labels = ["custom"], rows = [[8]] ]
-    let saved = value
+    let saved = @clone(value)
     value.labels[0] = "changed"
     value.rows[0] = [9]
     @assert(saved.labels[0] == "custom" and saved.rows[0][0] == 8)

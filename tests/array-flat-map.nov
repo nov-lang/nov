@@ -61,7 +61,7 @@ let storable_outputs_and_shared_closures: () = {
 @[test]
 let snapshots_inference_and_queries: () = {
     let mut source = [1, 2]
-    let result = std.array.flatMap(source, (x) {
+    let result = std.array.flatMap(@clone(source), (x) {
         source = [9]
         [x]
     })

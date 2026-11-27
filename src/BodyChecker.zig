@@ -124,13 +124,9 @@ pub fn lower(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, constants: []c
     const result = emitter.values.get(body_node) orelse return error.InvalidValueId;
     const function = functions[tableIndex(module, id)] orelse return error.InvalidFunctionId;
     const body: Ir.Body = .{ .instructions = emitter.instructions.items, .result = result };
-    // Structural/type verification precedes the control-flow borrow proof.
+    // Publish structurally valid bodies; the completed program owns borrow proof.
     try ir.verifyBodyStructure(function, body);
-    if (try ir.borrowConflict(body)) |conflict| {
-        try module.diagnostics.append(module.allocator, .{ .tag = .borrow_conflict, .span = conflict.access, .related = conflict.origin });
-        return false;
-    }
-    try ir.setFunctionBody(function, emitter.instructions.items, result);
+    try ir.publishFunctionBody(function, emitter.instructions.items, result);
     return true;
 }
 
@@ -145,12 +141,12 @@ pub fn lowerGlobalInitializer(module: *Module, ir: *Ir, types: []const ?Ir.TypeI
     var emitter: Emitter = .{ .allocator = arena.allocator(), .constants = constants, .functions = functions };
     if (try globalInitializer(module, ir, types, id, &emitter, null) == null) return false;
     const node = module.source.ast.decl(module.getDeclaration(id).?.node).ast.init_node;
-    try ir.setFunctionBody(initializer, emitter.instructions.items, try emitter.value(node));
+    try ir.publishFunctionBody(initializer, emitter.instructions.items, try emitter.value(node));
     return true;
 }
 
 // GlobalInitializers validates and orders the data-only initializer graph before
-// this walk. Reuse ordinary expression typing and value-copy semantics here.
+// this walk. Reuse ordinary expression typing and shared-handle transfers here.
 fn globalInitializer(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, id: Module.DeclId, emitter: ?*Emitter, sema: ?*Sema) Error!?Ir.TypeId {
     const declaration = module.getDeclaration(id) orelse return error.InvalidGlobal;
     const full = module.source.ast.decl(declaration.node).ast;
@@ -166,7 +162,6 @@ fn globalInitializer(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, id: Mo
     } else try context.inferredArrayContext(full.init_node, full.is_mutable, 0);
     const ty = (try context.expression(full.init_node, expected, 0)) orelse return null;
     if (!Ir.isArrayElement(ir.getType(ty).?)) return context.fail(.unsupported_global_initializer, full.init_node, null);
-    try context.copyNode(full.init_node, ty);
     return ty;
 }
 
@@ -241,25 +236,12 @@ pub fn inferClosureType(module: *Module, ir: *Ir, ref: GenericFunctions.Ref, exp
 }
 
 const Emitter = struct {
-    const IterationCall = struct { owner_slot: Ir.ValueId, call_span: Ir.Span, origin: Ir.Span };
-
     allocator: std.mem.Allocator,
     constants: []const ?Ir.ConstId,
     functions: []const ?Ir.FunctionId,
     instructions: std.ArrayList(Ir.Instruction) = .empty,
     values: std.AutoHashMapUnmanaged(Ast.Node.Index, Ir.ValueId) = .empty,
     dereferences: std.AutoHashMapUnmanaged(Ast.Node.Index, Ir.ValueId) = .empty,
-    iteration_calls: std.ArrayList(IterationCall) = .empty,
-
-    fn validateIterationCalls(self: *const Emitter, module: *Module) Error!bool {
-        for (self.iteration_calls.items) |call| {
-            if (!self.instructions.items[@backingInt(call.owner_slot)].boxed) continue;
-            try module.diagnostics.append(module.allocator, .{ .tag = .borrow_conflict, .span = call.call_span, .related = call.origin });
-            return false;
-        }
-        return true;
-    }
-
     fn append(self: *Emitter, ty: Ir.TypeId, span: Ir.Span, op: Ir.Operation) Error!Ir.ValueId {
         if (self.instructions.items.len == std.math.maxInt(u32)) return error.TooManyEntries;
         const id: Ir.ValueId = @fromBackingInt(@intCast(self.instructions.items.len));
@@ -349,10 +331,6 @@ fn checkInner(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, id: Module.De
         _ = try context.fail(.noreturn_completion, function.body, declaration.name_span);
         return false;
     }
-    if (checked and !context.terminated) try context.copyNode(function.body, ty.function.result);
-    if (checked) if (emitter) |output| {
-        if (!try output.validateIterationCalls(module)) return false;
-    };
     return checked;
 }
 
@@ -752,10 +730,9 @@ const Context = struct {
                 source.instructions.items[@backingInt(slot)].boxed = true;
                 break :blk slot;
             } else blk: {
-                var value = if (outer.slot) |slot|
+                const value = if (outer.slot) |slot|
                     try source.append(outer.known.ty, outer.name_span, .{ .local_load = slot })
                 else if (outer.value) |value| value else if (outer.initializer) |initializer| try source.value(initializer) else try source.append(outer.known.ty, outer.name_span, .{ .parameter = outer.index });
-                if (try self.ir.needsArrayCopy(outer.known.ty)) value = try source.append(outer.known.ty, outer.name_span, .{ .array_clone = value });
                 break :blk value;
             };
             try self.capture_values.append(self.module.allocator, value);
@@ -897,7 +874,7 @@ const Context = struct {
             self.ir.functions.items[@backingInt(id)].is_closure = true;
             self.ir.functions.items[@backingInt(id)].captures = try self.ir.allocator.dupe(Ir.Capture, child.captures.items);
             const value = try emitter.append(unit, self.irSpan(node), .{ .constant = try self.ir.internConstant(.{ .ty = unit, .value = .void }) });
-            try self.ir.setFunctionBody(id, emitter.instructions.items, value);
+            try self.ir.publishFunctionBody(id, emitter.instructions.items, value);
             try outer.record(node, carrier_type, self.irSpan(node), .{ .closure_init = .{ .function = id, .captures = try outer.allocator.dupe(Ir.ValueId, child.capture_values.items) } });
             template.environment = try outer.value(node);
         }
@@ -1089,16 +1066,15 @@ const Context = struct {
             for (names) |name| if (try child.captureBinding(name, node) == null) return null;
         }
         if (try child.expression(function.body, .{ .ty = signature.result }, depth + 1) == null) return null;
-        if (!child.terminated) try child.copyNode(function.body, signature.result);
         if (self.emitter) |outer| {
-            if (!try emitter.validateIterationCalls(self.module)) return null;
             const name = try std.fmt.allocPrint(arena.allocator(), "$closure{d}", .{self.ir.functions.items.len});
             const id = try self.ir.addFunction(name, ty, self.irSpan(node));
             const captures = try self.ir.allocator.dupe(Ir.Capture, child.captures.items);
             self.ir.functions.items[@backingInt(id)].captures = captures;
             self.ir.functions.items[@backingInt(id)].is_closure = true;
             self.ir.functions.items[@backingInt(id)].environment_layout = if (self.specializing) |template| template.layout else null;
-            try self.ir.setFunctionBody(id, emitter.instructions.items, try emitter.value(function.body));
+            try self.ir.verifyBodyStructure(id, .{ .instructions = emitter.instructions.items, .result = try emitter.value(function.body) });
+            try self.ir.publishFunctionBody(id, emitter.instructions.items, try emitter.value(function.body));
             if (self.specializing) |template| {
                 const env = (try self.templateEnvironment(template, node)) orelse return null;
                 _ = outer.values.remove(node);
@@ -1463,7 +1439,6 @@ const Context = struct {
     }
 
     fn emitOperator(self: *Context, node: Ast.Node.Index, hook: PrintableHook, lhs: Ir.ValueId, rhs: ?Ir.ValueId) Error!?Ir.ValueId {
-        if (!try self.checkCallEffects(node)) return null;
         const emitter = self.emitter.?;
         const callee = try emitter.append(hook.signature, self.irSpan(node), .{ .function_ref = emitter.functions[@backingInt(hook.method)] orelse return error.InvalidFunctionId });
         const args = try emitter.allocator.alloc(Ir.ValueId, if (rhs != null) 2 else 1);
@@ -1560,7 +1535,6 @@ const Context = struct {
         if (self.terminated) return true;
         if (!try validateLocalType(self.module, self.ir, node, ty)) return false;
         const known = annotation orelse Known{ .ty = ty };
-        try self.copyNode(decl.init_node, ty);
         const slot = if ((decl.is_mutable or try self.ir.needsArrayCopy(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
             try self.emitter.?.append(ty, self.irSpan(node), .{ .local_slot = try self.emitter.?.value(decl.init_node) })
         else
@@ -2664,7 +2638,6 @@ const Context = struct {
 
     fn valueArgument(self: *Context, node: Ast.Node.Index, expected: ?Known, depth: usize) Error!?Ir.TypeId {
         const ty = (try self.expression(node, expected, depth)) orelse return null;
-        if (!self.terminated) try self.copyNode(node, ty);
         return ty;
     }
 
@@ -2984,7 +2957,6 @@ const Context = struct {
                 if (self.emitter) |emitter| try emitter.record(node, ty, self.irSpan(node), .{ .borrow_read = binding.borrow.? });
             }
         }
-        try self.copyNode(node, ty);
         return true;
     }
 
@@ -3045,40 +3017,7 @@ const Context = struct {
         return Module.recordFieldIndex(record.record, name);
     }
 
-    fn bindingAtSpan(self: *Context, origin_span: Module.Span) ?Binding {
-        var bindings = self.bindings.valueIterator();
-        while (bindings.next()) |binding| if (std.meta.eql(binding.name_span, origin_span)) return binding.*;
-        for (self.locals.items) |local_binding| if (local_binding.previous) |binding| {
-            if (std.meta.eql(binding.name_span, origin_span)) return binding;
-        };
-        for (self.captured_bindings.items) |binding| if (std.meta.eql(binding.name_span, origin_span)) return binding;
-        return null;
-    }
-
-    fn checkCallEffects(self: *Context, node: Ast.Node.Index) Error!bool {
-        const emitter = self.emitter orelse return true;
-        // Any call can invoke a closure that mutates a shared owner cell,
-        // including receiver methods and implicit conversions. A later capture
-        // can box the owner and feed an earlier call through a loop backedge:
-        // retain checks in the emitter arena until final boxing is known.
-        var reservation = self.reservation;
-        while (reservation) |current| : (reservation = current.parent) {
-            if (!current.reads_allowed) continue;
-            if (self.bindingAtSpan(current.owner)) |binding| {
-                if (binding.slot) |slot| {
-                    if (emitter.instructions.items[@backingInt(slot)].boxed) {
-                        _ = try self.fail(.borrow_conflict, node, current.origin);
-                        return false;
-                    }
-                    try emitter.iteration_calls.append(emitter.allocator, .{ .owner_slot = slot, .call_span = self.irSpan(node), .origin = current.origin });
-                }
-            }
-        }
-        return true;
-    }
-
     fn emitCall(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId, call: @FieldType(Ir.Operation, "call")) Error!bool {
-        if (!try self.checkCallEffects(node)) return false;
         const emitter = self.emitter.?;
         const value = try emitter.append(ty, self.irSpan(node), .{ .call = call });
         try emitter.values.put(emitter.allocator, node, value);
@@ -3108,7 +3047,6 @@ const Context = struct {
             const method = selected.method;
             try visited.put(self.module.allocator, ty, selected);
             if (self.emitter) |emitter| {
-                if (!try self.checkCallEffects(node)) return false;
                 const function = emitter.functions[@backingInt(method)] orelse return error.InvalidFunctionId;
                 try self.ir.setTypeEquality(ty, function);
             }
@@ -3126,7 +3064,7 @@ const Context = struct {
         return true;
     }
 
-    fn registerPrintable(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId, visited: *PrintableTypes, top_level: bool) Error!bool {
+    fn registerPrintable(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId, visited: *PrintableTypes, _: bool) Error!bool {
         if (visited.contains(ty)) return true;
         try visited.put(self.module.allocator, ty, null);
         const nominal = self.ir.getType(ty).?;
@@ -3165,9 +3103,7 @@ const Context = struct {
             }
             try visited.put(self.module.allocator, ty, .{ .method = method, .signature = signature_id });
             if (self.emitter) |emitter| {
-                // The root hook goes through emitCall below. Backend-only
-                // nested hooks need the same deferred final-boxing proof.
-                if (!top_level and !try self.checkCallEffects(node)) return false;
+                // Backend-only nested hooks participate in the completed proof.
                 const function = emitter.functions[@backingInt(method)] orelse return error.InvalidFunctionId;
                 try self.ir.setTypeFormatting(ty, try self.printedTypeName(ty, max_recursive_depth), function);
             }
@@ -3552,9 +3488,7 @@ const Context = struct {
         for (args) |arg| {
             if (try self.expression(arg, argument, depth + 1) == null) return null;
             if (self.terminated) return if (expected) |want| want.ty else candidate.ty;
-            try self.copyNode(arg, argument.ty);
         }
-        if (hook != null and !try self.checkCallEffects(node)) return null;
         if (self.emitter) |emitter| {
             const values = try emitter.allocator.alloc(Ir.ValueId, args.len);
             for (args, values) |arg, *value| value.* = try emitter.value(arg);
@@ -3975,11 +3909,10 @@ const Context = struct {
         return self.fail(.literal_needs_type, lhs, null);
     }
 
-    fn copyNode(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId) Error!void {
+    // Slice isolation remains separate from ordinary shared-handle transfers.
+    fn snapshotSlice(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId) Error!void {
         if (!try self.ir.needsArrayCopy(ty)) return;
         if (self.emitter) |emitter| {
-            // These operations already produce independent storage. Their result
-            // is an expression temporary, not another read of its eventual binding.
             var value = try emitter.value(node);
             while (emitter.instructions.items[@backingInt(value)].op == .array_readonly)
                 value = emitter.instructions.items[@backingInt(value)].op.array_readonly;
@@ -3987,22 +3920,12 @@ const Context = struct {
                 .array_clone, .value_clone, .array_literal, .array_slice, .array_set, .array_append, .record_init, .union_init, .call, .branch, .loop => return,
                 else => {},
             }
-        }
-        try self.copyRead(node, ty);
-    }
-
-    fn copyRead(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId) Error!void {
-        if (self.projection_base == node or
-            (if (self.len_projection_tails) |tails| tails.contains(node) else false) or
-            !try self.ir.needsArrayCopy(ty)) return;
-        if (self.emitter) |emitter| {
             const copy = try emitter.append(ty, self.irSpan(node), .{ .array_clone = try emitter.value(node) });
             try emitter.values.put(emitter.allocator, node, copy);
         }
     }
 
-    // Only selected results are readonly. Earlier statements and initializers
-    // still snapshot storage, as do bases evaluated before effectful indexes.
+    // Only selected results are readonly; earlier effects retain ordinary checks.
     fn collectLenProjectionTails(self: *Context, tails: *std.AutoHashMapUnmanaged(Ast.Node.Index, void), node: Ast.Node.Index, depth: usize) Error!void {
         if (depth >= max_recursive_depth) return;
         try tails.put(self.module.allocator, node, {});
@@ -4040,8 +3963,7 @@ const Context = struct {
         return self.expression(node, expected, depth);
     }
 
-    // Be conservative: an effectful index must see a recursively detached base
-    // from before the index executes, including mutations through closure cells.
+    // Evaluate an effectful index after snapshotting its base handle.
     fn inertIndex(self: *Context, node: Ast.Node.Index) bool {
         const ast = &self.module.source.ast;
         return switch (ast.nodes.items(.tag)[node]) {
@@ -4133,13 +4055,11 @@ const Context = struct {
                     if (binding.borrowed) return error.InvalidOperation;
                     if (binding.value) |value| {
                         try emitter.values.put(emitter.allocator, node, value);
-                        try self.copyRead(node, ty);
                         return true;
                     }
                     if (binding.slot) |slot| break :blk .{ .local_load = slot };
                     if (binding.initializer) |initializer| {
                         try emitter.values.put(emitter.allocator, node, try emitter.value(initializer));
-                        try self.copyRead(node, ty);
                         return true;
                     }
                     break :blk .{ .parameter = binding.index };
@@ -4219,9 +4139,6 @@ const Context = struct {
         if (op == .call) {
             if (!try self.emitCall(node, ty, op.call)) return false;
         } else try emitter.record(node, ty, self.irSpan(node), op);
-        // Storage reads snapshot immediately; projection bases only borrow the
-        // aggregate until its selected value is read, without intervening effects.
-        if (tag == .identifier or tag == .container_field or tag == .field_access or tag == .array_access or tag == .deref) try self.copyRead(node, ty);
         return true;
     }
 
@@ -4279,7 +4196,7 @@ const Context = struct {
     fn clearArray(self: *Context, node: Ast.Node.Index, operand: Ast.Node.Index, expected: ?Known, depth: usize) Error!?Ir.TypeId {
         const ast = &self.module.source.ast;
         const unit = try self.ir.internType(.void);
-        // Element writes use the same detached pre-index base as assignment.
+        // Element writes use the same pre-index handle snapshot as assignment.
         // No fresh loan is introduced: an effectful index may replace the owner.
         if (ast.nodes.items(.tag)[operand] == .array_access) {
             if (ast.hasTrailingComma(operand)) return self.fail(.unsupported_body_expression, operand, null);
@@ -4302,13 +4219,7 @@ const Context = struct {
                 const element = try emitter.append(array.array.child, self.irSpan(operand), .{ .array_index = .{ .array = try emitter.value(access.lhs), .index = try emitter.value(access.rhs) } });
                 const slot = try emitter.append(array.array.child, self.irSpan(operand), .{ .local_slot = element });
                 _ = try emitter.append(unit, self.irSpan(node), .{ .array_clear = .{ .target = .{ .slot = slot } } });
-                const value = try emitter.append(array.array.child, self.irSpan(operand), .{ .local_load = slot });
-                const updated = try emitter.append(place.ty, self.irSpan(node), .{ .array_set = .{ .array = try emitter.value(access.lhs), .index = try emitter.value(access.rhs), .value = value } });
-                if (place.binding.borrowed) {
-                    try emitter.record(node, unit, self.irSpan(node), .{ .borrow_store = .{ .borrow = place.binding.borrow.?, .value = updated, .path = &.{} } });
-                } else if (place.len != 0) {
-                    try emitter.record(node, unit, self.irSpan(node), .{ .field_store = .{ .slot = place.binding.slot.?, .index = place.path[place.len - 1], .path = try emitter.allocator.dupe(u32, place.path[0 .. place.len - 1]), .value = updated } });
-                } else try emitter.record(node, unit, self.irSpan(node), .{ .local_store = .{ .slot = place.binding.slot.?, .value = updated } });
+                try emitter.record(node, unit, self.irSpan(node), .{ .constant = try self.ir.internConstant(.{ .ty = unit, .value = .void }) });
             };
         } else {
             const place = (try self.clearStorage(operand)) orelse return null;
@@ -4382,7 +4293,8 @@ const Context = struct {
             if (self.emitter) |emitter| {
                 var value = try emitter.value(data.rhs);
                 if (compound and ty == .array and hook == null) {
-                    value = try emitter.append(field.ty, self.irSpan(node), .{ .array_append = .{ .lhs = try emitter.value(data.lhs), .rhs = value } });
+                    try emitter.record(node, unit, self.irSpan(node), .{ .array_extend = .{ .array = try emitter.value(data.lhs), .rhs = value } });
+                    return self.fit(unit, expected, node);
                 } else if (hook) |selected| {
                     value = (try self.emitOperator(node, selected, try emitter.value(data.lhs), value)) orelse return null;
                 } else if (compound) value = try emitter.append(field.ty, self.irSpan(node), .{ .binary = .{
@@ -4445,13 +4357,16 @@ const Context = struct {
         if (binding.borrowed and path_len != 0) return self.fail(.unsupported_assignment_target, data.lhs, null);
         const array = self.ir.getType(array_id).?;
         if (array != .array) return self.fail(.unsupported_assignment_target, data.lhs, null);
-        if (!array.array.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
         const element = self.ir.getType(array.array.child).?;
+        const extend_array = tag == .assign_add and element == .array;
+        if (extend_array) {
+            if (!element.array.mutable) return self.fail(.immutable_assignment, data.lhs, binding.name_span);
+        } else if (!array.array.mutable) return self.fail(.immutable_assignment, target.lhs, binding.name_span);
         const nominal_compound = compound and (element == .record or element == .enumeration);
         const right = if (compound) try self.operatorRight(node, .{ .ty = array.array.child }, data.rhs, true, depth) else Known{ .ty = array.array.child };
         const mixed_compound = compound and (nominal_compound or self.ir.getType(right.ty).? == .record or self.ir.getType(right.ty).? == .enumeration);
         const hook = if (mixed_compound) (try self.compoundOperator(node, array.array.child, right.ty)) orelse return null else null;
-        if (compound and !mixed_compound and self.ir.getType(array.array.child).? != .integer and !(self.ir.getType(array.array.child).? == .float and tag != .assign_mod)) return self.fail(.operator_not_supported, node, binding.known.annotation);
+        if (compound and !mixed_compound and !extend_array and self.ir.getType(array.array.child).? != .integer and !(self.ir.getType(array.array.child).? == .float and tag != .assign_mod)) return self.fail(.operator_not_supported, node, binding.known.annotation);
         if (try self.expression(target.lhs, .{ .ty = array_id }, depth + 1) == null) return null;
         const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
         if (try self.expression(target.rhs, .{ .ty = index }, depth + 1) == null) return null;
@@ -4464,11 +4379,19 @@ const Context = struct {
                 .index = try emitter.value(target.rhs),
             } });
         }
-        if (try self.expression(data.rhs, if (mixed_compound) right else Known{ .ty = array.array.child }, depth + 1) == null) return null;
+        const rhs = if (extend_array and hook == null)
+            try self.arrayOperand(data.rhs, .{ .ty = array.array.child }, true, depth + 1)
+        else
+            try self.expression(data.rhs, if (mixed_compound) right else Known{ .ty = array.array.child }, depth + 1);
+        if (rhs == null) return null;
         const unit = try self.ir.internType(.void);
         if (!self.terminated) {
             if (self.emitter) |emitter| {
                 var value = try emitter.value(data.rhs);
+                if (extend_array and hook == null) {
+                    try emitter.record(node, unit, self.irSpan(node), .{ .array_extend = .{ .array = old.?, .rhs = value } });
+                    return self.fit(unit, expected, node);
+                }
                 if (hook) |selected| {
                     value = (try self.emitOperator(node, selected, old.?, value)) orelse return null;
                 } else if (compound) value = try emitter.append(array.array.child, self.irSpan(node), .{ .binary = .{
@@ -4483,12 +4406,8 @@ const Context = struct {
                     .lhs = old.?,
                     .rhs = value,
                 } });
-                const updated = try emitter.append(array_id, self.irSpan(node), .{ .array_set = .{ .array = try emitter.value(target.lhs), .index = try emitter.value(target.rhs), .value = value } });
-                if (binding.borrowed) {
-                    try emitter.record(node, unit, self.irSpan(node), .{ .borrow_store = .{ .borrow = binding.borrow.?, .value = updated, .path = &.{} } });
-                } else if (path_len != 0) {
-                    try emitter.record(node, unit, self.irSpan(node), .{ .field_store = .{ .slot = binding.slot.?, .index = path[path_len - 1], .value = updated, .path = try emitter.allocator.dupe(u32, path[0 .. path_len - 1]) } });
-                } else try emitter.record(node, unit, self.irSpan(node), .{ .local_store = .{ .slot = binding.slot.?, .value = updated } });
+                _ = try emitter.append(array_id, self.irSpan(node), .{ .array_set = .{ .array = try emitter.value(target.lhs), .index = try emitter.value(target.rhs), .value = value } });
+                try emitter.record(node, unit, self.irSpan(node), .{ .constant = try self.ir.internConstant(.{ .ty = unit, .value = .void }) });
             }
         }
         return self.fit(unit, expected, node);
@@ -4686,7 +4605,6 @@ const Context = struct {
             defer self.restoreScope(start);
             if (!try self.bindMatchCapture(prong, subjects)) return null;
             const ty = (try self.expression(prong.target_expr, hint, depth + 1)) orelse return null;
-            if (!self.terminated) try self.copyNode(prong.target_expr, ty);
             return .{ .ty = ty, .value = if (self.emitter) |emitter| try emitter.value(prong.target_expr) else null };
         }
         var condition: ?Ir.ValueId = null;
@@ -4711,7 +4629,6 @@ const Context = struct {
         self.restoreScope(scope);
         if (then_ty == null) return null;
         const then_terminal = self.terminated;
-        if (!then_terminal) try self.copyNode(prong.target_expr, then_ty.?);
         const then_value = if (self.emitter) |emitter| try emitter.value(prong.target_expr) else null;
         self.terminated = false;
         const else_start: u32 = if (self.emitter) |emitter| @intCast(emitter.instructions.items.len) else 0;
@@ -5152,6 +5069,11 @@ const Context = struct {
                 break :bounded (try self.expression(source_node, null, depth + 1)) orelse return null;
             };
             if (self.terminated) return if (expected) |want| want.ty else unit;
+            if (by_ref) if (self.emitter) |emitter| {
+                const snapshot = try emitter.append(ty, location_span, .{ .local_slot = try emitter.value(source_node) });
+                owner.?.slot = snapshot;
+                try emitter.values.put(emitter.allocator, source_node, try emitter.append(ty, location_span, .{ .local_load = snapshot }));
+            };
             const source = self.ir.getType(ty).?;
             const element = switch (source) {
                 .array => |array| array.child,
@@ -5305,7 +5227,6 @@ const Context = struct {
         const else_terminal = self.terminated;
         if (loop.else_expr != 0 and !else_terminal) {
             if (context.result == null) context.result = .{ .ty = exhaustion.? };
-            try self.copyNode(loop.else_expr, exhaustion.?);
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
@@ -5363,10 +5284,17 @@ const Context = struct {
             else => unreachable,
         };
         const known: ?Known = .{ .ty = element_type };
-        const owner: ?Binding = if (ast.nodes.items(.tag)[loop.source] == .identifier) self.ownBinding(ast.tokenSlice(ast.nodes.items(.main_token)[loop.source])) else null;
+        var owner: ?Binding = if (ast.nodes.items(.tag)[loop.source] == .identifier) self.ownBinding(ast.tokenSlice(ast.nodes.items(.main_token)[loop.source])) else null;
         if (by_ref and (source != .array or owner == null or owner.?.borrowed)) return self.fail(.unsupported_iteration, loop.source, null);
         if (by_ref) {
             if (self.mutationOrigin(owner.?)) |origin| return self.fail(.borrow_conflict, loop.source, origin);
+            if (self.emitter) |emitter| {
+                // Element borrows follow the evaluated object, not a captured
+                // binding which a callback may safely rebind during traversal.
+                const snapshot = try emitter.append(source_type, self.irSpan(node), .{ .local_slot = try emitter.value(loop.source) });
+                owner.?.slot = snapshot;
+                try emitter.values.put(emitter.allocator, loop.source, try emitter.append(source_type, self.irSpan(node), .{ .local_load = snapshot }));
+            }
         }
         var iteration_reservation: Reservation = .{ .owner = if (owner) |binding| if (binding.loan_owner) |loan| loan.owner else binding.name_span else self.irSpan(node), .origin = self.irSpan(node), .parent = self.reservation, .reads_allowed = !by_ref, .iteration = true };
         const parent_reservation = self.reservation;
@@ -5510,7 +5438,6 @@ const Context = struct {
         const else_terminal = self.terminated;
         if (loop.else_expr != 0 and !else_terminal) {
             if (context.result == null) context.result = .{ .ty = exhaustion.? };
-            try self.copyNode(loop.else_expr, exhaustion.?);
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
@@ -5728,7 +5655,6 @@ const Context = struct {
                         if (self.terminated) return if (expected) |want| want.ty else unit;
                         if (loop.result == null) loop.result = .{ .ty = ty };
                         loop.valued_break = self.ir.getType(ty).? != .void or loop.valued_break;
-                        try self.copyNode(data.rhs, ty);
                     } else {
                         if (loop.result) |want| {
                             if (want.ty != unit) return self.fail(.expression_type_mismatch, node, want.annotation);
@@ -5756,7 +5682,7 @@ const Context = struct {
                     else => return self.fail(.string_slice_requires_string, bounds.sliced, null),
                 }
                 // Bounds can mutate the original storage, including nested arrays.
-                try self.copyNode(bounds.sliced, base);
+                try self.snapshotSlice(bounds.sliced, base);
                 const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
                 for ([_]Ast.Node.Index{ bounds.start, bounds.end }) |bound| {
                     if (bound == 0) continue;
@@ -5804,7 +5730,6 @@ const Context = struct {
                 const else_terminal = self.terminated;
                 if (loop.else_expr != 0 and !else_terminal) {
                     if (context.result == null) context.result = .{ .ty = exhaustion.? };
-                    try self.copyNode(loop.else_expr, exhaustion.?);
                 }
                 self.terminated = loopTerminates(condition_terminal, loop.condition == 0, loop.else_expr != 0 and else_terminal, context.has_break);
                 const result = if (self.terminated) unit else if (context.result) |known| known.ty else unit;
@@ -5830,7 +5755,6 @@ const Context = struct {
                 if (data.rhs != 0) {
                     if (try self.expression(data.rhs, self.return_type, depth + 1) == null) return null;
                     if (self.terminated) return self.return_type.ty;
-                    try self.copyNode(data.rhs, self.return_type.ty);
                 } else if (self.ir.getType(self.return_type.ty).? != .void) {
                     return self.fail(.expression_type_mismatch, node, self.return_type.annotation);
                 }
@@ -5892,7 +5816,8 @@ const Context = struct {
                     if (self.emitter) |emitter| {
                         var value = try emitter.value(data.rhs);
                         if (array_append and hook == null) {
-                            value = try emitter.append(binding.known.ty, self.irSpan(node), .{ .array_append = .{ .lhs = try emitter.value(data.lhs), .rhs = value } });
+                            try emitter.record(node, unit, self.irSpan(node), .{ .array_extend = .{ .array = try emitter.value(data.lhs), .rhs = value } });
+                            return self.fit(unit, expected, node);
                         } else if (hook) |selected| {
                             value = (try self.emitOperator(node, selected, try emitter.value(data.lhs), value)) orelse return null;
                         } else if (compound) value = try emitter.append(binding.known.ty, self.irSpan(node), .{ .binary = .{
@@ -5907,8 +5832,6 @@ const Context = struct {
                             .lhs = try emitter.value(data.lhs),
                             .rhs = value,
                         } });
-                        // Assignment RHS reads snapshot; append instead copies any
-                        // unproven nested RHS storage into its fresh outer buffer.
                         if (binding.borrowed) {
                             try emitter.record(node, unit, self.irSpan(node), .{ .borrow_store = .{ .borrow = binding.borrow.?, .value = value, .path = &.{} } });
                         } else try emitter.record(node, unit, self.irSpan(node), .{ .local_store = .{ .slot = binding.slot.?, .value = value } });
@@ -5985,8 +5908,7 @@ const Context = struct {
                     .add, .sub, .mul, .div => true,
                     else => false,
                 }) and !((self.ir.getType(operand.ty).? == .string or self.ir.getType(operand.ty).? == .array) and tag == .add)) return self.fail(.operator_not_supported, node, operand.annotation);
-                // The left read must detach recursively before any RHS effects.
-                // Append copies the RHS itself; only its final read is projected.
+                // Evaluate the left value before any RHS effects.
                 const lhs = try self.expression(data.lhs, if (nominal) left else operand, depth + 1);
                 const rhs = if (hook == null and tag == .add and self.ir.getType(operand.ty).? == .array)
                     try self.projection(data.rhs, operand, depth + 1)
@@ -6597,6 +6519,138 @@ fn testExplicitCloneBoundaries(allocator: std.mem.Allocator) !void {
     try result.ir.verify();
 }
 
+test "shared ordinary arrays transfer handles and extend snapshotted objects without rebinding" {
+    var module = try Module.init(std.testing.allocator, "shared-arrays.nov",
+        \\let R=struct{n:int,items:[]mut int,}
+        \\let U=union{some:[]mut int,none,}
+        \\let identity:(a:[]mut int)->[]mut int=a
+        \\let record:(r:R)->R=r
+        \\let tagged:(u:U)->U=u
+        \\let local:()={let mut a:[]mut int=[1]
+        \\let alias:[]mut int=a
+        \\a+={a=[2]
+        \\[3]}
+        \\alias+=[4]}
+        \\let field:()={let mut r=R.[n=1,items=[1]]
+        \\r.items+={r=R.[n=2,items=[2]]
+        \\[3]}}
+        \\let deref:(p:&mut []mut int)={p.*+={p.*=[2]
+        \\[3]}}
+        \\let readonly:(p:&[]mut int)={p.*+=[2]}
+        \\let indexed:()={let a:[][]mut int=[[1]]
+        \\a[0]+=[2]}
+        \\let element:()={let mut a:[]mut int=[1]
+        \\a[{a=[2]
+        \\0}]=3}
+        \\let immutable:()={let r=R.[n=1,items=[1]]
+        \\r.items+=[2]
+        \\let a:[]mut int=[1]
+        \\let append=(){a+=[2]}
+        \\append()}
+        \\let transfers:()={let a:[]mut int=[1]
+        \\let b:[]mut int=identity(a)
+        \\let r=record(R.[n=1,items=b])
+        \\let u=tagged(U.some[r.items])
+        \\let nested:[][]mut int=[a,b]
+        \\let chosen:[]mut int=if true {a} else {b}
+        \\let looped:[]mut int=loop {break a}
+        \\let read=()->[]mut int{a}
+        \\let pure=a+b
+        \\@print(u,nested,chosen,looped,read(),pure)}
+    );
+    defer module.deinit();
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    errdefer std.debug.print("shared arrays: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var extends: usize = 0;
+    var appends: usize = 0;
+    var immutable_captures: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        var last_store: ?usize = null;
+        var function_extends: usize = 0;
+        for (body.instructions, 0..) |instruction, index| switch (instruction.op) {
+            .array_clone, .value_clone => return error.UnexpectedImplicitClone,
+            .local_store, .field_store, .borrow_store => last_store = index,
+            .array_set => |set| {
+                try std.testing.expect(std.mem.eql(u8, function.name, "element"));
+                try std.testing.expect(@backingInt(set.array) < last_store.?);
+                try std.testing.expect(last_store.? < @backingInt(set.index));
+                for (body.instructions[index + 1 ..]) |later| switch (later.op) {
+                    .local_store, .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+                    else => {},
+                };
+            },
+            .array_extend => |extend| {
+                extends += 1;
+                function_extends += 1;
+                try std.testing.expect(result.ir.getType(instruction.ty).? == .void);
+                try std.testing.expect(@backingInt(extend.array) < @backingInt(extend.rhs));
+                if ((std.mem.eql(u8, function.name, "local") and function_extends == 1) or std.mem.eql(u8, function.name, "field") or std.mem.eql(u8, function.name, "deref")) {
+                    try std.testing.expect(last_store != null);
+                    try std.testing.expect(@backingInt(extend.array) < last_store.?);
+                    try std.testing.expect(last_store.? < index);
+                    for (body.instructions[index + 1 ..]) |later| switch (later.op) {
+                        .local_store, .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+                        else => {},
+                    };
+                }
+            },
+            .array_append => appends += 1,
+            .capture_value => immutable_captures += 1,
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 8), extends);
+    try std.testing.expectEqual(@as(usize, 1), appends);
+    try std.testing.expect(immutable_captures >= 2);
+}
+
+test "shared ordinary arrays allow inferred safe callbacks with captured owners" {
+    var module = try Module.init(std.testing.allocator, "shared-safe-callback.nov",
+        \\let invoke:(callback:()->uint)->uint=callback()
+        \\let main:()={let mut a:[]mut int=[1]
+        \\let read=(){@len(a)}
+        \\loop x in a {@print(invoke(read),x)}
+        \\let nested=(){loop x in a {@print(read(),x)}}
+        \\nested()}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+}
+
+test "shared ordinary arrays focused clone slice clear and concatenation regressions" {
+    try testExplicitCloneBoundaries(std.testing.allocator);
+    try testClearPlaces(std.testing.allocator);
+    try testArrayConcatenation(std.testing.allocator);
+    try testAutomaticMethodDereference(std.testing.allocator, false);
+    try testAutomaticMethodDereference(std.testing.allocator, true);
+    var module = try Module.init(std.testing.allocator, "shared-array-slice.nov", "let slice:(a:[][]int)->[][]int=a[0..1]");
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var slices: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions) |instruction| if (instruction.op == .array_slice) {
+            slices += 1;
+            try std.testing.expect(body.instructions[@backingInt(instruction.op.array_slice.base)].op == .array_clone);
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), slices);
+}
+
 test "explicit clone boundaries do not insert topology destroying implicit copies under OOM" {
     try testExplicitCloneBoundaries(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExplicitCloneBoundaries, .{});
@@ -7072,7 +7126,7 @@ test "default frontend cleans up exhaustive focused allocation failures" {
 
 test "field autoderef reads writes nested paths and snapshots" {
     var module = try Module.init(std.testing.allocator, "field-autoderef.nov",
-        \\let Inner=struct{n:int,items:[]int,}
+        \\let Inner=struct{n:int,items:[]mut int,}
         \\let R=struct{inner:Inner,}
         \\let read:(p:&R)->int=p.inner.n
         \\let update:(p:&mut R)={p.inner.n=2
@@ -7100,6 +7154,7 @@ test "field autoderef reads writes nested paths and snapshots" {
     var stores: usize = 0;
     var clears: usize = 0;
     var snapshots: usize = 0;
+    var extends: usize = 0;
     for (result.ir.functions.items) |function| {
         const body = function.body orelse continue;
         for (body.instructions) |instruction| switch (instruction.op) {
@@ -7113,12 +7168,14 @@ test "field autoderef reads writes nested paths and snapshots" {
                 clears += 1;
             },
             .array_clone => snapshots += 1,
+            .array_extend => extends += 1,
             else => {},
         };
     }
-    try std.testing.expectEqual(@as(usize, 5), stores);
+    try std.testing.expectEqual(@as(usize, 4), stores);
     try std.testing.expectEqual(@as(usize, 2), clears);
-    try std.testing.expect(snapshots >= 2);
+    try std.testing.expectEqual(@as(usize, 0), snapshots);
+    try std.testing.expectEqual(@as(usize, 1), extends);
 }
 
 test "field autoderef callable fields select before argument effects without receivers" {
@@ -7276,19 +7333,14 @@ fn testClearPlaces(allocator: std.mem.Allocator) !void {
                 if (clear.target == .borrow) borrows += 1;
                 if (clear.path.len == 2) nested_paths += 1;
             },
-            .array_set => |set| {
-                writebacks += 1;
-                const snapshot = body.instructions[@backingInt(set.array)];
-                try std.testing.expect(snapshot.op == .array_clone);
-                try std.testing.expect(@backingInt(set.array) < @backingInt(set.index));
-            },
+            .array_set => writebacks += 1,
             else => {},
         };
     }
     try std.testing.expectEqual(@as(usize, 6), clears);
     try std.testing.expectEqual(@as(usize, 2), borrows);
     try std.testing.expectEqual(@as(usize, 1), nested_paths);
-    try std.testing.expectEqual(@as(usize, 1), writebacks);
+    try std.testing.expectEqual(@as(usize, 0), writebacks);
 }
 
 test "clear writable places retain paths capabilities and index snapshots under OOM" {
@@ -10717,7 +10769,7 @@ fn testArrayConcatenation(allocator: std.mem.Allocator) !void {
             var snapshot: ?usize = null;
             var store: ?usize = null;
             for (instructions, 0..) |instruction, i| switch (instruction.op) {
-                .array_clone => if (snapshot == null) {
+                .borrow_read => if (snapshot == null) {
                     snapshot = i;
                 },
                 .borrow_store => store = i,
@@ -13602,11 +13654,8 @@ fn testAutomaticMethodDereference(allocator: std.mem.Allocator, explicit: bool) 
             };
         }
         for (body.instructions) |instruction| {
-            if (instruction.op != .array_clone) continue;
-            const read = body.instructions[@backingInt(instruction.op.array_clone)];
-            if (read.op != .borrow_read) continue;
-            snapshots += 1;
-            try std.testing.expect(analysis.ir.getType(instruction.ty).? == .record);
+            if (instruction.op == .array_clone) return error.UnexpectedImplicitClone;
+            if (instruction.op == .borrow_read and analysis.ir.getType(instruction.ty).? == .record) snapshots += 1;
         }
     }
     try std.testing.expectEqual(@as(usize, 1), closures);
@@ -14156,14 +14205,14 @@ test "len builtin transparent readonly tails avoid recursive copies under OOM" {
 
 test "len builtin readonly tails preserve earlier snapshots and preindex descriptors" {
     var module = try Module.init(std.testing.allocator, "len-snapshots.nov",
-        \\let snapshot:(input:[][]int)->uint={let mut a=input
+        \\let snapshot:(input:[]mut []int)->uint={let mut a=input
         \\@len({let saved=a
         \\a[0]=[9,10]
         \\saved})}
         \\let earlier:(a:[][]int)->uint=@len({@println(a)
         \\a})
-        \\let effect:(input:[][]int)->uint={let mut a=input
-        \\@len(@as([][]int,{a})[{a[0]=[9,10]
+        \\let effect:(input:[]mut []int)->uint={let mut a=input
+        \\@len(@as([]mut []int,{a})[{a[0]=[9,10]
         \\0}])}
     );
     defer module.deinit();
@@ -14185,17 +14234,17 @@ test "len builtin readonly tails preserve earlier snapshots and preindex descrip
             .array_len => |operand| if (std.mem.eql(u8, function.name, "snapshot")) {
                 const load = body.instructions[@backingInt(operand)].op.local_load;
                 const stored = body.instructions[@backingInt(load)].op.local_slot;
-                try std.testing.expect(body.instructions[@backingInt(stored)].op == .array_clone);
+                try std.testing.expect(body.instructions[@backingInt(stored)].op != .array_clone);
                 try std.testing.expect(@backingInt(stored) < mutation.? and mutation.? < i);
             },
             .array_index => |access| {
                 try std.testing.expect(std.mem.eql(u8, function.name, "effect"));
-                try std.testing.expect(body.instructions[@backingInt(access.array)].op == .array_clone);
+                try std.testing.expect(body.instructions[@backingInt(access.array)].op != .array_clone);
                 try std.testing.expect(@backingInt(access.array) < mutation.? and mutation.? < i);
             },
             else => {},
         };
-        try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, function.name, "earlier")) 1 else 3), copies);
+        try std.testing.expectEqual(@as(usize, 0), copies);
     }
 }
 
@@ -14236,7 +14285,7 @@ test "len builtin projects inert reads and snapshots effectful indexes once" {
         }
     };
     try std.testing.expectEqual(@as(usize, 3), lengths);
-    try std.testing.expectEqual(@as(usize, 1), copies);
+    try std.testing.expectEqual(@as(usize, 0), copies);
     try std.testing.expectEqual(@as(usize, 1), calls);
     try std.testing.expectEqual(@as(usize, 1), prints);
 }

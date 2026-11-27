@@ -37,10 +37,10 @@ let Row = struct {
 let managed_snapshot_and_callback_copies: () = {
     let mut source = [Row.[ values = [[1]] ], Row.[ values = [[2]] ]]
     let mut seen: []mut int = []
-    let result = count(source, (row) {
+    let result = count(@clone(source), (row) {
         seen += [row.values[0][0]]
         source = [Row.[ values = [[99]] ]]
-        let mut copy = row
+        let mut copy = @clone(row)
         copy.values[0] = [88]
         row.values[0][0] < 3
     })
@@ -86,7 +86,7 @@ let eager_snapshots_aliases_inference_and_pure_queries: () = {
     let items = () -> []int {
         effects += 1
         @assert(effects == 1)
-        source
+        @clone(source)
     }
     let callback = () -> (int) -> bool {
         effects += 1

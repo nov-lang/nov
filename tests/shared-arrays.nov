@@ -1,0 +1,146 @@
+let std = @import("std")
+
+let Row = struct {
+    label: int,
+    values: []mut int,
+}
+
+let Payload = union {
+    row: Row,
+    none,
+}
+
+let append: (values: []mut int) = { values += [3] }
+
+@[test]
+let ordinary_bindings_assignments_arguments_and_returns_share: () = {
+    let mut source = [1, 2]
+    let alias = source
+    let mut assigned: []mut int = []
+    assigned = source
+    let returned: []mut int = std.fn.identity(source)
+    append(returned)
+    @assert(source == [1, 2, 3] and alias == source and assigned == source)
+    assigned[0] = 9
+    @assert(source[0] == 9 and returned[0] == 9)
+    source = [7]
+    @assert(source == [7] and alias == [9, 2, 3])
+    @clear(assigned)
+    @assert(@len(alias) == 0 and @len(returned) == 0 and source == [7])
+}
+
+@[test]
+let inline_records_and_union_payloads_share_only_array_fields: () = {
+    let mut row = Row.[ label = 1, values = [2] ]
+    let saved = row
+    let payload: Payload = .row[row]
+    let mut extracted = match std.fn.identity(payload) {
+        .row[value] => value
+        .none => @panic("expected row")
+    }
+    extracted.label = 9
+    extracted.values += [3]
+    row.label = 4
+    @assert(saved.label == 1 and row.label == 4 and extracted.label == 9)
+    @assert(saved.values == [2, 3] and row.values == [2, 3])
+    @assert(match payload {
+        .row[value] => value.label == 1 and value.values == [2, 3]
+        .none => false
+    })
+    extracted.values = [8]
+    @assert(row.values == [2, 3] and extracted.values == [8])
+}
+
+@[test]
+let immutable_captures_share_handles_but_not_rebinding: () = {
+    let mut source = [1]
+    let saved = source
+    let read = () -> []int { saved }
+    source += [2]
+    source[0] = 3
+    @assert(read() == [3, 2])
+    source = [9]
+    @assert(read() == [3, 2] and source == [9])
+}
+
+@[test]
+let readonly_aliases_and_explicit_writable_snapshots: () = {
+    let mut source = [1, 2]
+    let readonly: []int = source
+    let mut snapshot = @clone(readonly)
+    snapshot[0] = 8
+    snapshot += [3]
+    source[1] = 9
+    @assert(readonly == [1, 9] and snapshot == [8, 2, 3])
+    let child: []mut int = [1]
+    let graph: [][]mut int = [child, child]
+    let cloned = @clone(graph)
+    let independent = @clone(graph)
+    let cloned_child: []mut int = cloned[0]
+    let cloned_alias: []mut int = cloned[1]
+    cloned_child[0] = 9
+    cloned_alias += [2]
+    @assert(cloned[0] == [9, 2] and cloned[1] == [9, 2])
+    @assert(graph[0] == [1] and graph[1] == [1] and independent[0] == [1])
+    let mut record = Row.[ label = 1, values = [2] ]
+    let mut detached = @clone(Payload.row[record])
+    record.values[0] = 7
+    let mut value = match detached {
+        .row[row] => row
+        .none => @panic("expected row")
+    }
+    value.values[0] = 8
+    detached = .row[value]
+    @assert(record.values == [7])
+    @assert(match detached {
+        .row[row] => row.values == [8]
+        .none => false
+    })
+}
+
+@[test]
+let readonly_sort_and_reverse_do_not_mutate_source: () = {
+    let source: []int = [3, 1, 2]
+    let sorted = std.array.sort(source, (a, b) { a < b })
+    let reversed = std.array.reverse(source)
+    @assert(source == [3, 1, 2])
+    @assert(sorted == [1, 2, 3] and reversed == [2, 1, 3])
+}
+
+@[test]
+let callbacks_can_mutate_unrelated_and_explicitly_cloned_sources: () = {
+    let mut unrelated = [0]
+    let source = [1, 2, 3]
+    let mapped = std.array.map(source, (value) {
+        unrelated[0] += value
+        value * 2
+    })
+    @assert(mapped == [2, 4, 6] and source == [1, 2, 3] and unrelated == [6])
+    let mut original = [1, 2, 3]
+    let selected = std.array.filter(@clone(original), (value) {
+        original[0] = 9
+        value < 3
+    })
+    @assert(selected == [1, 2] and original == [9, 2, 3])
+    let mut detached = @clone(original)
+    std.array.each(original, (value) { detached += [value] })
+    @assert(original == [9, 2, 3] and detached == [9, 2, 3, 9, 2, 3])
+    let mut live = [1, 2]
+    let noop = () {}
+    loop value in live {
+        let live = 0
+        noop()
+        @assert(value > live)
+    }
+    let change = () { @clear(live) }
+    change()
+    @assert(@len(live) == 0)
+    let mut rebound = [1, 2]
+    let previous = rebound
+    let rebind = () { rebound = [9] }
+    loop &value in rebound {
+        rebind()
+        value.* += 1
+    }
+    @assert(previous == [2, 3] and rebound == [9])
+}

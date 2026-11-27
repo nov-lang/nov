@@ -69,8 +69,8 @@ let Row = struct {
 let managed_results_are_recursively_independent: () = {
     let mut source = [Row.[ values = [[1], [2]] ], Row.[ values = [[3]] ]]
     let result = reduce(source, first)
-    let mut selected = present(result)
-    let mut other = present(result)
+    let mut selected = @clone(present(result))
+    let mut other = @clone(present(result))
     selected.values[0] = [8]
     other.values[1] = [9]
     source[0] = Row.[ values = [[7]] ]
@@ -111,7 +111,7 @@ let eager_snapshots_aliases_inference_and_pure_queries: () = {
     let items = () -> []int {
         effects += 1
         @assert(effects == 1)
-        source
+        @clone(source)
     }
     let callback = () -> (int, int) -> int {
         effects += 1

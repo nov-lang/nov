@@ -133,12 +133,12 @@ let eager_receiver_and_callback_construction: () = {
 @[test]
 let record_payloads_and_recursive_array_copies: () = {
     let mut row = Row.[ values = [[1, 2], [3]] ]
-    let some: Option(Row) = .some[row]
-    let good: Result(Row, Row) = .ok[row]
-    let bad: Result(Row, Row) = .err[row]
+    let some: Option(Row) = .some[@clone(row)]
+    let good: Result(Row, Row) = .ok[@clone(row)]
+    let bad: Result(Row, Row) = .err[@clone(row)]
     row.values[0] = [9]
     let changed = some.map((value) {
-        let mut copy = value
+        let mut copy = @clone(value)
         copy.values[0] = [8]
         copy
     })
@@ -149,7 +149,7 @@ let record_payloads_and_recursive_array_copies: () = {
     let propagated = good.mapErr((error) { "unused" })
     let mappedError = bad.mapErr((error) { error })
     let propagatedError = bad.map((value) { "unused" })
-    let mut copy = mapped.unwrapOr(fallback)
+    let mut copy = @clone(mapped.unwrapOr(fallback))
     copy.values[0] = [7]
     @assert(mapped.unwrapOr(fallback).values[0][0] == 1)
     @assert(@len(propagated.unwrapOr(fallback).values[0]) == 2)
@@ -159,7 +159,7 @@ let record_payloads_and_recursive_array_copies: () = {
     })
     let mut errorCopy = match propagatedError {
         .ok => fallback
-        .err[error] => error
+        .err[error] => @clone(error)
     }
     errorCopy.values[0] = [6]
     @assert(match propagatedError {

@@ -261,7 +261,7 @@ fn provenArrayCallSafe(aliases: ?*const ArrayAliases, effects: ?*const CallEffec
     const analysis = aliases orelse return false;
     const summary = effects orelse return false;
     return analysis.isArrayReservation(reservation) and
-        (if (mutable) summary.arrayLoanSafe(body, access) else summary.arrayReadLoanSafeFor(body, access, body.instructions[reservation].op.borrow_reserve));
+        (if (mutable) summary.arrayLoanSafeFor(body, access, body.instructions[reservation].op.borrow_reserve) else summary.arrayReadLoanSafeFor(body, access, body.instructions[reservation].op.borrow_reserve));
 }
 
 fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: usize, access: usize, ir: ?*const Ir, effects: ?*const CallEffects, mutable: bool) bool {
@@ -271,6 +271,7 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
         return !provenArrayCallSafe(aliases, effects, body, reservation, access, mutable);
     if (instruction.op == .array_loan) {
         const loan = instruction.op.array_loan;
+        if (TraversalLoans.reservationSetup(body, reservation, access, loan.array)) return false;
         return (mutable or loan.mutable) and aliases.valueMayAlias(reservation, loan.array);
     }
     if (!mutable and !accessMutable(body, access, ir.?)) return false;
@@ -309,6 +310,7 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
         else => &.{},
     };
     for (operands) |value| {
+        if (TraversalLoans.reservationSetup(body, reservation, access, value)) continue;
         const ty = ir.?.getType(body.instructions[@backingInt(value)].ty);
         if (ty != null and ty.? == .array and aliases.valueMayAlias(reservation, value)) return true;
         if (ty != null and ty.? == .record and
@@ -590,6 +592,15 @@ test "readonly reference slots retain branch targets and kill old loans on rebin
     try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
 }
 
+fn expectVerifyBorrowConflict(ir: *const Ir) !void {
+    ir.verify() catch |err| {
+        if (err == error.OutOfMemory) return err;
+        try std.testing.expectEqual(error.BorrowConflict, err);
+        return;
+    };
+    return error.TestExpectedError;
+}
+
 fn testReadonlyCallEffects(allocator: std.mem.Allocator) !void {
     for ([_]bool{ false, true }) |references| {
         for ([_]bool{ false, true }) |writes| {
@@ -643,7 +654,11 @@ fn testReadonlyCallEffects(allocator: std.mem.Allocator) !void {
                 code[9].ty = integer;
             }
             try ir.setFunctionBody(entry, &code, sharedTestId(10));
-            try ir.verify();
+            if (writes) {
+                try expectVerifyBorrowConflict(&ir);
+            } else {
+                try ir.verify();
+            }
             const body = ir.getFunction(entry).?.body.?;
             try std.testing.expectEqual(writes, try checkSharedArrays(allocator, body, &ir) != null);
             // A detached body exercises the static callee fallback as well.
@@ -928,7 +943,7 @@ fn testExtremumHookLoans(allocator: std.mem.Allocator) !void {
                         try std.testing.expectEqual(code[2].span, found.origin);
                     }
                     code[1].boxed = false;
-                    try std.testing.expect(try checkWithIr(allocator, body, &ir) == null);
+                    try std.testing.expectEqual(hooked and global, try checkWithIr(allocator, body, &ir) != null);
                     try std.testing.expectEqual(hooked and global, try ir.borrowConflict(body) != null);
                     code[1].boxed = true;
                     code[6].op = constant;
@@ -1003,9 +1018,9 @@ fn testEqualityHookLoans(allocator: std.mem.Allocator) !void {
                             try std.testing.expectEqual(code[5].span, found.access);
                             try std.testing.expectEqual(code[2].span, found.origin);
                         }
-                        // Globals become boxed in Ir.borrowConflict; locals do not.
+                        // Both entry points canonicalize global storage as boxed.
                         code[1].boxed = false;
-                        try std.testing.expect(try checkWithIr(allocator, body, &ir) == null);
+                        try std.testing.expectEqual(call_effect and global, try checkWithIr(allocator, body, &ir) != null);
                         try std.testing.expectEqual(call_effect and global, try ir.borrowConflict(body) != null);
                         code[1].boxed = true;
                         code[7].op = constant;
@@ -1034,7 +1049,7 @@ test "equality hooks protect boxed owner loans in both CFG paths globals and eve
 }
 
 test "equality hooks reject captured owner replacement through explicit and iteration loans" {
-    const declaration = "let S=struct{f:()->bool,@[operator(.equal)]let eq:(a:S,b:S)->bool=a.f()}\n";
+    const declaration = "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet eq:(a:S,b:S)->bool=a.f()\n}\n";
     for ([_][]const u8{
         "loop &x in xs {@assert(f())\n@println(x.*)}",
         "loop &x in xs {@assert(a==a)\n@println(x.*)}",
@@ -1044,7 +1059,7 @@ test "equality hooks reject captured owner replacement through explicit and iter
         "let p=&xs[0]\n@assert(a==a)\n@println(p.*)",
         "let choices=[a]\nlet p=&xs[0]\n@assert(a in choices)\n@println(p.*)",
     }) |operation| {
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ declaration, "let main:()={let mut xs=[1,2]\nlet f=()->bool{xs=[9]\ntrue}\nlet a=S.[f=f]\n", operation, "}" });
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ declaration, "let main:()={let mut xs:[]mut int=[1,2]\nlet f=()->bool{xs=[9]\ntrue}\nlet a=S.[f=f]\n", operation, "}" });
         defer std.testing.allocator.free(source);
         var module = try Module.init(std.testing.allocator, "equality-loans.nov", source);
         defer module.deinit();
@@ -1058,18 +1073,19 @@ test "equality hooks reject captured owner replacement through explicit and iter
 
 test "equality without hooks preserves boxed loans and hooks respect last uses" {
     for ([_][]const u8{
-        "let S=struct{f:()->bool,@[operator(.equal)]let eq:(a:S,b:S)->bool=a.f()}\n" ++
-            "let main:()={let mut xs=[1,2]\nlet f=()->bool{xs=[9]\ntrue}\nlet a=S.[f=f]\n" ++
-            "loop &x in xs {@assert(1==1)\n@assert(1!=2)\n@assert(1 in [1,2])\n@assert([1,2]==[1,2])\n@assert(.[n:1]==.[n:1])\n@assert([1] in [[1],[2]])\n@println(x.*)}\n" ++
+        "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet eq:(a:S,b:S)->bool=a.f()\n}\n" ++
+            "let main:()={let mut xs:[]mut int=[1,2]\nlet f=()->bool{xs=[9]\ntrue}\nlet a=S.[f=f]\n" ++
+            "loop &x in xs {@assert(1==1)\n@assert(1!=2)\n@assert(1 in [1,2])\n@assert([1,2]==[1,2])\n@assert(.[n=1]==.[n=1])\n@assert([1] in [[1],[2]])\n@println(x.*)}\n" ++
             "let p=&xs[0]\n@println(p.*)\n@assert(a==a)}",
-        "let S=struct{f:()->bool,@[operator(.equal)]let eq:(a:S,b:S)->bool=a.f()}\n" ++
-            "let main:()={let mut xs=[1,2]\nlet f=()->bool{true}\nlet a=S.[f=f]\n" ++
+        "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet eq:(a:S,b:S)->bool=a.f()\n}\n" ++
+            "let main:()={let mut xs:[]mut int=[1,2]\nlet f=()->bool{true}\nlet a=S.[f=f]\n" ++
             "loop &x in xs {@assert(a==a)\n@println(x.*)}}",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "equality-safe-loans.nov", source);
         defer module.deinit();
         var result = try Lowering.lower(&module);
         defer result.deinit();
+
         try std.testing.expect(!module.hasErrors());
         try std.testing.expect(result.lowering_complete);
         try result.ir.verify();
@@ -1177,7 +1193,7 @@ test "clear keeps capabilities live and conflicts with live element loans in bot
 test "clear rejects live element loans and pending reference argument snapshots" {
     for ([_][]const u8{
         "let f:()={let mut a=[1]\nlet p=&a[0]\n@clear(a)\n@println(p.*)}",
-        "let consume:(p:&mut []int,n:int)={}\nlet f:(p:&mut []int)={consume(p,{@clear(p.*)\n0})}",
+        "let consume:(p:&mut []mut int,n:int)={}\nlet f:(p:&mut []mut int)={consume(p,{@clear(p.*)\n0})}",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "clear-conflict.nov", source);
         defer module.deinit();
@@ -1407,6 +1423,61 @@ fn testTraversalChildren(allocator: std.mem.Allocator) !void {
 test "traversal authorized children forwarding raw permissions forged markers and prior loans under OOM" {
     try testTraversalChildren(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalChildren, .{});
+}
+
+fn testTraversalSetup(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const unit = try ir.internType(.void);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    for ([_]bool{ false, true }) |references| {
+        for ([_]bool{ false, true }) |reserve_first| {
+            const reservation: u32 = if (reserve_first) 6 else 7;
+            const parent: u32 = if (reserve_first) 7 else 6;
+            var code = [_]Ir.Instruction{
+                readonlyInstruction(integer, .{ .constant = zero }),
+                readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+                readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+                readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+                readonlyInstruction(array, .{ .local_load = sharedTestId(2) }),
+                readonlyInstruction(array, .{ .local_load = sharedTestId(3) }),
+                readonlyInstruction(unit, if (reserve_first) .{ .borrow_reserve = sharedTestId(2) } else .{ .array_loan = .{ .array = sharedTestId(4), .mutable = true } }),
+                readonlyInstruction(unit, if (reserve_first) .{ .array_loan = .{ .array = sharedTestId(4), .mutable = true } } else .{ .borrow_reserve = sharedTestId(2) }),
+                readonlyInstruction(integer, .{ .iteration_len = sharedTestId(4) }),
+                readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(reservation), .index = sharedTestId(0), .iteration = sharedTestId(parent) } }),
+                readonlyInstruction(if (references) unit else integer, if (references) .{ .reference_slot = sharedTestId(9) } else .{ .constant = zero }),
+                readonlyInstruction(if (references) unit else integer, if (references) .{ .reference_load = sharedTestId(10) } else .{ .constant = zero }),
+                readonlyInstruction(integer, .{ .borrow_read = sharedTestId(if (references) 11 else 9) }),
+                readonlyInstruction(unit, .{ .loan_use = sharedTestId(parent) }),
+            };
+            for (&code, 0..) |*instruction, i| instruction.span = .{ .start = @intCast(i), .end = @intCast(i + 1) };
+            const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(13) };
+            try std.testing.expect(try checkSharedArrays(allocator, body, &ir) == null);
+            // Ordinary reads and even compiler metadata through another handle
+            // do not inherit this parent's authorization.
+            for ([_]Ir.Operation{
+                .{ .array_len = sharedTestId(4) },
+                .{ .iteration_len = sharedTestId(5) },
+                .{ .iteration_equal_length = .{ .lhs = sharedTestId(4), .rhs = sharedTestId(5) } },
+                .{ .array_loan = .{ .array = sharedTestId(4), .mutable = false } },
+            }) |op| {
+                code[8].op = op;
+                const conflict = (try checkSharedArrays(allocator, body, &ir)).?;
+                try std.testing.expectEqual(code[parent].span, conflict.origin);
+                try std.testing.expectEqual(code[8].span, conflict.access);
+            }
+            code[8].op = .{ .iteration_len = sharedTestId(4) };
+            code[9].op.borrow_start.iteration = null;
+            try std.testing.expect(try checkSharedArrays(allocator, body, &ir) != null);
+        }
+    }
+}
+
+test "traversal setup authorizes only parent metadata in raw and reference paths under OOM" {
+    try testTraversalSetup(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalSetup, .{});
 }
 
 fn testTraversalCalls(allocator: std.mem.Allocator) !void {
@@ -1641,7 +1712,11 @@ fn testSharedProgram(allocator: std.mem.Allocator, writes: bool, helper_first: b
         readonlyInstruction(array, .{ .array_literal = &.{} }),
         readonlyInstruction(unit, if (writes) .{ .array_extend = .{ .array = sharedTestId(0), .rhs = sharedTestId(1) } } else .{ .constant = empty }),
     }, sharedTestId(2));
-    try ir.verify();
+    if (writes) {
+        try expectVerifyBorrowConflict(&ir);
+    } else {
+        try ir.verify();
+    }
     const conflict = try checkSharedProgram(allocator, &ir);
     if (writes) {
         try std.testing.expectEqual(entry, conflict.?.function);

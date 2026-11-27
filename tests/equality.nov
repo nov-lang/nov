@@ -154,6 +154,6 @@ let hook_order_shortcircuit_snapshots_and_queries: () = {
     }
     let needle = Probe.[ id = 1, run = clear ]
     candidates = [Probe.[ id = 2, run = clear ], needle]
-    @assert(needle in candidates)
+    @assert(needle in @clone(candidates))
     @assert(@len(candidates) == 0)
 }

@@ -57,7 +57,7 @@ let copies_and_borrows: () = {
     @assert(value == letter)
     @assert(original == 'a')
     let mut letters: []mut rune = ['a', letter]
-    let snapshot = letters
+    let snapshot = @clone(letters)
     let whole = &letters
     whole.*[0] = '😀'
     let element = &letters[1]

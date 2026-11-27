@@ -1,15 +1,15 @@
 # Memory and value semantics implementation plan
 
-This records the approved direction; only incremental pieces are implemented.
-Ordinary array transfers still have implicit recursive-copy semantics. Stable
-shared runtime objects and opt-in alias-aware proofs are implemented; activating
-shared transfers and the complete production borrow proof remains pending.
+The approved shared-array value model is active in the frontend, C backend and
+whole-program borrow checker. Ordinary transfers share array object handles;
+recursive detachment is explicit with `@clone`. Borrowed views and the large
+struct/union reference-callsite audit remain pending.
 
 ## Incremental implementation progress
 
 - Array capability parser/AST and canonical type metadata distinguish `[]T` and
   `[]mut T`. Referent capability checks and independent binding mutability are
-  enforced; ordinary shared assignment/argument semantics are not enabled yet.
+  enforced independently of handle rebinding.
 - Explicit writable-to-readonly **top-level value** weakening is implemented in
   `BodyChecker` and `GenericFunctions`, lowering via zero-copy `Ir.array_readonly`.
   Child types remain exact; nested conversions, function-signature variance and
@@ -22,14 +22,14 @@ shared transfers and the complete production borrow proof remains pending.
   Array element references follow the array capability, whole-handle references
   follow binding mutability. Library builders and fixtures have been migrated.
   The emitter now represents arrays as one-word handles to stable shared headers;
-  ordinary transfers still use their old recursive-copy semantics.
+  ordinary transfers now share those handles.
 - `tests/array-capabilities.nov` / `zig build test-cli-array-capabilities` cover
   readonly arguments, returns, `@as`, exact/pattern generics, callback invariance,
   effect-free queries, direct bindings/expressions and nested constructor fields.
   The gate includes actual default/debug/release Nov tests, semantic and emit-C
   rejection checks, capability inference and mutation restrictions, without
   asserting future alias visibility. Mixed-capability conditionals pass.
-- `@clone(value)` is implemented separately from the shared-array migration:
+- `@clone(value)` explicitly opts into detachment:
   exactly one ordinary operand, recursive array/struct/active-union detachment,
   shared immutable string bytes and closure environments, and void forwarding.
   Backend cloning now memoizes array identities across the entire operation,
@@ -41,9 +41,9 @@ shared transfers and the complete production borrow proof remains pending.
   formatting, semantic checks, C emission, rejection cases, single evaluation,
   effect-free type queries, nested aggregates and shared mutable closure state.
 - `ArrayAliases.zig` provides CFG-aware outer-array identity sets, reservation
-  snapshots, slot rebinding/joins and conservative unknown aliases. The opt-in
+  snapshots, slot rebinding/joins and conservative unknown aliases. The production
   `BorrowCheck.checkSharedArrays` proof uses these in both raw-loan and reference
-  dataflow paths; it is not yet the production proof. `CallEffects.zig` now
+  dataflow paths. `CallEffects.zig`
   permits statically known scalar-only calls during array loans, including scalar
   reference writes and safe recursive SCCs. Array-bearing, extern, unknown callback
   and implicit-hook effects remain conservative. Summaries require complete callee
@@ -59,8 +59,8 @@ shared transfers and the complete production borrow proof remains pending.
   callbacks taint incoming array flow rather than proving false disjointness.
   Origin columns cover fresh array-bearing sites only; type properties use a
   finite fixed point rather than recursively expanding shared record layouts.
-  These rules are used by traversal and element loans in the opt-in shared
-  checker, not the production copying mode yet. `checkSharedArraysWithEffects`
+  These rules are used by production traversal and element loans.
+  `checkSharedArraysWithEffects`
   lets all body checks reuse one complete-IR snapshot; publishing bodies or
   changing types/hooks requires rebuilding it. `checkSharedProgram` rejects
   incomplete non-extern bodies and checks the completed program using one snapshot,
@@ -75,20 +75,36 @@ shared transfers and the complete production borrow proof remains pending.
 - The emitter now uses `runtime/shared_array.h`: one-word handles to stable
   GC-managed headers, independently allocated empty identities and traced backing.
   Roots and element layouts trace the header, not a backing pointer. Runtime clear
-  mutates the header; source-level append still uses the legacy copied-result path.
+  and `+=` mutate the header; `+` creates a fresh outer object with shallow children.
   Explicit clone memos use object identity, including empty arrays. The standalone
   shared extend/concat helpers are ready. Unit-result `Ir.array_extend` now lowers
   to in-place shared-object extension with shallow element handles; its verifier
   requires a writable target and identical child types, allowing readonly RHS
   handles. Borrow/effect analyses classify it as an object write, including
   transitive callback effects. Source-free regressions cover aliases, self-extend,
-  readonly sources, nested child sharing, GC and O0/O3. The frontend still uses
-  copied-result append: assignment/argument aliasing and `+=` switch only when
-  implicit copies and the production borrow proof switch together.
-- Ordinary runtime assignments, arguments, returns, captures, defaults and
-  aggregate construction still retain existing implicit recursive copying.
-  Shared array objects, removal of those copies and alias-aware borrow checking
-  are not delivered by this clone step.
+  readonly sources, nested child sharing, GC and O0/O3. The frontend now uses
+  `array_extend` for `+=` without writing the snapshotted handle back into a
+  variable that RHS evaluation may have rebound.
+- Ordinary assignments, arguments, returns, captures and aggregate construction
+  have no implicit recursive copy boundaries. Defaults are materialized per
+  constructor. Equality/stringify/extrema hooks receive ordinary shallow values.
+- Lowering publishes structurally valid bodies before inferring whole-program
+  effects. Final proof failures emit qualified source diagnostics and roll back
+  function publication instead of leaking partial executable IR. `Ir.verify`
+  applies the same shared proof to source-free backend input.
+- Callable flow includes aggregate fields/elements and implicit operator/formatting
+  calls. Unknown callable cells remain conservative, but do not invent foreign
+  environments in a closed program. Exclusive calls need disjoint read and write
+  effects; readonly calls need disjoint writes. Nested layout provenance remains
+  conservative where exact object identity is unavailable.
+- Reference iteration retains its evaluated object in a private rooted handle.
+  Rebinding a captured source variable does not redirect later element borrows;
+  mutations of the actual traversed object remain forbidden.
+- `tests/shared-arrays.nov` and `zig build test-cli-shared-arrays` cover runtime
+  alias visibility, rebinding, snapshots, callbacks, readonly overlap, source
+  mutation rejection and generated equality/extrema-hook safety. The full CLI
+  suite passed with a fresh cache; focused effect/callable/traversal and GC/backend
+  tests pass. Full unfiltered unit validation remains incomplete.
 
 ## Approved value semantics
 
@@ -172,7 +188,7 @@ a = [99]
 
 ## Explicit recursive cloning
 
-`@clone(value)` (implemented as an incremental step):
+`@clone(value)`:
 
 - Arrays get independent storage, recursively cloning their elements.
 - Preserve internal alias relationships: if two source paths point to the same
@@ -196,9 +212,9 @@ An expected `[]mut T` or `[]T` annotation may select the fresh top-level array
 clone's capability. Nested child types remain invariant; cloning is not a
 recursive capability conversion.
 
-Remove implicit recursive array copies from assignment, argument passing,
-returns, captures, defaults, and aggregate construction. Audit existing last-use
-copy elimination against the new semantics instead of retaining old copies.
+Ordinary transfers no longer recursively copy arrays. The backend retains copy
+helpers for explicit clone and the existing copied-slice behavior only; last-use
+copy elimination does not change ordinary sharing semantics.
 
 ## Static borrowing across aliases
 
@@ -212,28 +228,29 @@ callbacks. Traversal borrows end before the exhaustion/else branch.
 
 `borrow_start` now carries a verified readonly/writable permission. The frontend
 emits it from annotations and array capabilities; IR rejects readonly stores,
-mutable argument upgrades and permission-changing reference rebinding. The opt-in shared checker now permits overlapping readonly loans and readonly
+mutable argument upgrades and permission-changing reference rebinding. The
+production shared checker permits overlapping readonly loans and readonly
 accesses, checks argument/rebind permissions in both CFG paths, and uses inferred
 readonly callback effects. Loop lowering now emits unit-typed `array_loan` and
 `loan_use` metadata after evaluating sources and checking zip lengths. Condition
 uses keep source loans live across traversal, ending before exhaustion/else;
 element and continuation references identify their verified parent traversal.
 The emitter erases this metadata without runtime borrowing. `TraversalLoans.zig`
-now verifies these lifetimes in the opt-in shared checker, including readonly/
+verifies these lifetimes in the production shared checker, including readonly/
 exclusive zip combinations, authorized element references, aliases, callback
 writes, last uses and exhaustion. Incoming handles are distinguished from fresh
 private builders; unrelated child types cannot alias. User whole-handle references
-remain binding borrows, distinct from element/object loans. The production sharing
-switch remains pending.
+remain binding borrows, distinct from element/object loans.
 
-The opt-in checker also guards compiler-generated array traversals used by
+The production checker also guards compiler-generated array traversals used by
 formatting, structural equality, membership and array extrema, even in bodies
 without explicit loop/reference loans. Nested user hooks must be proven not to
 mutate external arrays; private builder mutations are allowed. This initially
 conservative restriction protects cached backing pointers, including through
 nested struct/union fields. Root custom formatters/comparators remain ordinary
-calls rather than being mistaken for generated container traversal. Production
-activation of shared transfers and whole-program proof remains pending.
+calls rather than being mistaken for generated container traversal. Flat nominal
+hooks and extrema comparators may write proven-unrelated objects; nested array
+layouts retain a conservative transitive-hook restriction.
 
 Use Rust-like static borrowing, tracking actual object identity across aliases,
 aggregate fields, and function boundaries rather than variable spelling alone.
@@ -277,12 +294,13 @@ clear cases and document the guidance without making semantics size-dependent.
 
 1. Add array capability syntax, AST/type representation, inference, weakening,
    generic compatibility, type printing, and diagnostics. Syntax/metadata and
-   top-level value weakening are delivered incrementally; literal capability
-   inference and full binding-independent mutation enforcement remain pending.
+   top-level value weakening, literal capability inference and independent
+   binding/object mutation enforcement are implemented.
 2. Introduce shared array objects; update IR, C emission, GC tracing, globals,
    indexing, concatenation, append, and clear.
 3. Implement `@clone` (incremental builtin delivered); remove implicit recursive
-   copying only with the shared-array runtime migration (not yet delivered).
+   copying with the shared-array runtime and production borrow-proof migration
+   (delivered).
 4. Extend borrow checking across shared-array aliases and function boundaries.
    Do not ship shared mutation without the corresponding safety checks.
 5. Migrate stdlib, examples, tests, and documentation, including large

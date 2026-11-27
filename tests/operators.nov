@@ -96,7 +96,7 @@ let Bag = struct {
 @[test]
 let snapshots_and_compound_rhs_replacement: () = {
     let mut left = Bag.[ values = [1] ]
-    let result = left + {
+    let result = @clone(left) + {
         left.values[0] = 9
         Bag.[ values = [2] ]
     }
@@ -107,6 +107,7 @@ let snapshots_and_compound_rhs_replacement: () = {
     }
     @assert(left.values == [9, 3])
     let mut items = [Number.[ value = 4 ]]
+    let original = items
     let mut calls = 0
     let index = () -> int {
         calls += 1
@@ -116,7 +117,7 @@ let snapshots_and_compound_rhs_replacement: () = {
         items = [Number.[ value = 99 ]]
         Number.[ value = 2 ]
     }
-    @assert(items[0].value == 6 and calls == 1)
+    @assert(original[0].value == 6 and items[0].value == 99 and calls == 1)
 }
 
 let Box: (T: type) -> type = struct {

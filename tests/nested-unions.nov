@@ -111,7 +111,7 @@ let propagation_preserves_each_family_layer: () = {
 @[test]
 let recursive_array_storage_is_independent: () = {
     let mut source: []mut []str = [["hel" + "lo"], []]
-    let original: Outer = .inner[.some[source]]
+    let original: Outer = .inner[.some[@clone(source)]]
     let bound = original
     let mut assigned: Outer = .none[]
     assigned = original
@@ -128,7 +128,7 @@ let recursive_array_storage_is_independent: () = {
     @assert(words(returned)[0][0] == "hello")
     @assert(words(containers[0])[0][0] == "hello")
     @assert(detached[0][0] == "hello!")
-    let wrapped: Option(Result([][]str, [][]str)) = .some[.err[source]]
+    let wrapped: Option(Result([][]str, [][]str)) = .some[.err[@clone(source)]]
     let saved = wrapped
     source[0] = ["again"]
     let mut errors = match saved.unwrapOr(.ok[[]]) {

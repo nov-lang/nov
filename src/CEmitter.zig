@@ -550,6 +550,100 @@ test "array_extend source free shared identity shallow children self extension a
         try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
 }
 
+test "ordinary shared transfers source free record union insertion concat and stores GC O0 O3" {
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const child = try ir.internType(.{ .array = .{ .child = integer } });
+    const rows = try ir.internType(.{ .array = .{ .child = child, .mutable = true } });
+    const record = try ir.internAnonymousRecord(&.{.{ .name = "items", .ty = child, .span = span }}, false);
+    const tagged = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{}, .tagged = true } });
+    try ir.setRecordFields(tagged, &.{.{ .name = "some", .ty = record, .span = span }});
+    const records = try ir.internType(.{ .array = .{ .child = record } });
+    const record_sig = try ir.internType(.{ .function = .{ .params = &.{child}, .result = record } });
+    const make_record = try ir.addFunction("record", record_sig, span);
+    try ir.setFunctionBody(make_record, &.{
+        .{ .ty = child, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{@fromBackingInt(0)} } },
+    }, @fromBackingInt(1));
+    const union_sig = try ir.internType(.{ .function = .{ .params = &.{record}, .result = tagged } });
+    const make_union = try ir.addFunction("union", union_sig, span);
+    try ir.setFunctionBody(make_union, &.{
+        .{ .ty = record, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = tagged, .span = span, .op = .{ .union_init = .{ .index = 0, .payload = @fromBackingInt(0) } } },
+    }, @fromBackingInt(1));
+    // Parameters deliberately remain live/reusable: insertion must never rely
+    // on the legacy last-use transfer optimization to preserve child identity.
+    for ([_]Ir.TypeId{ child, record }, [_]Ir.TypeId{ rows, records }, [_][]const u8{ "rows", "records" }, [_][]const u8{ "concatrows", "concatrecords" }) |element, array, name, concat_name| {
+        const signature = try ir.internType(.{ .function = .{ .params = &.{element}, .result = array } });
+        const function = try ir.addFunction(name, signature, span);
+        try ir.setFunctionBody(function, &.{
+            .{ .ty = element, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = array, .span = span, .op = .{ .array_literal = &.{ @fromBackingInt(0), @fromBackingInt(0) } } },
+        }, @fromBackingInt(1));
+        const concat_sig = try ir.internType(.{ .function = .{ .params = &.{ array, array }, .result = array } });
+        const concat = try ir.addFunction(concat_name, concat_sig, span);
+        try ir.setFunctionBody(concat, &.{
+            .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = array, .span = span, .op = .{ .parameter = 1 } },
+            .{ .ty = array, .span = span, .op = .{ .array_append = .{ .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(1) } } },
+        }, @fromBackingInt(2));
+    }
+    const set_sig = try ir.internType(.{ .function = .{ .params = &.{ rows, integer, child }, .result = rows } });
+    const set = try ir.addFunction("set", set_sig, span);
+    try ir.setFunctionBody(set, &.{
+        .{ .ty = rows, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = integer, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = child, .span = span, .op = .{ .parameter = 2 } },
+        .{ .ty = rows, .span = span, .op = .{ .array_set = .{ .array = @fromBackingInt(0), .index = @fromBackingInt(1), .value = @fromBackingInt(2) } } },
+    }, @fromBackingInt(3));
+    const library = try emit(test_gpa, &ir, null);
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "nov_copy_") == null);
+    try std.testing.expect(std.mem.indexOf(u8, library, "nov_value_clone_") == null);
+    const driver = try std.fmt.allocPrint(test_gpa,
+        \\int main(void) {{
+        \\ _Static_assert(sizeof(nov_array)==sizeof(void *), "one-word handle");
+        \\ const nov_gc_descriptor ints={{sizeof(intptr_t),_Alignof(intptr_t),0,NULL}};
+        \\ nov_array child={{0}}, rows={{0}}, joined={{0}}, records={{0}}, joined_records={{0}}, empty={{0}};
+        \\ nov_record_{d} record={{0}};
+        \\ nov_record_{d} tagged={{0}};
+        \\ void **slots[]={{&child.object,&rows.object,&joined.object,&records.object,&joined_records.object,&empty.object,&record.f0.object,&tagged.f0.f0.object}};
+        \\ nov_gc_roots frame={{0}};nov_gc_push(&nov_rt_heap,&frame,slots,8);nov_rt_heap.collect_every_allocation=1;
+        \\ child=nov_array_new(1,1,&ints);((intptr_t *)nov_array_data(child))[0]=7;
+        \\ record=nov_record(child);tagged=nov_union(record);
+        \\ if(record.f0.object!=child.object || tagged.f0.f0.object!=child.object) return 1;
+        \\ rows=nov_rows(child);records=nov_records(record);
+        \\ joined=nov_concatrows(rows,rows);joined_records=nov_concatrecords(records,records);
+        \\ if(joined.object==rows.object || joined_records.object==records.object || nov_array_len(rows)!=2 || nov_array_len(records)!=2) return 2;
+        \\ for(uintptr_t i=0;i<4;++i) {{
+        \\   if(((nov_array *)nov_array_data(joined))[i].object!=child.object) return 3;
+        \\   if(((nov_record_{d} *)nov_array_data(joined_records))[i].f0.object!=child.object) return 4;
+        \\ }}
+        \\ empty=nov_concatrows((nov_array){{0}},(nov_array){{0}});if(!empty.object || nov_array_len(empty)) return 5;
+        \\ if(nov_set(rows,0,empty).object!=rows.object || ((nov_array *)nov_array_data(rows))[0].object!=empty.object) return 6;
+        \\ if(((nov_array *)nov_array_data(joined))[0].object!=child.object) return 7;
+        \\ record.f0=empty;if(tagged.f0.f0.object!=child.object) return 8;
+        \\ ((intptr_t *)nov_array_data(child))[0]=9;
+        \\ child=(nov_array){{0}};rows=(nov_array){{0}};records=(nov_array){{0}};record.f0=(nov_array){{0}};tagged.f0.f0=(nov_array){{0}};
+        \\ nov_gc_collect(&nov_rt_heap);
+        \\ for(uintptr_t i=0;i<4;++i) {{
+        \\   if(((intptr_t *)nov_array_data(((nov_array *)nov_array_data(joined))[i]))[0]!=9) return 9;
+        \\   if(((intptr_t *)nov_array_data(((nov_record_{d} *)nov_array_data(joined_records))[i].f0))[0]!=9) return 10;
+        \\ }}
+        \\ joined=(nov_array){{0}};joined_records=(nov_array){{0}};empty=(nov_array){{0}};
+        \\ nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects) return 11;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}}
+    , .{ @backingInt(record), @backingInt(tagged), @backingInt(record), @backingInt(record) });
+    defer test_gpa.free(driver);
+    const program = try std.mem.concat(test_gpa, u8, &.{ library, "\n", driver });
+    defer test_gpa.free(program);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(program, "typedef int nonempty;", 0, "", "", mode);
+}
+
 test "array_readonly copy optimizer preserves alias provenance" {
     var ir = Ir.init(test_gpa);
     defer ir.deinit();
@@ -627,7 +721,7 @@ fn emitStringByteCopyTest(allocator: std.mem.Allocator) ![]u8 {
     defer ir.deinit();
     const string = try ir.internType(.string);
     const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
-    const bytes = try ir.internType(.{ .array = .{ .child = byte } });
+    const bytes = try ir.internType(.{ .array = .{ .child = byte, .mutable = true } });
     const span: Ir.Span = .{ .start = 0, .end = 0 };
     const encode_ty = try ir.internType(.{ .function = .{ .params = &.{string}, .result = bytes } });
     const encode = try ir.addFunction("encode", encode_ty, span);
@@ -744,12 +838,12 @@ fn emitArrayClearTest(allocator: std.mem.Allocator, scalar_only: bool) ![]u8 {
     const id = Test.id;
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
-    const inner = try ir.internType(.{ .array = .{ .child = integer } });
+    const inner = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
     const element = if (scalar_only) integer else try ir.internAnonymousRecord(&.{
         .{ .name = "text", .ty = try ir.internType(.string), .span = span },
         .{ .name = "child", .ty = inner, .span = span },
     }, false);
-    const array = try ir.internType(.{ .array = .{ .child = element } });
+    const array = try ir.internType(.{ .array = .{ .child = element, .mutable = true } });
     const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = true } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
     const direct = try ir.addFunction("cleardirect", signature, span);
@@ -2061,7 +2155,13 @@ fn emitStructuralEqualityTest(allocator: std.mem.Allocator) ![]u8 {
         try writeType(&ir, &aliases.writer, ty);
         try aliases.writer.print(" {s};\n", .{name});
     }
-    try aliases.writer.print("#define EQUAL_STRING nov_element_{d}\n#define EQUAL_ROW nov_element_{d}\n", .{ @backingInt(text), @backingInt(strings) });
+    // Equality no longer needs copy descriptors; the C host owns its layouts.
+    try aliases.writer.writeAll(
+        "static const size_t equal_string_offsets[] = {offsetof(nov_string, owner)};\n" ++
+            "static const size_t equal_row_offsets[] = {offsetof(nov_array, object)};\n" ++
+            "static const nov_gc_descriptor EQUAL_STRING = {sizeof(nov_string), _Alignof(nov_string), 1, equal_string_offsets};\n" ++
+            "static const nov_gc_descriptor EQUAL_ROW = {sizeof(nov_array), _Alignof(nov_array), 1, equal_row_offsets};\n",
+    );
     const library = try emit(allocator, &ir, null);
     defer allocator.free(library);
     return std.mem.concat(allocator, u8, &.{ library, aliases.written() });
@@ -2174,12 +2274,12 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
         \\static unsigned equal_calls;
         \\static bool inspect_equal(nov_array a,nov_array b) {
         \\ ++equal_calls;
-        \\ if(nov_array_data(a)==equal_original || nov_array_data(b)==equal_original || nov_array_data(a)==nov_array_data(b))return false;
+        \\ if(nov_array_data(a)!=equal_original || nov_array_data(b)!=equal_original)return false;
         \\ nov_array *x=nov_array_data(a),*y=nov_array_data(b),*original=equal_original;
-        \\ if(nov_array_data(x[0])==nov_array_data(original[0]) || nov_array_data(y[0])==nov_array_data(original[0]) || nov_array_data(x[0])==nov_array_data(y[0]))return false;
+        \\ if(x[0].object!=original[0].object || y[0].object!=original[0].object)return false;
         \\ nov_string *s=nov_array_data(x[0]),*t=nov_array_data(y[0]),*o=nov_array_data(original[0]);
         \\ if(s[0].owner!=o[0].owner || t[0].owner!=o[0].owner)return false;
-        \\ s[0].len=0;if(t[0].len!=4 || o[0].len!=4)return false;s[0].len=4;
+        \\ s[0].len=0;if(t[0].len!=0 || o[0].len!=0)return false;s[0].len=4;
         \\ return true;
         \\}
         \\int main(void) {
@@ -2282,29 +2382,18 @@ fn writeEquality(ir: *const Ir, used: []const bool, counts: []const usize, w: *s
         // Normalize inactive union storage before enumerating GC roots.
         if (ty == .record or ty == .array) try w.print("    p0 = nov_check_{d}(p0);\n    p1 = nov_check_{d}(p1);\n", .{ t, t });
         const hook = equalityHook(ir, id);
-        const snapshot = hook != null and try ir.needsArrayCopy(id);
-        if (snapshot) {
-            try w.writeAll("    ");
-            try writeType(ir, w, id);
-            try w.writeAll(" v0 = p0, v1 = p1;\n");
-        }
         const rooted = counts[t] != 0;
         if (rooted) {
             try w.writeAll("    void **roots[] = {");
             try writeRoots(ir, counts, w, id, "p", 0);
             try writeRoots(ir, counts, w, id, "p", 1);
-            if (snapshot) {
-                try writeRoots(ir, counts, w, id, "v", 0);
-                try writeRoots(ir, counts, w, id, "v", 1);
-            }
-            try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n", .{counts[t] * @as(usize, if (snapshot) 4 else 2)});
+            try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n", .{counts[t] * 2});
         }
         if (hook) |function| {
             if (ty == .enumeration) try w.print("    if (p0 >= {d} || p1 >= {d}) nov_rt_panic(\"invalid enum tag\");\n", .{ ty.enumeration.tags.len, ty.enumeration.tags.len });
-            if (snapshot) try w.print("    v0 = nov_copy_{d}(p0);\n    v1 = nov_copy_{d}(p1);\n", .{ t, t });
             try w.writeAll("    result = ");
             try writeScopedFunctionName(w, ir.getFunction(function).?);
-            try w.writeAll(if (snapshot) "(v0, v1);\n" else "(p0, p1);\n");
+            try w.writeAll("(p0, p1);\n");
         } else switch (ty) {
             .boolean, .integer, .float, .rune, .enumeration => try w.writeAll("    result = p0 == p1;\n"),
             .string => try w.writeAll("    result = nov_string_equal(p0, p1);\n"),
@@ -3115,7 +3204,7 @@ fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool, mo
             if (mode == .explicit and instruction.op != .value_clone) continue;
             if (mode == .implicit and instruction.op == .value_clone) continue;
             switch (instruction.op) {
-                .extremum, .value_clone => if (try ir.needsArrayCopy(instruction.ty)) {
+                .value_clone => if (try ir.needsArrayCopy(instruction.ty)) {
                     copied[@backingInt(instruction.ty)] = true;
                 },
                 .array_clone => |value| if (!transfers.canElideClone(body, value, i)) {
@@ -3125,40 +3214,9 @@ fn markCopyTypes(allocator: std.mem.Allocator, ir: *const Ir, copied: []bool, mo
                     const element = ir.getType(instruction.ty).?.array.child;
                     if (try ir.needsArrayCopy(element)) copied[@backingInt(element)] = true;
                 },
-                .array_set => |update| {
-                    if (!transfers.canTake(body, update.array, i)) copied[@backingInt(instruction.ty)] = true;
-                    const element = ir.getType(instruction.ty).?.array.child;
-                    if (try ir.needsArrayCopy(element) and !transfers.canTake(body, update.value, i)) copied[@backingInt(element)] = true;
-                },
-                .array_append => |append| {
-                    const element = ir.getType(instruction.ty).?.array.child;
-                    if (try ir.needsArrayCopy(element) and (!transfers.canTake(body, append.lhs, i) or !transfers.canTake(body, append.rhs, i))) copied[@backingInt(element)] = true;
-                },
-                .array_literal => |elements| {
-                    const element = ir.getType(instruction.ty).?.array.child;
-                    if (try ir.needsArrayCopy(element)) for (elements) |value| {
-                        if (!transfers.canTake(body, value, i)) copied[@backingInt(element)] = true;
-                    };
-                },
                 else => {},
             }
         }
-    }
-    const formatted = try allocator.alloc(bool, ir.types.items.len);
-    defer allocator.free(formatted);
-    const converted = try allocator.alloc(bool, ir.types.items.len);
-    defer allocator.free(converted);
-    _ = markFormattingTypes(ir, formatted, converted);
-    for (formatted, 0..) |used, t| {
-        const id: Ir.TypeId = @fromBackingInt(@intCast(t));
-        if (mode != .explicit and used and formatHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
-    }
-    const equal = try allocator.alloc(bool, ir.types.items.len);
-    defer allocator.free(equal);
-    markEqualityTypes(ir, equal);
-    for (equal, 0..) |used, t| {
-        const id: Ir.TypeId = @fromBackingInt(@intCast(t));
-        if (mode != .explicit and used and equalityHook(ir, id) != null and try ir.needsArrayCopy(id)) copied[t] = true;
     }
     var changed = true;
     while (changed) {
@@ -3278,7 +3336,7 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
 fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instruction: Ir.Instruction, index: usize) WriteError!void {
     const op = instruction.op.extremum;
     const rooted = counts[@backingInt(instruction.ty)] != 0;
-    const copy = try ir.needsArrayCopy(instruction.ty);
+
     try w.writeAll("    {\n");
     for (0..4) |i| {
         try w.writeAll("    ");
@@ -3297,30 +3355,30 @@ fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instru
         try w.print(" *)nov_array_data(v{d}))[0];\n    for (uintptr_t nov_ext_i = 1; nov_ext_i < nov_array_len(v{d}); ++nov_ext_i) {{\n    nov_ext_1 = ((", .{ array, array });
         try writeType(ir, w, instruction.ty);
         try w.print(" *)nov_array_data(v{d}))[nov_ext_i];\n", .{array});
-        try writeExtremumStep(ir, w, instruction, copy);
+        try writeExtremumStep(ir, w, instruction);
         try w.writeAll("    }\n");
     } else {
         try w.print("    nov_ext_0 = v{d};\n", .{@backingInt(op.args[0])});
         for (op.args[1..]) |arg| {
             try w.print("    nov_ext_1 = v{d};\n", .{@backingInt(arg)});
-            try writeExtremumStep(ir, w, instruction, copy);
+            try writeExtremumStep(ir, w, instruction);
         }
     }
     try w.print("    v{d} = ", .{index});
-    if (copy) try w.print("nov_copy_{d}(nov_ext_0)", .{@backingInt(instruction.ty)}) else try w.writeAll("nov_ext_0");
+    try w.writeAll("nov_ext_0");
     try w.writeAll(";\n    (void)nov_ext_1; (void)nov_ext_2; (void)nov_ext_3;\n");
     if (rooted) try w.writeAll("    nov_gc_pop(&nov_rt_heap, &nov_ext_frame);\n");
     try w.writeAll("    }\n");
 }
 
-fn writeExtremumStep(ir: *const Ir, w: *std.Io.Writer, instruction: Ir.Instruction, copy: bool) WriteError!void {
+fn writeExtremumStep(ir: *const Ir, w: *std.Io.Writer, instruction: Ir.Instruction) WriteError!void {
     const op = instruction.op.extremum;
     const lhs: usize = if (op.maximum) 0 else 1;
     const rhs: usize = 1 - lhs;
     if (op.comparator) |id| {
         for ([_]usize{ lhs, rhs }, 2..) |source, target| {
             try w.print("    nov_ext_{d} = ", .{target});
-            if (copy) try w.print("nov_copy_{d}(nov_ext_{d})", .{ @backingInt(instruction.ty), source }) else try w.print("nov_ext_{d}", .{source});
+            try w.print("nov_ext_{d}", .{source});
             try w.writeAll(";\n");
         }
         try w.writeAll("    if (");
@@ -3329,8 +3387,8 @@ fn writeExtremumStep(ir: *const Ir, w: *std.Io.Writer, instruction: Ir.Instructi
     } else try w.print("    if (nov_ext_{d} < nov_ext_{d}) nov_ext_0 = nov_ext_1;\n", .{ lhs, rhs });
 }
 
-// Unproven values retain eager recursive copies for independent value storage.
-// Proven transfers below do not introduce shared backing or COW.
+// Recursive copies are reserved for legacy array_clone and copied slices.
+// Ordinary transfers share stable array handles, including inside inline records.
 fn writeCopyHelpers(ir: *const Ir, copy_types: []const bool, counts: []const usize, w: *std.Io.Writer) WriteError!void {
     for (ir.types.items, 0..) |_, i| {
         const id: Ir.TypeId = @fromBackingInt(@intCast(i));
@@ -3718,9 +3776,7 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
             for (elements, 0..) |value, index| {
                 try w.writeAll("    ((");
                 try writeType(ir, w, element);
-                if (try ir.needsArrayCopy(element) and !transfers.canTake(body, value, i)) {
-                    try w.print(" *)nov_array_data(v{d}))[{d}] = nov_copy_{d}(v{d});\n", .{ i, index, @backingInt(element), @backingInt(value) });
-                } else try w.print(" *)nov_array_data(v{d}))[{d}] = v{d};\n", .{ i, index, @backingInt(value) });
+                try w.print(" *)nov_array_data(v{d}))[{d}] = v{d};\n", .{ i, index, @backingInt(value) });
             }
             return;
         },
@@ -3748,11 +3804,11 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
                 try w.print("nov_copy_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(value) });
         },
         .array_set => |r| {
-            if (transfers.canTake(body, r.array, i)) try w.print("v{d}", .{@backingInt(r.array)}) else try w.print("nov_copy_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(r.array) });
+            try w.print("v{d}", .{@backingInt(r.array)});
             try w.writeAll(";\n    ((");
             try writeType(ir, w, element);
             try w.print(" *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})] = ", .{ i, i, @backingInt(r.index) });
-            if (try ir.needsArrayCopy(element) and !transfers.canTake(body, r.value, i)) try w.print("nov_copy_{d}(v{d});\n", .{ @backingInt(element), @backingInt(r.value) }) else try w.print("v{d};\n", .{@backingInt(r.value)});
+            try w.print("v{d};\n", .{@backingInt(r.value)});
             return;
         },
         .array_append => |r| {
@@ -3766,19 +3822,6 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
         else => unreachable,
     }
     try w.writeAll(";\n");
-    if (instruction.op == .array_append and try ir.needsArrayCopy(element)) {
-        const append = instruction.op.array_append;
-        // The runtime has already allocated a fresh outer buffer. Detach only
-        // the portions whose inputs cannot transfer; never clone that buffer.
-        for ([_]Ir.ValueId{ append.lhs, append.rhs }, 0..) |value, side| {
-            if (transfers.canTake(body, value, i)) continue;
-            try w.print("    for (uintptr_t j = {s}", .{if (side == 0) "0" else ""});
-            if (side == 1) try w.print("nov_array_len(v{d})", .{@backingInt(append.lhs)});
-            try w.print("; j < nov_array_len(v{d}); ++j) {{\n        ", .{if (side == 0) @backingInt(append.lhs) else i});
-            try writeType(ir, w, element);
-            try w.print(" *data = nov_array_data(v{d});\n        data[j] = nov_copy_{d}(data[j]);\n    }}\n", .{ i, @backingInt(element) });
-        }
-    }
 }
 
 fn emitArraySliceTest(allocator: std.mem.Allocator) ![]u8 {
@@ -5063,21 +5106,19 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
             // Validate tags before calling user code, including overriding hooks.
             if (ty == .enumeration) try w.print("    if (value >= {d}) nov_rt_panic(\"invalid enum tag\");\n", .{ty.enumeration.tags.len});
             if (ty == .record and ty.record.tagged) try w.print("    if (value.tag >= {d}) nov_rt_panic(\"invalid union tag\");\n", .{ty.record.fields.len});
-            const snapshot = try ir.needsArrayCopy(id);
-            if (snapshot) {
-                // Match frontend call value semantics, retaining the detached
-                // receiver while the hook and its callees allocate.
+            const rooted = counts[t] != 0;
+            if (rooted) {
                 try w.writeAll("    ");
                 try writeType(ir, w, id);
                 try w.writeAll(" v0 = value;\n    void **roots[] = {");
                 try writeRoots(ir, counts, w, id, "v", 0);
-                try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n    v0 = nov_copy_{d}(v0);\n", .{ counts[t], t });
+                try w.print(" }};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, {d});\n", .{counts[t]});
             }
             try w.writeAll("    nov_string chunk = ");
             try writeScopedFunctionName(w, ir.getFunction(hook).?);
-            try w.writeAll(if (snapshot) "(v0);\n" else "(value);\n");
+            try w.writeAll(if (rooted) "(v0);\n" else "(value);\n");
             try w.writeAll(if (conversion) "    nov_format_string(sink, chunk);\n" else "    nov_format_bytes(sink, chunk.data, chunk.len);\n");
-            if (snapshot) try w.writeAll("    nov_gc_pop(&nov_rt_heap, &frame);\n");
+            if (rooted) try w.writeAll("    nov_gc_pop(&nov_rt_heap, &frame);\n");
         } else switch (ty) {
             .string => try w.writeAll(if (conversion) "    nov_format_string(sink, value);\n" else "    nov_format_bytes(sink, value.data, value.len);\n"),
             .boolean => try w.writeAll("    nov_format_bytes(sink, (const unsigned char *)(value ? \"true\" : \"false\"), value ? 4 : 5);\n"),
@@ -6062,15 +6103,15 @@ test "type reachability follows source free range edges discovered through nomin
 const storable_arrays_program =
     \\let E=enum{first,second,}
     \\let Box:(T:type)->type=struct{value:T,}
-    \\let Row=struct{values:[][]str,}
+    \\let Row=struct{values:[]mut []mut str,}
     \\let U=union{row:Row,text:str,none,}
     \\let inc:(n:int)->int=n+1
     \\let apply:(f:(int)->int,n:int)->int=f(n)
-    \\let callbacks:()->[](int)->int=[inc]
-    \\let snapshot:(a:[][]str)->[][]str=a
+    \\let callbacks:()->[]mut (int)->int=[inc]
+    \\let snapshot:(a:[]mut []mut str)->[]mut []mut str=@clone(a)
     \\let main:()={
-    \\ let mut kinds:[]E=[.first,.second]
-    \\ let oldKinds=kinds
+    \\ let mut kinds:[]mut E=[.first,.second]
+    \\ let oldKinds=@clone(kinds)
     \\ kinds[0]=.second
     \\ kinds+=[.first]
     \\ loop &kind in kinds {kind.* =.second}
@@ -6078,23 +6119,23 @@ const storable_arrays_program =
     \\ let absent=E.first in kinds
     \\ if oldKinds[0]!=E.first or !found or absent {@panic("enum equality")}
     \\ let empty:[][]str=[[],[]]
-    \\ let mut rows=[[],["a"+"b"]]
-    \\ let old=snapshot(rows)
+    \\ let mut rows:[]mut []mut str=[[],["a"+"b"]]
+    \\ let old:[]mut []mut str=snapshot(rows)
     \\ rows[0]=["new"+"!"]
     \\ loop &row in rows {row.*+=["tail"+"!"]}
     \\ if @len(old[0])!=0 or old[1][0]!="ab" or rows[0][1]!="tail!" {@panic("nested snapshot")}
-    \\ let mut projected=rows[1]
+    \\ let mut projected=@clone(rows[1])
     \\ projected[0]="changed"
     \\ if rows[1][0]!="ab" {@panic("projection copy")}
-    \\ let boxed=Box([][]str).[value=rows]
+    \\ let boxed=Box([]mut []mut str).[value=@clone(rows)]
     \\ rows+=[["third"]]
     \\ if @len(boxed.value)!=2 or @len(empty[0])!=0 {@panic("generic array field")}
-    \\ let mut unions:[]U=[.row[Row.[values=rows]],.text["text"+"!"],.none[]]
-    \\ let saved=unions
+    \\ let mut unions:[]mut U=[.row[Row.[values=rows]],.text["text"+"!"],.none[]]
+    \\ let saved=@clone(unions)
     \\ unions[0]=.none[]
     \\ unions+=[.row[Row.[values=old]]]
     \\ loop &u in unions {u.* =.none[]}
-    \\ let mut extracted=match saved[0] {.row[r] => r.values
+    \\ let mut extracted:[]mut []mut str=match saved[0] {.row[r] => @clone(r.values)
     \\ _=>[]}
     \\ extracted[0]=["different"]
     \\ if match saved[0] {.row[r] => r.values[0][0]!="new!"
@@ -6104,21 +6145,22 @@ const storable_arrays_program =
     \\ ordinary[0]=inc
     \\ if apply(ordinary[1],3)!=4 {@panic("ordinary function array")}
     \\ let mut counter:int=1
-    \\ let frozen=rows
+    \\ let frozen=@clone(rows)
     \\ let f=()->int {counter+=1
     \\ if frozen[0][0]!="new!" {@panic("capture snapshot")}
     \\ counter}
-    \\ let mut functions=[f]
+    \\ let mut functions:[]mut ()->int=[f]
     \\ let shared=functions
     \\ functions+=[f]
     \\ rows[0]=["rebound"]
     \\ if functions[0]()!=2 or shared[0]()!=3 {@panic("closure shared cell")}
     \\ loop &callback in functions {callback.* =f}
-    \\ loop callback in functions {let result=callback()
+    \\ let firstIndex:int=0
+    \\ loop i in firstIndex..2 {let result=functions[i]()
     \\ if result<4 {@panic("closure iteration")}}
     \\ let start:int=1
     \\ let mut ranges=[start..3,start..=2]
-    \\ let bounds=ranges
+    \\ let bounds=@clone(ranges)
     \\ ranges[0]=start..1
     \\ ranges+=[start..2]
     \\ let mut total:int=0
@@ -6129,7 +6171,7 @@ const storable_arrays_program =
     \\}
 ;
 
-test "storable arrays recursive snapshots enum union function closure range forced GC all modes" {
+test "storable arrays explicit snapshots enum union function closure range forced GC all modes" {
     {
         var module = try Module.init(test_gpa, "storable.nov", storable_arrays_program);
         defer module.deinit();
@@ -6184,7 +6226,7 @@ test "storable arrays precise backing descriptors survive source release" {
         if (ty == .array or ty == .function) {
             try checks.writer.print("if(nov_element_{d}.pointer_offsets[0]!=offsetof(", .{i});
             try writeType(&lowered.ir, &checks.writer, id);
-            try checks.writer.print(",{s}))return 11;\n", .{if (ty == .array) "data" else "env"});
+            try checks.writer.print(",{s}))return 11;\n", .{if (ty == .array) "object" else "env"});
         }
     }
     try checks.writer.writeAll("nov_gc_collect(&nov_rt_heap);nov_gc_shutdown(&nov_rt_heap);return 0;}\n");
@@ -6194,100 +6236,158 @@ test "storable arrays precise backing descriptors survive source release" {
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "storable arrays ok\n", "", mode);
 }
 
-test "storable arrays recursive runtime allocation failures" {
-    for ([_][]const u8{
-        "let main:()={let a:[][]int=[[1]]\nlet b=a\n@println(b[0][0],a[0][0])}",
-        "let R=struct{a:[][]int,}\nlet U=union{some:R,none,}\nlet main:()={let a:[]U=[.some[R.[a=[[1]]]],.none[]]\nlet b=a\n@println(match b[0] {.some[r] => r.a[0][0]\n.none=>0},@len(a))}",
-        "let main:()={let mut n:int=1\nlet f=()->int {n+=1\nn}\nlet a=[f]\nlet b=a\n@println(b[0](),a[0]())}",
-    }) |source| {
-        const library = try emitSource(source, null);
-        defer test_gpa.free(library);
-        for (0..3) |budget| {
-            const prefix = try std.fmt.allocPrint(test_gpa, "#include <stdlib.h>\nstatic size_t count;\nstatic void *test_malloc(size_t n) {{if(count++ >= {d})return NULL;return malloc(n);}}\n#define NOV_GC_MALLOC test_malloc\n#define NOV_GC_FREE free\n", .{budget});
-            defer test_gpa.free(prefix);
-            const c = try std.mem.concat(test_gpa, u8, &.{ prefix, library, "\nint main(void) {nov_rt_heap.collect_every_allocation=1;nov_main();return 0;}\n" });
-            defer test_gpa.free(c);
-            for ([_][]const u8{ "-O0", "-O3" }) |mode|
-                try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 1, "", "panic: GC allocation failed\n", mode);
-        }
+fn testStorableCloneRuntimeFailures(source: []const u8, allocations: usize, output: []const u8) !void {
+    const library = try emitSource(source, null);
+    defer test_gpa.free(library);
+    // Exhaust construction, memo entries and recursive clone backing, then
+    // prove the exact success boundary rather than accepting arbitrary panics.
+    for (0..allocations + 1) |budget| {
+        const prefix = try std.fmt.allocPrint(test_gpa, "#include <stdlib.h>\nstatic size_t count;\nstatic void *test_malloc(size_t n) {{if(count++ >= {d})return NULL;return malloc(n);}}\n#define NOV_GC_MALLOC test_malloc\n#define NOV_GC_FREE free\n", .{budget});
+        defer test_gpa.free(prefix);
+        const c = try std.mem.concat(test_gpa, u8, &.{ prefix, library, "\nint main(void) {nov_rt_heap.collect_every_allocation=1;nov_main();return 0;}\n" });
+        defer test_gpa.free(c);
+        const success = budget == allocations;
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", if (success) 0 else 1, if (success) output else "", if (success) "" else "panic: GC allocation failed\n", mode);
     }
 }
 
-test "storable arrays forged reused nested and active union payloads detach recursive backing" {
-    for ([_]struct { source: []const u8, path: []const u8 }{
-        .{ .source = "let main:()={let seed:[]int=[1]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),seed[0],a[0][0])}", .path = "object" },
-        .{ .source = "let R=struct{a:[]int,}\nlet U=union{some:R,none,}\nlet main:()={let seed:U=.some[R.[a=[1]]]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),match seed {.some[r] => r.a[0]\n.none=>0},match a[0] {.some[r] => r.a[0]\n.none=>0})}", .path = "f0.f0.object" },
-    }) |case| {
-        var module = try Module.init(test_gpa, "forged-storable.nov", case.source);
-        defer module.deinit();
-        var lowered = try Lowering.lower(&module);
-        defer lowered.deinit();
-        try std.testing.expect(!module.hasErrors());
-        const body = lowered.ir.functions.items[0].body.?;
-        for (@constCast(body.instructions)) |*instruction| switch (instruction.op) {
-            .array_literal => |elements| if (elements.len == 2) {
-                @constCast(elements)[1] = elements[0];
-            },
-            .array_set => |*update| {
-                update.array = body.instructions[@backingInt(update.array)].op.array_clone;
-                update.value = body.instructions[@backingInt(update.value)].op.array_clone;
-            },
-            .array_append => |*append| append.rhs = append.lhs,
-            else => {},
-        };
-        try lowered.ir.verify();
-        const transfers = try ArrayTransfers.init(test_gpa, &lowered.ir, body);
-        defer transfers.deinit(test_gpa);
-        var instrumented = try emit(test_gpa, &lowered.ir, null);
-        defer test_gpa.free(instrumented);
-        var checked: usize = 0;
-        for (body.instructions, 0..) |instruction, i| {
-            const ty = lowered.ir.getType(instruction.ty).?;
-            if (ty != .array or !try lowered.ir.needsArrayCopy(ty.array.child)) continue;
-            switch (instruction.op) {
-                .array_literal, .array_set, .array_append => {},
-                else => continue,
-            }
-            var operation = std.Io.Writer.Allocating.init(test_gpa);
-            defer operation.deinit();
-            try writeArrayValue(&lowered.ir, &operation.writer, body, transfers, instruction, i);
-            var checks = std.Io.Writer.Allocating.init(test_gpa);
-            defer checks.deinit();
-            try checks.writer.writeAll(operation.written());
-            try checks.writer.writeAll("    { ");
-            try writeType(&lowered.ir, &checks.writer, ty.array.child);
-            try checks.writer.print(" *items=nov_array_data(v{d});\n", .{i});
-            try checks.writer.print("    for(uintptr_t j=0;j<nov_array_len(v{d});++j) for(uintptr_t k=0;k<j;++k) assert(items[j].{s}!=items[k].{s});\n", .{ i, case.path, case.path });
-            switch (instruction.op) {
-                .array_literal => |elements| for (elements, 0..) |value, j| {
-                    try checks.writer.print("    assert(items[{d}].{s}!=v{d}.{s});\n", .{ j, case.path, @backingInt(value), case.path });
-                },
-                .array_set => |update| {
-                    try checks.writer.print("    assert(nov_array_data(v{d})!=nov_array_data(v{d}));assert(items[1].{s}!=v{d}.{s});\n", .{ i, @backingInt(update.array), case.path, @backingInt(update.value), case.path });
-                },
-                .array_append => |append| {
-                    try checks.writer.writeAll("    ");
-                    try writeType(&lowered.ir, &checks.writer, ty.array.child);
-                    try checks.writer.print(" *original=nov_array_data(v{d});\n", .{@backingInt(append.lhs)});
-                    try checks.writer.print("    for(uintptr_t j=0;j<nov_array_len(v{d});++j) assert(items[j].{s}!=original[j%nov_array_len(v{d})].{s});\n", .{ i, case.path, @backingInt(append.lhs), case.path });
-                },
-                else => unreachable,
-            }
-            try checks.writer.writeAll("    }\n");
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
-            const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
-            test_gpa.free(instrumented);
-            instrumented = replaced;
-            checked += 1;
-        }
-        try std.testing.expectEqual(@as(usize, 3), checked);
-        const prefixed = try std.mem.concat(test_gpa, u8, &.{ "#include <assert.h>\n", instrumented });
-        defer test_gpa.free(prefixed);
-        const c = try collectingTestProgram(prefixed);
-        defer test_gpa.free(c);
-        for ([_][]const u8{ "-O0", "-O3" }) |mode|
-            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "4 1 1\n", "", mode);
+test "storable arrays nested explicit clone runtime allocation failures" {
+    try testStorableCloneRuntimeFailures("let main:()={let a:[][]int=[[1]]\nlet b=@clone(a)\n@println(b[0][0],a[0][0])}", 10, "1 1\n");
+}
+
+test "storable arrays union explicit clone runtime allocation failures" {
+    try testStorableCloneRuntimeFailures("let R=struct{a:[][]int,}\nlet U=union{some:R,none,}\nlet main:()={let a:[]U=[.some[R.[a=[[1]]]],.none[]]\nlet b=@clone(a)\n@println(match b[0] {.some[r] => r.a[0][0]\n.none=>0},@len(a))}", 15, "1 2\n");
+}
+
+test "storable arrays closure explicit clone runtime allocation failures" {
+    try testStorableCloneRuntimeFailures("let main:()={let mut n:int=1\nlet f=()->int {n+=1\nn}\nlet a=[f]\nlet b=@clone(a)\n@println(b[0](),a[0]())}", 7, "2 3\n");
+}
+
+const RecursiveCloneFixture = enum { nested, record, tagged };
+
+fn emitRecursiveCloneFixture(allocator: std.mem.Allocator, kind: RecursiveCloneFixture) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const count = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const child = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    var element = child;
+    if (kind != .nested) element = try ir.internAnonymousRecord(&.{.{ .name = "items", .ty = child, .span = span }}, false);
+    if (kind == .tagged) {
+        const tagged = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{}, .tagged = true } });
+        try ir.setRecordFields(tagged, &.{.{ .name = "some", .ty = element, .span = span }});
+        element = tagged;
     }
+    const array = try ir.internType(.{ .array = .{ .child = element, .mutable = true } });
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{element}, .result = array } });
+    const repeat = try ir.addFunction("repeat", signature, span);
+    try ir.setFunctionBody(repeat, &.{
+        .{ .ty = element, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = array, .span = span, .op = .{ .array_literal = &.{ @fromBackingInt(0), @fromBackingInt(0) } } },
+        .{ .ty = array, .span = span, .op = .{ .array_clone = @fromBackingInt(1) } },
+        // A later observation keeps the shallow producer live across cloning.
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(1) } },
+    }, @fromBackingInt(2));
+    const replace_sig = try ir.internType(.{ .function = .{ .params = &.{ array, element }, .result = array } });
+    const replace = try ir.addFunction("replace", replace_sig, span);
+    try ir.setFunctionBody(replace, &.{
+        .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = element, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = array, .span = span, .op = .{ .array_set = .{ .array = @fromBackingInt(0), .index = @fromBackingInt(2), .value = @fromBackingInt(1) } } },
+        .{ .ty = array, .span = span, .op = .{ .array_clone = @fromBackingInt(3) } },
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(3) } },
+    }, @fromBackingInt(4));
+    const append_sig = try ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
+    const append = try ir.addFunction("append", append_sig, span);
+    try ir.setFunctionBody(append, &.{
+        .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = array, .span = span, .op = .{ .array_append = .{ .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(0) } } },
+        .{ .ty = array, .span = span, .op = .{ .array_clone = @fromBackingInt(1) } },
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(1) } },
+    }, @fromBackingInt(2));
+    try ir.verify();
+    for (ir.functions.items) |function| {
+        const body = function.body.?;
+        const transfers = try ArrayTransfers.init(allocator, &ir, body);
+        defer transfers.deinit(allocator);
+        const clone = @backingInt(body.result);
+        try std.testing.expect(!transfers.canElideClone(body, body.instructions[clone].op.array_clone, clone));
+    }
+    const library = try emit(allocator, &ir, null);
+    defer allocator.free(library);
+    const element_type = if (kind == .nested) try allocator.dupe(u8, "nov_array") else try std.fmt.allocPrint(allocator, "nov_record_{d}", .{@backingInt(element)});
+    defer allocator.free(element_type);
+    return std.fmt.allocPrint(allocator, "{s}\n#define CLONE_ELEMENT {s}\n#define CLONE_PATH {s}\n", .{ library, element_type, switch (kind) {
+        .nested => "object",
+        .record => "f0.object",
+        .tagged => "f0.f0.object",
+    } });
+}
+
+fn testRecursiveCloneRuntime(kind: RecursiveCloneFixture) !void {
+    const library = try emitRecursiveCloneFixture(test_gpa, kind);
+    defer test_gpa.free(library);
+    const driver =
+        \\int main(void) {
+        \\    const nov_gc_descriptor ints = {sizeof(intptr_t), _Alignof(intptr_t), 0, NULL};
+        \\    nov_array child = {0}, repeated = {0}, replaced = {0}, appended = {0};
+        \\    CLONE_ELEMENT seed = {0};
+        \\    void **roots[] = {&child.object, &seed.CLONE_PATH, &repeated.object, &replaced.object, &appended.object};
+        \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 5);
+        \\    nov_rt_heap.collect_every_allocation = 1;
+        \\    child = nov_array_new(1, 1, &ints); ((intptr_t *)nov_array_data(child))[0] = 1;
+        \\    seed.CLONE_PATH = child.object;
+        \\    repeated = nov_repeat(seed);
+        \\    CLONE_ELEMENT *initial = nov_array_data(repeated);
+        \\    for (uintptr_t j = 0; j < 2; ++j) if (initial[j].CLONE_PATH == seed.CLONE_PATH) return 8;
+        \\    replaced = nov_replace(repeated, seed); appended = nov_append(repeated);
+        \\    nov_array outputs[] = {repeated, replaced, appended};
+        \\    for (uintptr_t n = 0; n < 3; ++n) {
+        \\        if (nov_array_len(outputs[n]) != (n == 2 ? 4 : 2)) return 1;
+        \\        CLONE_ELEMENT *items = nov_array_data(outputs[n]);
+        \\        for (uintptr_t j = 0; j < nov_array_len(outputs[n]); ++j) {
+        \\            if (n != 0 && items[j].CLONE_PATH == seed.CLONE_PATH) return 2;
+        \\            for (uintptr_t k = 0; k < j; ++k) if (items[j].CLONE_PATH == items[k].CLONE_PATH) return 3;
+        \\            for (uintptr_t m = 0; m < n; ++m) {
+        \\                CLONE_ELEMENT *earlier = nov_array_data(outputs[m]);
+        \\                for (uintptr_t k = 0; k < nov_array_len(outputs[m]); ++k)
+        \\                    if (items[j].CLONE_PATH == earlier[k].CLONE_PATH) return 4;
+        \\            }
+        \\        }
+        \\    }
+        \\    CLONE_ELEMENT *items = nov_array_data(appended);
+        \\    ((intptr_t *)nov_array_data((nov_array){items[0].CLONE_PATH}))[0] = 9;
+        \\    if (((intptr_t *)nov_array_data(child))[0] != 1) return 5;
+        \\    for (uintptr_t j = 1; j < 4; ++j)
+        \\        if (((intptr_t *)nov_array_data((nov_array){items[j].CLONE_PATH}))[0] != 1) return 6;
+        \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
+        \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 7;
+        \\    nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ library, driver });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
+}
+
+fn testRecursiveCloneAllocations(allocator: std.mem.Allocator, kind: RecursiveCloneFixture) !void {
+    const c = try emitRecursiveCloneFixture(allocator, kind);
+    defer allocator.free(c);
+}
+
+test "storable arrays explicit legacy clones detach reused nested and active union backing" {
+    try testRecursiveCloneRuntime(.nested);
+    try testRecursiveCloneRuntime(.tagged);
+}
+
+test "recursive legacy clone source free fixtures survive every compiler allocation failure" {
+    for ([_]RecursiveCloneFixture{ .nested, .record, .tagged }) |kind|
+        try TestAllocations.checkAllAllocationFailures(test_gpa, testRecursiveCloneAllocations, .{kind});
 }
 
 test "storable arrays individual elements retain nominal printing contracts" {
@@ -18579,7 +18679,7 @@ test "managed array literal and indexed stores preserve ordered effects snapshot
 }
 
 const copy_elision_effects =
-    \\let A=struct{a:[]int,}
+    \\let A=struct{a:[]mut int,}
     \\let use:(a:A,n:int)->int=a.a[0]+n
     \\let main:()={
     \\let mut a=A.[a=[1]]
@@ -18606,112 +18706,112 @@ const copy_elision_cases = [_]struct { source: []const u8, allocations: usize, o
     },
     .{
         .source = "let make:()->[]int={return [1]}\nlet use:(a:[]int)->int=a[0]\nlet main:()={let a=make()\n@println(a[0],use(make()))}",
-        .allocations = 2,
+        .allocations = 4,
         .output = "1 1\n",
     },
     .{
         .source = "let A=struct{a:[]int,b:[]int,}\nlet make:()->A=A.[a=[1],b=[2]]\nlet use:(a:A)->int=a.a[0]+a.b[0]\nlet main:()=@println(use(make()))",
-        .allocations = 2,
+        .allocations = 4,
         .output = "3\n",
     },
     .{
         .source = "let A=struct{a:[]int,b:[]int,}\nlet main:()={let a=A.[a=[1],b=[2]]\nlet n=a.a[0]\n@println(n,@len(a.b),a.b[-1])}",
-        .allocations = 2,
+        .allocations = 4,
         .output = "1 1 2\n",
     },
     .{
         .source = "let make:()->[]int=if true {loop {break [1]}} else {[2]}\nlet main:()={let a=make()\n@println(a[0])}",
-        .allocations = 1,
+        .allocations = 2,
         .output = "1\n",
     },
     .{
-        .source = "let main:()={let mut a:[]int=[2,3]\na[-1]+=4\n@println(a[0],a[1])}",
+        .source = "let main:()={let mut a:[]mut int=[2,3]\na[-1]+=4\n@println(a[0],a[1])}",
         .allocations = 2,
         .output = "2 7\n",
     },
     .{
-        .source = "let main:()={let mut a:[]i8=[127]\na[0]+=1\nlet mut b:[]u64=[8]\nb[0]*=3\n@println(a[0],b[0])}",
+        .source = "let main:()={let mut a:[]mut i8=[127]\na[0]+=1\nlet mut b:[]mut u64=[8]\nb[0]*=3\n@println(a[0],b[0])}",
         .allocations = 4,
         .output = "-128 24\n",
     },
     .{
-        .source = "let L=struct{a:[]int,b:[]int,}\nlet T=struct{leaf:L,}\nlet main:()={let mut t=T.[leaf=L.[a=[1,2],b=[3]]]\nt.leaf.a[-1]+={t.leaf.b=[9]\n4}\n@println(t.leaf.a[0],t.leaf.a[1],t.leaf.b[0])}",
-        .allocations = 4,
+        .source = "let L=struct{a:[]mut int,b:[]int,}\nlet T=struct{leaf:L,}\nlet main:()={let mut t=T.[leaf=L.[a=[1,2],b=[3]]]\nt.leaf.a[-1]+={t.leaf.b=[9]\n4}\n@println(t.leaf.a[0],t.leaf.a[1],t.leaf.b[0])}",
+        .allocations = 6,
         .output = "1 6 9\n",
     },
     .{
-        .source = "let main:()={let mut a:[]int=[1,2]\na[{a=[8]\n0}]+={a=[9]\n4}\n@println(a[0],a[1])}",
-        .allocations = 4,
-        .output = "5 2\n",
+        .source = "let main:()={let mut a:[]mut int=[1,2]\na[{a=[8]\n0}]+={a=[9]\n4}\n@println(a[0],@len(a))}",
+        .allocations = 6,
+        .output = "9 1\n",
     },
     .{
-        .source = "let main:()={let mut a:[]u16=[12]\na[0]/=3\n@println(a[0])}",
+        .source = "let main:()={let mut a:[]mut u16=[12]\na[0]/=3\n@println(a[0])}",
         .allocations = 2,
         .output = "4\n",
     },
     .{
-        .source = "let main:()={let mut a:[]int=[1]\nlet r=&a[0]\nr.*+=2\n@println(a[0])}",
-        .allocations = 1,
+        .source = "let main:()={let mut a:[]mut int=[1]\nlet r=&a[0]\nr.*+=2\n@println(a[0])}",
+        .allocations = 2,
         .output = "3\n",
     },
     .{
-        .source = "let L=struct{a:[]int,}\nlet main:()={let mut a=L.[a=[1]]\nlet change=(){a.a=[9]}\na.a[0]+={change()\n2}\n@println(a.a[0])}",
-        .allocations = 5,
-        .output = "3\n",
+        .source = "let L=struct{a:[]mut int,}\nlet main:()={let mut a=L.[a=[1]]\nlet change=(){a.a=[9]}\na.a[0]+={change()\n2}\n@println(a.a[0])}",
+        .allocations = 6,
+        .output = "9\n",
     },
-    // Includes immutable capture backing and its box, both environments, the
-    // shared mutable cell, and snapshots preceding argument/index/RHS effects.
-    .{ .source = copy_elision_effects, .allocations = 13, .output = "1 1 2\n2 3\n7 1 1\n" },
-    // Targeted transfers retain value snapshots; append projects its final RHS
-    // read and detaches unproven nested storage in the fresh result.
+    // Immutable capture box, both environments, the shared mutable cell and
+    // four arrays (each with an object and a backing allocation).
+    .{ .source = copy_elision_effects, .allocations = 12, .output = "1 1 2\n2 3\n4 1 1\n" },
+    // Ordinary insertion and extension share nested handles.
     .{
         .source = "let L=struct{a:[]int,}\nlet main:()={let a=[L.[a=[1]]]\n@println(a[0].a[0])}",
-        .allocations = 2,
+        .allocations = 4,
         .output = "1\n",
     },
     .{
         .source = "let L=struct{a:[]int,}\nlet main:()={let seed=L.[a=[1]]\nlet a=[seed,seed]\n@println(a[0].a[0],a[1].a[0])}",
-        .allocations = 3,
+        .allocations = 4,
         .output = "1 1\n",
     },
     .{
         .source = "let L=struct{a:[]int,}\nlet main:()={let mut a=[L.[a=[1]]]\na[-1]=L.[a=[2]]\n@println(a[0].a[0])}",
-        .allocations = 5,
+        .allocations = 6,
         .output = "2\n",
     },
     .{
-        .source = "let L=struct{a:[]int,}\nlet main:()={let mut a=[L.[a=[1]]]\na += [L.[a=[2]]]\n@println(a[0].a[0],a[1].a[0])}",
-        .allocations = 7,
+        .source = "let L=struct{a:[]int,}\nlet main:()={let mut a=[L.[a=[1]]]\nlet rhs:[]mut L=[L.[a=[2]]]\na += rhs\n@println(a[0].a[0],a[1].a[0])}",
+        .allocations = 9,
         .output = "1 2\n",
     },
     .{
         .source = "let L=struct{a:[]int,}\nlet main:()={let mut a=[L.[a=[1]]]\na+=a\n@println(a[0].a[0],a[1].a[0])}",
-        .allocations = 6,
+        .allocations = 5,
         .output = "1 1\n",
     },
     .{
         .source = "let L=struct{a:[]int,}\nlet T=struct{leaf:L,items:[]L,}\nlet main:()={let mut a=[T.[leaf=L.[a=[1]],items=[L.[a=[2]]]]]\na+=a\n@println(@len(a))}",
-        .allocations = 12,
+        .allocations = 9,
         .output = "2\n",
     },
     .{
-        .source = "let L=struct{a:[]int,}\nlet T=struct{leaf:L,items:[]L,}\nlet U=union{node:T,none,}\nlet main:()={let u=U.node[T.[leaf=L.[a=[1]],items=[L.[a=[2]]]]]\nmatch u {\n.node[t] => {let mut a=t.items\na+=a\n@println(@len(a))}\n.none=>{}\n}}",
-        .allocations = 9,
+        .source = "let L=struct{a:[]int,}\nlet T=struct{leaf:L,items:[]mut L,}\nlet U=union{node:T,none,}\nlet main:()={let u=U.node[T.[leaf=L.[a=[1]],items=[L.[a=[2]]]]]\nmatch u {\n.node[t] => {let mut a=t.items\na+=a\n@println(@len(a))}\n.none=>{}\n}}",
+        .allocations = 7,
         .output = "2\n",
     },
 };
 
+// Each nonempty shared array allocates an object and its backing buffer.
 const last_use_cases = [_]struct { source: []const u8, allocations: usize, output: []const u8 }{
-    .{ .source = "let main:()={let a=[1]\nlet b=a\nlet c=b\n@println(c[0])}", .allocations = 1, .output = "1\n" },
-    .{ .source = "let main:()={let mut a=[1]\nlet b=a\n@println(b[0])}", .allocations = 1, .output = "1\n" },
-    .{ .source = "let main:()={let mut a=[1]\na=[2]\nlet b=a\n@println(b[0])}", .allocations = 2, .output = "2\n" },
-    .{ .source = "let main:()={let a=[1]\nlet mut earlier=a\nlet mut last=a\nearlier[0]=7\nlast[0]=9\n@println(earlier[0],last[0])}", .allocations = 4, .output = "7 9\n" },
-    .{ .source = "let R=struct{values:[][]int,}\nlet main:()={let a=R.[values=[[1],[2]]]\nlet b=a\nlet c=b\n@println(c.values[0][0])}", .allocations = 3, .output = "1\n" },
-    .{ .source = "let R=struct{values:[][]int,}\nlet U=union{some:R,none,}\nlet main:()={let a:U=.some[R.[values=[[1],[2]]]]\nlet b=a\nlet c=b\nlet value=match c{.some[r] => r.values[0][0]\n.none=>0}\n@println(value)}", .allocations = 3, .output = "1\n" },
-    .{ .source = "let main:()={let a=[1]\nlet mut b=a\nb[0]=9\n@println(a[0],b[0])}", .allocations = 3, .output = "1 9\n" },
-    .{ .source = "let main:()={let mut a=[1]\nlet read=()->int{a[0]}\nlet mut b=a\nb[0]=9\n@println(read(),b[0])}", .allocations = 5, .output = "1 9\n" },
+    .{ .source = "let main:()={let a=[1]\nlet b=a\nlet c=b\n@println(c[0])}", .allocations = 2, .output = "1\n" },
+    .{ .source = "let main:()={let mut a=[1]\nlet b=a\n@println(b[0])}", .allocations = 2, .output = "1\n" },
+    .{ .source = "let main:()={let mut a=[1]\na=[2]\nlet b=a\n@println(b[0])}", .allocations = 4, .output = "2\n" },
+    .{ .source = "let main:()={let a:[]mut int=[1]\nlet mut earlier=a\nlet mut last=a\nearlier[0]=7\nlast[0]=9\n@println(earlier[0],last[0])}", .allocations = 2, .output = "9 9\n" },
+    .{ .source = "let R=struct{values:[][]int,}\nlet main:()={let a=R.[values=[[1],[2]]]\nlet b=a\nlet c=b\n@println(c.values[0][0])}", .allocations = 6, .output = "1\n" },
+    .{ .source = "let R=struct{values:[][]int,}\nlet U=union{some:R,none,}\nlet main:()={let a:U=.some[R.[values=[[1],[2]]]]\nlet b=a\nlet c=b\nlet value=match c{.some[r] => r.values[0][0]\n.none=>0}\n@println(value)}", .allocations = 6, .output = "1\n" },
+    .{ .source = "let main:()={let a:[]mut int=[1]\nlet mut b=a\nb[0]=9\n@println(a[0],b[0])}", .allocations = 2, .output = "9 9\n" },
+    .{ .source = "let main:()={let mut a=[1]\nlet read=()->int{a[0]}\nlet mut b=a\nb[0]=9\n@println(read(),b[0])}", .allocations = 4, .output = "9 9\n" },
     .{ .source = "let main:()={let mut a=[1]\nlet p=&a\nlet b=p.*\n@println(b[0])}", .allocations = 2, .output = "1\n" },
-    .{ .source = "let main:()={let a=[1]\nloop _ in 0..2{let b=a\n@println(b[0])}}", .allocations = 3, .output = "1\n1\n" },
+    .{ .source = "let main:()={let a=[1]\nloop _ in 0..2{let b=a\n@println(b[0])}}", .allocations = 2, .output = "1\n1\n" },
     .{ .source = "let main:()={let a=[1]\nif true{let b=a\n@println(b[0])}}", .allocations = 2, .output = "1\n" },
     .{ .source = "let identity:(x:[]int)->[]int=x\nlet main:()={let a=[1]\nlet b=identity(a)\n@println(b[0])}", .allocations = 2, .output = "1\n" },
 };
@@ -18736,15 +18836,15 @@ fn testLastUseCounts(start: usize, end: usize) !void {
     }
 }
 
-test "last use copy elimination transfers local chains and overwritten storage" {
+test "ordinary transfers share local chains and overwritten storage" {
     try testLastUseCounts(0, 4);
 }
 
-test "last use copy elimination preserves recursive snapshots and captured owners" {
+test "ordinary transfers share recursive arrays and captured owners" {
     try testLastUseCounts(4, 8);
 }
 
-test "last use copy elimination keeps borrowed loop branch and caller storage independent" {
+test "ordinary transfers share borrowed loop branch and caller storage" {
     try testLastUseCounts(8, last_use_cases.len);
 }
 
@@ -18753,7 +18853,7 @@ test "last use copy elimination rejects forged aliases through another local slo
     defer ir.deinit();
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
-    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
     const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
     const function = try ir.addFunction("main", signature, .{ .start = 0, .end = 0 });
     const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
@@ -18793,13 +18893,28 @@ test "last use copy elimination rejects forged aliases through another local slo
 }
 
 test "last use copy elimination retains union validity checks even for unused results" {
-    var module = try Module.init(test_gpa, "last-use-checks.nov", "let U=union{some:[]int,none,}\nlet main:()={let a:U=.some[[1]]\nlet b=a\n@println(\"after\")}");
-    defer module.deinit();
-    var lowered = try Lowering.lower(&module);
-    defer lowered.deinit();
-    try std.testing.expect(!module.hasErrors());
-    const body = lowered.ir.functions.items[0].body.?;
-    const transfers = try ArrayTransfers.init(test_gpa, &lowered.ir, body);
+    var ir = Ir.init(test_gpa);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const tagged = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{}, .tagged = true } });
+    try ir.setRecordFields(tagged, &.{
+        .{ .name = "some", .ty = array, .span = span },
+        .{ .name = "none", .ty = unit, .span = span },
+    });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const function = try ir.addFunction("main", signature, span);
+    try ir.setFunctionBody(function, &.{
+        .{ .ty = array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = tagged, .span = span, .op = .{ .union_init = .{ .index = 0, .payload = @fromBackingInt(0) } } },
+        .{ .ty = tagged, .span = span, .op = .{ .array_clone = @fromBackingInt(1) } },
+        .{ .ty = unit, .span = span, .op = .{ .print = .{ .args = &.{}, .newline = true } } },
+    }, @fromBackingInt(3));
+    try ir.verify();
+    const body = ir.functions.items[0].body.?;
+    const transfers = try ArrayTransfers.init(test_gpa, &ir, body);
     defer transfers.deinit(test_gpa);
     var clone: ?usize = null;
     for (body.instructions, 0..) |instruction, index| {
@@ -18811,7 +18926,7 @@ test "last use copy elimination retains union validity checks even for unused re
     defer test_gpa.free(line);
     const injected = try std.fmt.allocPrint(test_gpa, "    v{d}.tag = 99;\n{s}", .{ @backingInt(instruction.op.array_clone), line });
     defer test_gpa.free(injected);
-    const library = try emit(test_gpa, &lowered.ir, null);
+    const library = try emit(test_gpa, &ir, null);
     defer test_gpa.free(library);
     try std.testing.expect(std.mem.indexOf(u8, library, line) != null);
     const changed = try std.mem.replaceOwned(u8, test_gpa, library, line, injected);
@@ -18821,7 +18936,7 @@ test "last use copy elimination retains union validity checks even for unused re
     for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty;", 1, "", "panic: invalid union tag\n", mode);
 }
 
-test "last use copy elimination keeps unknown C caller array parameters independent" {
+test "ordinary transfer shares unknown C caller array parameters" {
     const library = try emitSource("let copy:(value:[]int)->[]int=value", null);
     defer test_gpa.free(library);
     const c = try std.mem.concat(test_gpa, u8, &.{
@@ -18835,9 +18950,9 @@ test "last use copy elimination keeps unknown C caller array parameters independ
         \\    input = nov_array_new(1, 1, &element);
         \\    ((intptr_t *)nov_array_data(input))[0] = 1;
         \\    output = nov_copy(input);
-        \\    if (nov_array_data(input) == nov_array_data(output) || nov_array_len(output) != 1) return 1;
+        \\    if (input.object != output.object || nov_array_len(output) != 1) return 1;
         \\    ((intptr_t *)nov_array_data(output))[0] = 9;
-        \\    if (((intptr_t *)nov_array_data(input))[0] != 1) return 2;
+        \\    if (((intptr_t *)nov_array_data(input))[0] != 9) return 2;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 3;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -18847,7 +18962,7 @@ test "last use copy elimination keeps unknown C caller array parameters independ
     for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
 }
 
-test "last use copy elimination emission survives compiler OOM and exact runtime budgets" {
+test "ordinary transfer emission survives compiler OOM and exact runtime budgets" {
     const case = last_use_cases[4];
     try TestAllocations.checkAllAllocationFailures(test_gpa, testArrayEmissionAllocationFailures, .{case.source});
     const library = try arrayTestProgram(case.source);
@@ -18862,8 +18977,9 @@ test "last use copy elimination emission survives compiler OOM and exact runtime
     }
 }
 
-test "copy elision allocation counts retain snapshots under forced GC" {
-    for (copy_elision_cases) |case| {
+fn testSharedTransferAllocationCounts(start: usize, end: usize) !void {
+    for (copy_elision_cases[start..end]) |case| {
+        errdefer std.debug.print("shared-transfer source: {s}\n", .{case.source});
         const program = try arrayTestProgram(case.source);
         defer test_gpa.free(program);
         const suffix = try std.fmt.allocPrint(
@@ -18888,234 +19004,150 @@ test "copy elision allocation counts retain snapshots under forced GC" {
     }
 }
 
-test "copy elision forged reused and live storage operands keep independent backing" {
-    var module = try Module.init(test_gpa, "forged-transfers.nov", "let L=struct{a:[]int,}\nlet main:()={let seed=L.[a=[1]]\nlet mut a=[seed,seed]\na[-1]=seed\na+=a\n@println(@len(a),seed.a[0],a[0].a[0])}");
+test "shared transfer allocation counts calls records and merges under forced GC" {
+    try testSharedTransferAllocationCounts(0, 5);
+}
+
+test "shared transfer allocation counts compound updates under forced GC" {
+    try testSharedTransferAllocationCounts(5, 10);
+}
+
+test "shared transfer allocation counts borrows captures and effects under forced GC" {
+    try testSharedTransferAllocationCounts(10, 13);
+}
+
+test "shared transfer allocation counts nested insertion and extension under forced GC" {
+    try testSharedTransferAllocationCounts(13, copy_elision_cases.len);
+}
+
+test "copy elision explicit legacy clones keep reused record storage independent" {
+    try testRecursiveCloneRuntime(.record);
+}
+
+// Use source only for control-flow scaffolding. Explicit clone instructions and
+// all type metadata remain owned after the module has been released.
+fn lowerExplicitCloneFixture(source: []const u8) !@import("Sema.zig") {
+    var module = try Module.init(test_gpa, "explicit-clone-topology.nov", source);
     defer module.deinit();
     var sema = try Lowering.lower(&module);
-    defer sema.deinit();
-    try std.testing.expect(!module.hasErrors());
-    const body = sema.ir.functions.items[0].body.?;
-    for (@constCast(body.instructions)) |*instruction| switch (instruction.op) {
-        .array_literal => |elements| if (elements.len == 2) {
-            // Reusing the same detached record twice must clone both insertions.
-            @constCast(elements)[1] = elements[0];
-        },
-        .array_set => |*update| {
-            try std.testing.expect(body.instructions[@backingInt(update.array)].op == .array_clone);
-            try std.testing.expect(body.instructions[@backingInt(update.value)].op == .array_clone);
-            // Well-typed IR need not contain the snapshots lowering inserts.
-            update.array = body.instructions[@backingInt(update.array)].op.array_clone;
-            update.value = body.instructions[@backingInt(update.value)].op.array_clone;
-        },
-        .array_append => |*append| append.rhs = append.lhs,
-        else => {},
-    };
-    try sema.ir.verify();
-    const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
-    defer transfers.deinit(test_gpa);
-    const library = try emit(test_gpa, &sema.ir, null);
-    defer test_gpa.free(library);
-    var instrumented = try test_gpa.dupe(u8, library);
-    defer test_gpa.free(instrumented);
-    var checked: usize = 0;
-    for (body.instructions, 0..) |instruction, i| {
-        const ty = sema.ir.getType(instruction.ty).?;
-        if (ty != .array or sema.ir.getType(ty.array.child).? != .record) continue;
-        var operation = std.Io.Writer.Allocating.init(test_gpa);
-        defer operation.deinit();
-        try writeArrayValue(&sema.ir, &operation.writer, body, transfers, instruction, i);
-        var checks = std.Io.Writer.Allocating.init(test_gpa);
-        defer checks.deinit();
-        try checks.writer.writeAll(operation.written());
-        switch (instruction.op) {
-            .array_literal => |elements| {
-                try std.testing.expect(!transfers.canTake(body, elements[0], i));
-                for (elements, 0..) |value, j| try checks.writer.print("    assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[{d}].f0) != nov_array_data(v{d}.f0));\n", .{ @backingInt(ty.array.child), i, j, @backingInt(value) });
-            },
-            .array_set => |update| {
-                try std.testing.expect(!transfers.canTake(body, update.array, i));
-                try std.testing.expect(!transfers.canTake(body, update.value, i));
-                try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n    assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[1].f0) != nov_array_data(v{d}.f0));\n", .{ i, @backingInt(update.array), @backingInt(ty.array.child), i, @backingInt(update.value) });
-            },
-            .array_append => |append| {
-                try std.testing.expect(!transfers.canTake(body, append.lhs, i));
-                try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n    for (uintptr_t j=0; j<nov_array_len(v{d}); ++j) assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[j].f0) != nov_array_data(((nov_record_{d} *)nov_array_len(v{d})a)[j % nov_array_len(v{d})].f0));\n", .{ i, @backingInt(append.lhs), i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), @backingInt(append.lhs), @backingInt(append.lhs) });
-            },
-            else => continue,
-        }
-        checked += 1;
-        try checks.writer.print("    for (uintptr_t j=0; j<nov_array_len(v{d}); ++j) for (uintptr_t k=0; k<j; ++k) assert(nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[j].f0) != nov_array_data(((nov_record_{d} *)nov_array_data(v{d}))[k].f0));\n", .{ i, @backingInt(ty.array.child), i, @backingInt(ty.array.child), i });
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
-        const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
-        test_gpa.free(instrumented);
-        instrumented = replaced;
+    errdefer sema.deinit();
+    if (module.hasErrors()) {
+        var diagnostics = std.Io.Writer.Allocating.init(test_gpa);
+        defer diagnostics.deinit();
+        try Diagnostics.renderModule(&module, &diagnostics.writer);
+        std.debug.print("{s}", .{diagnostics.written()});
     }
-    try std.testing.expectEqual(@as(usize, 3), checked);
-    const prefixed = try std.mem.concat(test_gpa, u8, &.{ "#include <assert.h>\n", instrumented });
-    defer test_gpa.free(prefixed);
-    const c = try collectingTestProgram(prefixed);
-    defer test_gpa.free(c);
-    for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "4 1 1\n", "", mode);
+    try std.testing.expect(!module.hasErrors());
+    var clones: usize = 0;
+    for (sema.ir.functions.items) |function| if (function.body) |body| {
+        for (@constCast(body.instructions)) |*instruction| {
+            if (instruction.op != .value_clone) continue;
+            const operand = instruction.op.value_clone;
+            try std.testing.expectEqual(instruction.ty, body.instructions[@backingInt(operand)].ty);
+            instruction.op = .{ .array_clone = operand };
+            clones += 1;
+        }
+    };
+    try std.testing.expect(clones >= 2);
+    try sema.ir.verify();
+    return sema;
+}
+
+const CloneTopology = struct {
+    producer: Ir.ValueId,
+    consumers: [2]usize = undefined,
+    len: usize = 0,
+};
+
+fn prepareCloneTopology(body: Ir.Body) !CloneTopology {
+    var fixture: ?CloneTopology = null;
+    const instructions = @constCast(body.instructions);
+    for (instructions, 0..) |*instruction, i| {
+        if (instruction.op != .array_clone) continue;
+        if (fixture) |*found| {
+            try std.testing.expect(found.len < found.consumers.len);
+            found.consumers[found.len] = i;
+            found.len += 1;
+            instruction.op.array_clone = found.producer;
+        } else fixture = .{ .producer = @fromBackingInt(@intCast(i)) };
+    }
+    const found = fixture orelse return error.MissingExplicitClone;
+    try std.testing.expect(found.len != 0);
+    // Remove the unused slot use so the proof sees only the direct consumers.
+    for (instructions) |*instruction| {
+        if (instruction.op == .local_slot and instruction.op.local_slot == found.producer)
+            instruction.op.local_slot = instructions[@backingInt(found.producer)].op.array_clone;
+    }
+    return found;
 }
 
 test "copy elision forged single static use inside loop cannot consume outer backing" {
-    var module = try Module.init(test_gpa, "forged-loop-transfer.nov", "let main:()={let mut a:[]uint=[1]\nlet snapshot=a\nloop i in 0..2 {a[0]=i}\n@println(snapshot[0],a[0])}");
-    defer module.deinit();
-    var sema = try Lowering.lower(&module);
+    var sema = try lowerExplicitCloneFixture("let main:()={let owner:[]mut int=[1]\nlet a:[]mut int=@clone(owner)\nloop _ in 0..2 {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}\n@println(owner[0])}");
     defer sema.deinit();
-    try std.testing.expect(!module.hasErrors());
     const body = sema.ir.functions.items[0].body.?;
-    var outer: ?Ir.ValueId = null;
-    var update_index: usize = 0;
-    for (@constCast(body.instructions), 0..) |*instruction, i| switch (instruction.op) {
-        .local_slot => |*value| if (body.instructions[@backingInt(value.*)].op == .array_clone and outer == null) {
-            outer = value.*;
-            // Leave the clone with only its use in the loop, not a slot use.
-            value.* = body.instructions[@backingInt(value.*)].op.array_clone;
-        },
-        .array_set => |*update| {
-            update.array = outer.?;
-            update_index = i;
-        },
-        else => {},
-    };
-    try sema.ir.verify();
+    const fixture = try prepareCloneTopology(body);
     const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
     defer transfers.deinit(test_gpa);
-    try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(outer.?)]);
-    try std.testing.expect(transfers.detached[@backingInt(outer.?)]);
-    try std.testing.expect(!transfers.canTake(body, outer.?, update_index));
-    var operation = std.Io.Writer.Allocating.init(test_gpa);
-    defer operation.deinit();
-    try writeArrayValue(&sema.ir, &operation.writer, body, transfers, body.instructions[update_index], update_index);
-    const replacement = try std.fmt.allocPrint(test_gpa, "{s}    assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n", .{ operation.written(), update_index, @backingInt(outer.?) });
-    defer test_gpa.free(replacement);
-    const library = try emit(test_gpa, &sema.ir, null);
-    defer test_gpa.free(library);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, library, operation.written()));
-    const instrumented = try std.mem.replaceOwned(u8, test_gpa, library, operation.written(), replacement);
-    defer test_gpa.free(instrumented);
-    const prefixed = try std.mem.concat(test_gpa, u8, &.{ "#include <assert.h>\n", instrumented });
-    defer test_gpa.free(prefixed);
-    const c = try collectingTestProgram(prefixed);
-    defer test_gpa.free(c);
-    for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "1 1\n", "", mode);
+    try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(fixture.producer)]);
+    try std.testing.expect(transfers.detached[@backingInt(fixture.producer)]);
+    try std.testing.expect(!transfers.canTake(body, fixture.producer, fixture.consumers[0]));
+    try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], false, 2, "9\n9\n1\n");
 }
 
-// Instrument at the operation, not at a later language read which could hide
-// sharing behind another snapshot. Also check the live source of moved clones.
-fn testTransferTopologyRuntime(ir: *const Ir, take: bool, executions: usize, output: []const u8) !void {
+// Check identity at the explicit clone, before later reads or writes can hide
+// an incorrect transfer. Count dynamic executions, including skipped branches.
+fn testCloneTopologyRuntime(ir: *const Ir, consumers: []const usize, elide: bool, executions: usize, output: []const u8) !void {
     try ir.verify();
     const body = ir.functions.items[0].body.?;
     const transfers = try ArrayTransfers.init(test_gpa, ir, body);
     defer transfers.deinit(test_gpa);
     var instrumented = try emit(test_gpa, ir, null);
     defer test_gpa.free(instrumented);
-    var updates: usize = 0;
-    for (body.instructions, 0..) |instruction, i| {
-        if (instruction.op != .array_set) continue;
-        updates += 1;
-        const base = instruction.op.array_set.array;
-        try std.testing.expectEqual(take, transfers.canTake(body, base, i));
-        if (take) try std.testing.expect(transfers.uses[@backingInt(base)] >= 1);
+    for (consumers) |i| {
+        const instruction = body.instructions[i];
+        const source = instruction.op.array_clone;
+        try std.testing.expectEqual(elide, transfers.canElideClone(body, source, i));
         var operation = std.Io.Writer.Allocating.init(test_gpa);
         defer operation.deinit();
         try writeArrayValue(ir, &operation.writer, body, transfers, instruction, i);
-        var checks = std.Io.Writer.Allocating.init(test_gpa);
-        defer checks.deinit();
-        const element = ir.getType(instruction.ty).?.array.child;
-        try checks.writer.print("    {{\n        uintptr_t selected = nov_array_index(v{d}, v{d});\n        ", .{ @backingInt(base), @backingInt(instruction.op.array_set.index) });
-        try writeType(ir, &checks.writer, element);
-        try checks.writer.writeAll(" before = ((");
-        try writeType(ir, &checks.writer, element);
-        try checks.writer.print(" *)nov_array_data(v{d}))[selected];\n", .{@backingInt(base)});
-        const source = if (take) body.instructions[@backingInt(base)].op.array_clone else base;
-        if (take) {
-            try checks.writer.writeAll("        ");
-            try writeType(ir, &checks.writer, element);
-            try checks.writer.writeAll(" source_before = ((");
-            try writeType(ir, &checks.writer, element);
-            try checks.writer.print(" *)nov_array_data(v{d}))[selected];\n", .{@backingInt(source)});
-        }
-        try checks.writer.writeAll(operation.written());
-        try checks.writer.print("        assert(nov_array_data(v{d}) {s} nov_array_data(v{d}));\n        assert(nov_array_data(v{d}) != nov_array_data(v{d}));\n        assert(((", .{ i, if (take) "==" else "!=", @backingInt(base), i, @backingInt(source) });
-        try writeType(ir, &checks.writer, element);
-        try checks.writer.print(" *)nov_array_data(v{d}))[selected] == {s});\n", .{ @backingInt(source), if (take) "source_before" else "before" });
-        if (take) {
-            // The detached producer can change, but its live upstream storage
-            // cannot. Its old value is still checked to make the write real.
-            try checks.writer.writeAll("        assert(before != ((");
-            try writeType(ir, &checks.writer, element);
-            try checks.writer.print(" *)nov_array_data(v{d}))[selected]);\n", .{i});
-        }
-        try checks.writer.writeAll("        ++test_transfer_updates;\n    }\n");
+        const checked = try std.fmt.allocPrint(test_gpa, "{s}    assert(v{d}.object {s} v{d}.object);\n    assert(nov_array_len(v{d}) == nov_array_len(v{d}));\n    ++test_transfer_updates;\n", .{ operation.written(), i, if (elide) "==" else "!=", @backingInt(source), i, @backingInt(source) });
+        defer test_gpa.free(checked);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
-        const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
+        const changed = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checked);
         test_gpa.free(instrumented);
-        instrumented = replaced;
+        instrumented = changed;
     }
-    try std.testing.expect(updates != 0);
-    const driver = try std.fmt.allocPrint(test_gpa, "\nint main(void) {{ nov_rt_heap.collect_every_allocation = 1; nov_main(); assert(test_transfer_updates == {d}); " ++
-        "assert(!nov_rt_heap.frames); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects); nov_gc_shutdown(&nov_rt_heap); return 0; }}\n", .{executions});
+    const driver = try std.fmt.allocPrint(test_gpa, "\nint main(void) {{ nov_rt_heap.collect_every_allocation=1; nov_main(); assert(test_transfer_updates=={d}); assert(!nov_rt_heap.frames); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects); nov_gc_shutdown(&nov_rt_heap); return 0; }}\n", .{executions});
     defer test_gpa.free(driver);
     const c = try std.mem.concat(test_gpa, u8, &.{ "#include <assert.h>\nstatic unsigned test_transfer_updates;\n", instrumented, driver });
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, output, "", mode);
+        try compileAndRunMode(c, "typedef int nonempty;", 0, output, "", mode);
 }
 
 test "copy elision observed snapshots reject forged later reads and escaping projections" {
     for ([_][]const u8{
-        "let main:()={let mut a:[]int=[1]\na[0]+=2\n@println(a[0],@len(a))}",
-        "let L=struct{a:[]int,}\nlet main:()={let mut a:[]L=[L.[a=[1]]]\nlet before=a[0]\na[0]=L.[a=[2]]\n@println(before.a[0],a[0].a[0])}",
+        "let main:()={let owner:[]mut int=[1]\nlet a:[]mut int=@clone(owner)\nlet mut changed:[]mut int=@clone(a)\nchanged[0]=3\n@println(a[0],changed[0],owner[0])}",
+        "let main:()={let owner:[]mut []mut int=[[1]]\nlet a:[]mut []mut int=@clone(owner)\nlet before=a[0]\nlet mut changed:[]mut []mut int=@clone(a)\nchanged[0]=[2]\n@println(before[0],changed[0][0],owner[0][0])}",
     }, 0..) |source, case| {
-        var module = try Module.init(test_gpa, "forged-observation.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
         const body = sema.ir.functions.items[0].body.?;
-        const instructions = @constCast(body.instructions);
-        var consumer: usize = 0;
-        for (instructions, 0..) |instruction, i| {
-            if (instruction.op == .array_set) consumer = i;
+        const fixture = try prepareCloneTopology(body);
+        const consumer = fixture.consumers[0];
+        var observed = false;
+        for (@constCast(body.instructions), 0..) |*instruction, i| {
+            if (instruction.op != .array_index or (case == 0 and i < consumer) or (case == 1 and i > consumer)) continue;
+            instruction.op.array_index.array = fixture.producer;
+            observed = true;
+            break;
         }
-        var base = instructions[consumer].op.array_set.array;
-        if (case == 0) {
-            // The old-element read is safe, but a later scalar read is not.
-            var changed = false;
-            for (instructions[consumer + 1 ..]) |*instruction| {
-                if (instruction.op == .array_index) {
-                    instruction.op.array_index.array = base;
-                    changed = true;
-                    break;
-                }
-            }
-            try std.testing.expect(changed);
-        } else {
-            // Reuse the earlier detached snapshot whose indexed projection
-            // carries array backing out to another value boundary.
-            for (instructions[0..consumer]) |instruction| {
-                if (instruction.op == .array_index) {
-                    base = instruction.op.array_index.array;
-                    const load = &instructions[@backingInt(base)];
-                    try std.testing.expect(load.op == .local_load);
-                    const slot = load.op.local_load;
-                    load.op = .{ .array_clone = instructions[@backingInt(slot)].op.local_slot };
-                    break;
-                }
-            }
-            instructions[consumer].op.array_set.array = base;
-        }
-        try sema.ir.verify();
+        try std.testing.expect(observed);
         const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
         defer transfers.deinit(test_gpa);
-        try std.testing.expect(transfers.uses[@backingInt(base)] > 1);
-        try std.testing.expect(transfers.detached[@backingInt(base)]);
-        try std.testing.expect(!transfers.canTake(body, base, consumer));
-        try testCopyElisionEmissionRuntime(&sema.ir, if (case == 0) "1 1\n" else "1 2\n");
+        try std.testing.expectEqual(@as(usize, 2), transfers.uses[@backingInt(fixture.producer)]);
+        try std.testing.expect(!transfers.canTake(body, fixture.producer, consumer));
+        try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], false, 1, if (case == 0) "1 3 1\n" else "1 2 1\n");
     }
 }
 
@@ -19130,58 +19162,73 @@ fn testCopyElisionEmissionRuntime(ir: *const Ir, output: []const u8) !void {
 
 test "copy elision observed snapshots respect branch short circuit and loop regions" {
     for ([_][]const u8{
-        "if true {a[0]+=1}",
-        "let ok=true and {a[0]+=1\ntrue}",
-        "loop i in 0..2 {a[0]+=1}",
+        "if true {let old=a[0]\nlet mut next:[]mut int=@clone(a)\nnext[0]=old+1\n@println(next[0])}",
+        "let ok=true and {let old=a[0]\nlet mut next:[]mut int=@clone(a)\nnext[0]=old+1\n@println(next[0])\ntrue}",
+        "loop _ in 0..2 {let old=a[0]\nlet mut next:[]mut int=@clone(a)\nnext[0]=old+1\n@println(next[0])}",
     }) |region| {
-        const source = try std.fmt.allocPrint(test_gpa, "let main:()={{let mut a:[]uint=[1]\nlet mut snapshot=a\n{s}\n@println(snapshot[0],a[0])}}", .{region});
+        const source = try std.fmt.allocPrint(test_gpa, "let main:()={{let owner:[]mut int=[1]\nlet a:[]mut int=@clone(owner)\n{s}\n@println(owner[0])}}", .{region});
         defer test_gpa.free(source);
-        var module = try Module.init(test_gpa, "observed-region.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
         const body = sema.ir.functions.items[0].body.?;
-        var outer: ?Ir.ValueId = null;
-        var consumer: usize = 0;
-        for (@constCast(body.instructions), 0..) |*instruction, i| switch (instruction.op) {
-            .local_slot => |*value| if (body.instructions[@backingInt(value.*)].op == .array_clone and outer == null) {
-                outer = value.*;
-                value.* = body.instructions[@backingInt(value.*)].op.array_clone;
-            },
-            .array_index => |*read| if (outer != null and consumer == 0) {
-                read.array = outer.?;
-            },
-            .array_set => |*update| {
-                update.array = outer.?;
-                consumer = i;
-            },
-            else => {},
-        };
-        try sema.ir.verify();
+        const fixture = try prepareCloneTopology(body);
+        for (@constCast(body.instructions)[0..fixture.consumers[0]]) |*instruction| {
+            if (instruction.op == .array_index) instruction.op.array_index.array = fixture.producer;
+        }
         const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
         defer transfers.deinit(test_gpa);
-        try std.testing.expectEqual(@as(usize, 2), transfers.uses[@backingInt(outer.?)]);
-        try std.testing.expect(!transfers.canTake(body, outer.?, consumer));
-        try testTransferTopologyRuntime(&sema.ir, false, if (std.mem.startsWith(u8, region, "loop")) 2 else 1, "1 2\n");
+        try std.testing.expectEqual(@as(usize, 2), transfers.uses[@backingInt(fixture.producer)]);
+        try std.testing.expect(!transfers.canTake(body, fixture.producer, fixture.consumers[0]));
+        const loop = std.mem.startsWith(u8, region, "loop");
+        try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], false, if (loop) 2 else 1, if (loop) "2\n2\n1\n" else "2\n1\n");
     }
-    for ([_][]const u8{
-        "let main:()=if true {let mut a:[]int=[1]\na[0]+=1\n@println(a[0])}",
-        "let main:()=loop i in 0..2 {let mut a:[]int=[1]\na[0]+=1\n@println(a[0])}",
-    }, [_][]const u8{ "2\n", "2\n2\n" }, [_]usize{ 1, 2 }) |source, output, executions| {
-        var module = try Module.init(test_gpa, "observed-local-region.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+    for ([_][]const u8{ "if true", "loop _ in 0..2" }, 0..) |region, case| {
+        const source = try std.fmt.allocPrint(test_gpa, "let main:()={{let owner:[]mut int=[1]\n{s} {{let a:[]mut int=@clone(owner)\nlet old=a[0]\nlet mut next:[]mut int=@clone(a)\nnext[0]=old+1\n@println(next[0])}}\n@println(owner[0])}}", .{region});
+        defer test_gpa.free(source);
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
-        try testTransferTopologyRuntime(&sema.ir, true, executions, output);
+        const body = sema.ir.functions.items[0].body.?;
+        const fixture = try prepareCloneTopology(body);
+        for (@constCast(body.instructions)[0..fixture.consumers[0]]) |*instruction| {
+            if (instruction.op == .array_index) instruction.op.array_index.array = fixture.producer;
+        }
+        try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], true, if (case == 0) 1 else 2, if (case == 0) "2\n1\n" else "2\n2\n1\n");
     }
 }
 
-test "copy elision compound updates adopt observed snapshots immediately" {
+fn testSharedUpdateTopologyRuntime(ir: *const Ir, executions: usize, output: []const u8) !void {
+    try ir.verify();
+    const body = ir.functions.items[0].body.?;
+    const transfers = try ArrayTransfers.init(test_gpa, ir, body);
+    defer transfers.deinit(test_gpa);
+    var instrumented = try emit(test_gpa, ir, null);
+    defer test_gpa.free(instrumented);
+    var updates: usize = 0;
+    for (body.instructions, 0..) |instruction, i| {
+        if (instruction.op != .array_set) continue;
+        updates += 1;
+        var operation = std.Io.Writer.Allocating.init(test_gpa);
+        defer operation.deinit();
+        try writeArrayValue(ir, &operation.writer, body, transfers, instruction, i);
+        const checks = try std.fmt.allocPrint(test_gpa, "{s}    assert(v{d}.object == v{d}.object);\n    ++test_transfer_updates;\n", .{ operation.written(), i, @backingInt(instruction.op.array_set.array) });
+        defer test_gpa.free(checks);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
+        const changed = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks);
+        test_gpa.free(instrumented);
+        instrumented = changed;
+    }
+    try std.testing.expect(updates != 0);
+    const driver = try std.fmt.allocPrint(test_gpa, "\nint main(void) {{ nov_rt_heap.collect_every_allocation=1; nov_main(); assert(test_transfer_updates=={d}); assert(!nov_rt_heap.frames); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects); nov_gc_shutdown(&nov_rt_heap); return 0; }}\n", .{executions});
+    defer test_gpa.free(driver);
+    const c = try std.mem.concat(test_gpa, u8, &.{ "#include <assert.h>\nstatic unsigned test_transfer_updates;\n", instrumented, driver });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty;", 0, output, "", mode);
+}
+
+test "ordinary compound updates retain shared handles immediately" {
     for (copy_elision_cases[5..9], [_]usize{ 1, 2, 1, 1 }) |case, executions| {
         var sema = blk: {
-            var module = try Module.init(test_gpa, "observed.nov", case.source);
+            var module = try Module.init(test_gpa, "shared-updates.nov", case.source);
             defer module.deinit();
             var result = try Lowering.lower(&module);
             errdefer result.deinit();
@@ -19189,181 +19236,112 @@ test "copy elision compound updates adopt observed snapshots immediately" {
             break :blk result;
         };
         defer sema.deinit();
-        try testTransferTopologyRuntime(&sema.ir, true, executions, case.output);
+        try testSharedUpdateTopologyRuntime(&sema.ir, executions, case.output);
     }
 }
 
 test "copy elision topology rejects private sibling producers and keeps slot bridges independent" {
-    const cases = [_]struct { source: []const u8, runtime: bool }{
-        .{
-            // The condition is reconstructed on every check, including exhaustion.
-            .source = "let main:()={let owner:[]int=[1]\nlet mut bridge:[]int=[0]\nlet mut n:int=0\nloop {let snapshot=owner\nbridge=snapshot\nn<2} {bridge[0]=9\nn+=1}\n@println(owner[0],n)}",
-            .runtime = true,
-        },
-        .{
-            .source = "let main:()={let owner:[]int=[1]\nlet mut bridge:[]int=[0]\nlet mut n:int=0\nloop n<2 : {bridge[0]=9\nn+=1} {let snapshot=owner\nbridge=snapshot}\n@println(owner[0],n)}",
-            .runtime = true,
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nif true {let snapshot=a\n} else {a[0]=9}\n}",
-            .runtime = false,
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet ignored=true and {let snapshot=a\ntrue}\na[0]=9\n}",
-            .runtime = false,
-        },
-    };
-    for (cases) |case| {
-        var module = try Module.init(test_gpa, "private-transfer-topology.nov", case.source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+    for ([_][]const u8{
+        "let main:()={let owner:[]mut int=[1]\nlet mut bridge:[]mut int=[0]\nlet mut n:int=0\nloop {let snapshot:[]mut int=@clone(owner)\nbridge=snapshot\nn<2} {let mut next:[]mut int=@clone(bridge)\nnext[0]=9\nn+=1}\n@println(owner[0],n)}",
+        "let main:()={let owner:[]mut int=[1]\nlet mut bridge:[]mut int=[0]\nlet mut n:int=0\nloop n<2 : {let mut next:[]mut int=@clone(bridge)\nnext[0]=9\nn+=1} {let snapshot:[]mut int=@clone(owner)\nbridge=snapshot}\n@println(owner[0],n)}",
+        "let main:()={let owner:[]mut int=[1]\nif true {let snapshot:[]mut int=@clone(owner)\n} else {let mut next:[]mut int=@clone(owner)\nnext[0]=9}\n@println(owner[0])}",
+        "let main:()={let owner:[]mut int=[1]\nlet ignored=true and {let snapshot:[]mut int=@clone(owner)\ntrue}\nlet mut next:[]mut int=@clone(owner)\nnext[0]=9\n@println(owner[0])}",
+    }, 0..) |source, case| {
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
         const body = sema.ir.functions.items[0].body.?;
-        var producer: ?Ir.ValueId = null;
-        var producer_slot: usize = 0;
-        var consumer: usize = 0;
-        for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-            .local_slot => |value| if (body.instructions[@backingInt(value)].op == .array_clone and producer == null) {
-                producer = value;
-                producer_slot = i;
-            },
-            .array_set => consumer = i,
-            else => {},
-        };
         const instructions = @constCast(body.instructions);
-        const original_base = instructions[consumer].op.array_set.array;
-        // Give the private fresh producer exactly one static use in its sibling.
-        instructions[producer_slot].op.local_slot = instructions[@backingInt(producer.?)].op.array_clone;
-        instructions[consumer].op.array_set.array = producer.?;
+        var producer: ?Ir.ValueId = null;
+        var consumer: usize = 0;
+        for (instructions, 0..) |instruction, i| {
+            if (instruction.op != .array_clone) continue;
+            if (producer == null) producer = @fromBackingInt(@intCast(i)) else consumer = i;
+        }
+        try std.testing.expect(producer != null and consumer != 0);
+        const legal_source = instructions[consumer].op.array_clone;
+        var producer_slot: ?usize = null;
+        for (instructions, 0..) |instruction, i| {
+            if (instruction.op == .local_slot and instruction.op.local_slot == producer.?) producer_slot = i;
+        }
+        try std.testing.expect(producer_slot != null);
+        _ = try prepareCloneTopology(body);
         const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
         defer transfers.deinit(test_gpa);
         try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(producer.?)]);
         try std.testing.expect(transfers.detached[@backingInt(producer.?)]);
-        if (case.runtime) try std.testing.expect(!transfers.canTake(body, producer.?, consumer));
+        if (case < 2) try std.testing.expect(!transfers.canTake(body, producer.?, consumer));
+        try std.testing.expect(!transfers.canElideClone(body, producer.?, consumer));
         try std.testing.expectError(error.InvalidValueId, sema.ir.verify());
         try std.testing.expectError(error.InvalidValueId, emit(test_gpa, &sema.ir, null));
-        if (case.runtime) {
-            // Legal communication across siblings goes through storage. Forge
-            // away the usual read snapshot and require the operation to detach.
-            instructions[producer_slot].op.local_slot = producer.?;
-            instructions[consumer].op.array_set.array = instructions[@backingInt(original_base)].op.array_clone;
-            try testTransferTopologyRuntime(&sema.ir, false, 2, "1 2\n");
-        }
+        // Legal communication across the loop's private regions uses storage;
+        // restoring it must keep the explicit clone independent of its owner.
+        instructions[consumer].op.array_clone = legal_source;
+        instructions[producer_slot.?].op.local_slot = producer.?;
+        try testCloneTopologyRuntime(&sema.ir, &.{consumer}, false, if (case < 2) 2 else if (case == 2) 0 else 1, if (case < 2) "1 2\n" else "1\n");
     }
 }
 
 test "copy elision topology nested loop reuse and same region repeated execution" {
     for ([_]bool{ false, true }) |same_region| {
         const source = if (same_region)
-            "let main:()={loop _ in 0..3 {let mut a:[]int=[1]\na[0]=9\n@println(a[0])}}"
+            "let main:()={let owner:[]mut int=[1]\nloop _ in 0..3 {let a:[]mut int=@clone(owner)\nlet mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}\n@println(owner[0])}"
         else
-            "let main:()={let mut a:[]int=[1]\nloop _ in 0..2 {let snapshot=a\nloop _ in 0..2 {a[0]=9}\n}\n@println(a[0])}";
-        var module = try Module.init(test_gpa, "loop-transfer-topology.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+            "let main:()={let owner:[]mut int=[1]\nlet a:[]mut int=@clone(owner)\nloop _ in 0..2 {loop _ in 0..2 {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}}\n@println(owner[0])}";
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
         const body = sema.ir.functions.items[0].body.?;
-        if (!same_region) {
-            var producer: ?Ir.ValueId = null;
-            for (@constCast(body.instructions)) |*instruction| switch (instruction.op) {
-                .local_slot => |*value| if (body.instructions[@backingInt(value.*)].op == .array_clone and producer == null) {
-                    producer = value.*;
-                    value.* = body.instructions[@backingInt(value.*)].op.array_clone;
-                },
-                .array_set => |*update| update.array = producer.?,
-                else => {},
-            };
-            const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
-            defer transfers.deinit(test_gpa);
-            try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(producer.?)]);
-            try std.testing.expect(transfers.detached[@backingInt(producer.?)]);
-        }
-        try testTransferTopologyRuntime(&sema.ir, same_region, if (same_region) 3 else 4, if (same_region) "9\n9\n9\n" else "9\n");
+        const fixture = try prepareCloneTopology(body);
+        const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
+        defer transfers.deinit(test_gpa);
+        try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(fixture.producer)]);
+        try std.testing.expectEqual(same_region, transfers.canTake(body, fixture.producer, fixture.consumers[0]));
+        try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], same_region, if (same_region) 3 else 4, if (same_region) "9\n9\n9\n1\n" else "9\n9\n9\n9\n1\n");
     }
 }
 
 test "copy elision topology branch and short circuit consumers retain static ownership" {
-    const cases = [_]struct { source: []const u8, take: bool, executions: usize, output: []const u8 }{
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nif true {a[0]=9}\n@println(a[0])}",
-            .take = true,
-            .executions = 1,
-            .output = "9\n",
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nlet ignored=true and {a[0]=9\ntrue}\n@println(a[0])}",
-            .take = true,
-            .executions = 1,
-            .output = "9\n",
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nif false {a[0]=9}\n@println(a[0])}",
-            .take = true,
-            .executions = 0,
-            .output = "1\n",
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nlet ignored=false and {a[0]=9\ntrue}\n@println(a[0])}",
-            .take = true,
-            .executions = 0,
-            .output = "1\n",
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nlet ignored=true or {a[0]=9\ntrue}\n@println(a[0])}",
-            .take = true,
-            .executions = 0,
-            .output = "1\n",
-        },
-        .{
-            .source = "let main:()={let mut a:[]int=[1]\nlet snapshot=a\nlet ignored=false or {if true {a[0]=9}\ntrue}\n@println(a[0])}",
-            .take = true,
-            .executions = 1,
-            .output = "9\n",
-        },
-        .{
-            // Both mutually exclusive references count. No path-sensitive move
-            // policy is inferred, and both prongs execute across the loop.
-            .source = "let main:()={loop flag in [true,false] {let mut a:[]int=[1]\nlet snapshot=a\nif flag {a[0]=9} else {a[0]=8}\n@println(a[0])}}",
-            .take = false,
-            .executions = 2,
-            .output = "9\n8\n",
-        },
-    };
-    for (cases) |case| {
-        var module = try Module.init(test_gpa, "branch-transfer-topology.nov", case.source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
+    for ([_]struct { region: []const u8, executions: usize }{
+        .{ .region = "if true {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}", .executions = 1 },
+        .{ .region = "let ignored=true and {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])\ntrue}", .executions = 1 },
+        .{ .region = "if false {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}", .executions = 0 },
+        .{ .region = "let ignored=false and {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])\ntrue}", .executions = 0 },
+        .{ .region = "let ignored=true or {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])\ntrue}", .executions = 0 },
+        .{ .region = "let ignored=false or {if true {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])}\ntrue}", .executions = 1 },
+    }) |case| {
+        const source = try std.fmt.allocPrint(test_gpa, "let main:()={{let owner:[]mut int=[1]\nlet a:[]mut int=@clone(owner)\n{s}\n@println(owner[0])}}", .{case.region});
+        defer test_gpa.free(source);
+        var sema = try lowerExplicitCloneFixture(source);
         defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
         const body = sema.ir.functions.items[0].body.?;
-        var producer: ?Ir.ValueId = null;
-        for (@constCast(body.instructions)) |*instruction| switch (instruction.op) {
-            .local_slot => |*value| if (body.instructions[@backingInt(value.*)].op == .array_clone and producer == null) {
-                producer = value.*;
-                value.* = body.instructions[@backingInt(value.*)].op.array_clone;
-            },
-            .array_set => |*update| update.array = producer.?,
-            else => {},
-        };
+        const fixture = try prepareCloneTopology(body);
         const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
         defer transfers.deinit(test_gpa);
-        try std.testing.expectEqual(@as(usize, if (case.take) 1 else 2), transfers.uses[@backingInt(producer.?)]);
-        try std.testing.expect(transfers.detached[@backingInt(producer.?)]);
-        try testTransferTopologyRuntime(&sema.ir, case.take, case.executions, case.output);
+        try std.testing.expectEqual(@as(usize, 1), transfers.uses[@backingInt(fixture.producer)]);
+        try std.testing.expect(transfers.canTake(body, fixture.producer, fixture.consumers[0]));
+        // Clone elision is more conservative than the single-use move proof:
+        // it does not move storage across a conditional region.
+        try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], false, case.executions, if (case.executions == 0) "1\n" else "9\n1\n");
     }
+    var sema = try lowerExplicitCloneFixture("let main:()={let owner:[]mut int=[1]\nloop flag in [true,false] {let a:[]mut int=@clone(owner)\nif flag {let mut next:[]mut int=@clone(a)\nnext[0]=9\n@println(next[0])} else {let mut next:[]mut int=@clone(a)\nnext[0]=8\n@println(next[0])}}\n@println(owner[0])}");
+    defer sema.deinit();
+    const body = sema.ir.functions.items[0].body.?;
+    const fixture = try prepareCloneTopology(body);
+    const transfers = try ArrayTransfers.init(test_gpa, &sema.ir, body);
+    defer transfers.deinit(test_gpa);
+    try std.testing.expectEqual(@as(usize, 2), transfers.uses[@backingInt(fixture.producer)]);
+    for (fixture.consumers[0..fixture.len]) |consumer| try std.testing.expect(!transfers.canTake(body, fixture.producer, consumer));
+    try testCloneTopologyRuntime(&sema.ir, fixture.consumers[0..fixture.len], false, 2, "9\n8\n1\n");
 }
 
-test "copy elision targeted transfers exhaust exact runtime budgets" {
-    for (copy_elision_cases[5..]) |case| {
+fn testSharedTransferRuntimeBudgets(start: usize, end: usize) !void {
+    for (copy_elision_cases[start..end]) |case| {
         // This fixture prints between allocations; its failure prefixes are
         // checked separately below rather than assuming empty output.
         if (std.mem.eql(u8, case.source, copy_elision_effects)) continue;
         const program = try arrayTestProgram(case.source);
         defer test_gpa.free(program);
-        // Every remaining allocation must still fail cleanly, including partial
-        // nested records and the final append buffer, with collection forced.
+        // Every allocation must still fail cleanly, including array objects,
+        // backing buffers and growth during extension, with collection forced.
         for (0..case.allocations + 1) |budget| {
             const prefix = try std.fmt.allocPrint(test_gpa, "#include <stdlib.h>\nstatic unsigned allocations;\n" ++
                 "static void *test_malloc(size_t n) {{ return ++allocations > {d} ? NULL : malloc(n); }}\n" ++
@@ -19377,7 +19355,23 @@ test "copy elision targeted transfers exhaust exact runtime budgets" {
     }
 }
 
-test "copy elision runtime OOM preserves required snapshots before effects" {
+test "shared transfer compound updates exhaust exact runtime budgets" {
+    try testSharedTransferRuntimeBudgets(5, 10);
+}
+
+test "shared transfer borrows and captures exhaust exact runtime budgets" {
+    try testSharedTransferRuntimeBudgets(10, 13);
+}
+
+test "shared transfer nested insertions exhaust exact runtime budgets" {
+    try testSharedTransferRuntimeBudgets(13, 16);
+}
+
+test "shared transfer extensions exhaust exact runtime budgets" {
+    try testSharedTransferRuntimeBudgets(16, copy_elision_cases.len);
+}
+
+test "shared transfer runtime OOM precedes observable effects" {
     for ([_]struct { source: []const u8, budget: usize }{
         .{ .source = copy_elision_cases[0].source, .budget = 1 },
         .{ .source = copy_elision_cases[1].source, .budget = 1 },
@@ -19425,16 +19419,17 @@ test "copy elision owns source free IR through every compiler allocation failure
 
 const array_fields_program =
     \\let Box:(T:type)->type=struct{value:T,}
-    \\let Leaf=struct{values:[]int,text:str,}
-    \\let Tree=struct{leaf:Leaf,records:[]Leaf,}
+    \\let Leaf=struct{values:[]mut int,text:str,}
+    \\let Tree=struct{leaf:Leaf,records:[]mut Leaf,}
     \\let U=union{some:Tree,none,}
     \\let leaf:(n:int)->Leaf=Leaf.[values=[n,n+1],text="shared"+"!"]
     \\let tree:()->Tree=Tree.[leaf=leaf(1),records=[leaf(3),leaf(5)]]
     \\let identity:(t:Tree)->Tree=t
+    \\let detached:(t:Tree)->Tree=@clone(t)
     \\let main:()={
     \\let mut a=tree()
-    \\let saved=identity(a)
-    \\let snapshot=()->Tree {a}
+    \\let saved=@clone(identity(a))
+    \\let snapshot=()->Tree {@clone(a)}
     \\let frozen=saved
     \\let immutable=()->Tree {frozen}
     \\let change=() {a.leaf.values[0]+=10}
@@ -19446,38 +19441,38 @@ const array_fields_program =
     \\a.leaf.values += [9]
     \\a.leaf.values[1]={a.leaf=leaf(7)
     \\8}
-    \\let mut records=a.records
-    \\let mut first=records[0]
+    \\let mut records=@clone(a.records)
+    \\let mut first=@clone(records[0])
     \\first.values[0]=30
     \\records[0]=first
     \\records += [leaf(9)]
     \\a.records=records
     \\let boxed=Box(Tree).[value=a]
-    \\let mut branch=if true {boxed.value} else {tree()}
+    \\let mut branch=if true {@clone(boxed.value)} else {tree()}
     \\branch.leaf.values[0]=40
-    \\let mut looped=loop {break saved}
+    \\let mut looped=loop {break @clone(saved)}
     \\looped.leaf.values[0]=50
     \\let u=U.some[saved]
-    \\let mut payload=match u {.some[v] => v
+    \\let mut payload=match u {.some[v] => @clone(v)
     \\.none=>tree()}
     \\payload.leaf.values[0]=60
     \\@println(immutable().leaf.values[0],snapshot().leaf.values[0],read.leaf.values[0],a.leaf.values[0],a.leaf.values[1],@len(a.leaf.values))
     \\@println(saved.records[0].values[0],a.records[0].values[0],a.records[-1].values[0],boxed.value.leaf.values[0],branch.leaf.values[0],looped.leaf.values[0],payload.leaf.values[0])
     \\}
 ;
-const array_fields_output = "1 21 90 21 8 3\n3 30 9 21 40 50 60\n";
+const array_fields_output = "1 7 90 7 8 2\n3 30 9 7 40 50 60\n";
 
-test "array fields recursively detach all value boundaries under forced GC" {
+test "array fields explicit clones detach recursive value boundaries under forced GC" {
     const c = try arrayTestProgram(array_fields_program);
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, array_fields_output, "", mode);
 }
 
-test "array fields two managed union alternatives copy capture and match under forced GC" {
+test "array fields two managed union alternatives clone capture and match under forced GC" {
     const c = try arrayTestProgram(
-        \\let Left=struct{values:[]int,text:str,}
-        \\let Right=struct{items:[]Left,extra:[]str,}
+        \\let Left=struct{values:[]mut int,text:str,}
+        \\let Right=struct{items:[]mut Left,extra:[]mut str,}
         \\let U=union{left:Left,right:Right,none,}
         \\let identity:(u:U)->U={let copy=u
         \\return copy}
@@ -19487,11 +19482,11 @@ test "array fields two managed union alternatives copy capture and match under f
         \\let capture:(u:U)->()->U={let frozen=identity(u)
         \\()->U {frozen}}
         \\let show:(u:U)={match u {
-        \\.left[p] => {let mut changed=p
+        \\.left[p] => {let mut changed=@clone(p)
         \\changed.values[-1]=99
         \\@println("L",p.values[0],p.values[-1],p.text,changed.values[-1])}
-        \\.right[p] => {let mut changed=p
-        \\let mut item=changed.items[0]
+        \\.right[p] => {let mut changed=@clone(p)
+        \\let mut item=@clone(changed.items[0])
         \\item.values[-1]=88
         \\changed.items[0]=item
         \\changed.extra[0]="changed"+"!"
@@ -19513,9 +19508,9 @@ test "array fields two managed union alternatives copy capture and match under f
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "L 1 2 left! 99\nL 1 2 left! 99\nN\nR 3 4 right! extra! 88\nR 3 4 right! extra! 88\nN\nN\nN\nN\n", "", mode);
 }
 
-test "array fields negative indexed nested store snapshots array but keeps latest siblings" {
+test "array fields indexed store keeps captured handle and latest owner bindings" {
     const c = try arrayTestProgram(
-        \\let Inner=struct{values:[]int,sibling:str,}
+        \\let Inner=struct{values:[]mut int,sibling:str,}
         \\let Outer=struct{inner:Inner,sibling:str,}
         \\let make:(n:int,s:str)->Outer=Outer.[inner=Inner.[values=[n,n+1,n+2],sibling=s+" inner"],sibling=s+" outer"]
         \\let main:()={let mut owner=make(1,"old")
@@ -19537,26 +19532,26 @@ test "array fields negative indexed nested store snapshots array but keeps lates
     );
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "IR1 2 9 3 latest inner latest outer\n1 3 old inner old outer\n", "", mode);
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "IR20 21 21 2 latest inner latest outer\n1 9 old inner old outer\n", "", mode);
 }
 
 test "array fields transitive escaping immutable snapshots and shared mutable cells after frame release" {
     const c = try arrayTestProgram(
-        \\let Leaf=struct{values:[]int,text:str,}
-        \\let Record=struct{leaf:Leaf,items:[]Leaf,}
+        \\let Leaf=struct{values:[]mut int,text:str,}
+        \\let Record=struct{leaf:Leaf,items:[]mut Leaf,}
         \\let make:(n:int)->Record=Record.[leaf=Leaf.[values=[n,n+1],text="leaf"+"!"],items=[Leaf.[values=[n+2],text="item"+"!"]]]
         \\let factory:(seed:int)->()->()->Record={
         \\let immutable=make(seed)
-        \\let mut mutable=immutable
+        \\let mut mutable=@clone(immutable)
         \\let middle=()->()->Record {
         \\()->Record {
         \\mutable.leaf.values[0]+=1
         \\let mut item=mutable.items[0]
         \\item.values[0]+=10
         \\mutable.items[0]=item
-        \\let mut ordinary=mutable
+        \\let mut ordinary=@clone(mutable)
         \\ordinary.leaf.values[0]=999
-        \\let mut detached=ordinary.items[0]
+        \\let mut detached=@clone(ordinary.items[0])
         \\detached.values[0]=999
         \\ordinary.items[0]=detached
         \\@println(immutable.leaf.values[0],immutable.items[0].values[0],mutable.leaf.values[0],mutable.items[0].values[0],immutable.leaf.text,mutable.items[0].text)
@@ -19570,7 +19565,7 @@ test "array fields transitive escaping immutable snapshots and shared mutable ce
         \\let first=middle()
         \\let second=middle()
         \\let shared=first
-        \\let mut result=first()
+        \\let mut result=@clone(first())
         \\result.leaf.values[0]=700
         \\let again=second()
         \\let third=shared()
@@ -19584,53 +19579,56 @@ test "array fields transitive escaping immutable snapshots and shared mutable ce
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "1 3 102 13 leaf! item!\n1 3 103 23 leaf! item!\n1 3 104 33 leaf! item!\n5 7 106 17 leaf! item!\n700 1 1 5\n", "", mode);
 }
 
-test "array fields record element snapshots precede index and append effects" {
+test "array fields shared record elements observe index and extension effects" {
     const c = try arrayTestProgram(
-        \\let A=struct{a:[]int,}
+        \\let A=struct{a:[]mut int,}
         \\let main:()={
         \\let mut records=[A.[a=[1]]]
         \\let snapshot=records[{let loan=&records[0]
         \\loan.*.a=[9]
         \\0}]
         \\@println(snapshot.a[0],records[0].a[0])
-        \\records += [{let loan=&records[0]
+        \\let rhs:[]mut A=[{let loan=&records[0]
         \\loan.*.a=[8]
         \\A.[a=[2]]}]
+        \\records += rhs
         \\@println(records[0].a[0],records[1].a[0])
         \\}
     );
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "1 9\n9 2\n", "", mode);
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "9 9\n8 2\n", "", mode);
 }
 
-test "array fields whole record and record element loans preserve ordinary copies" {
+test "array fields record loans share ordinary copies and detach explicit clones" {
     const c = try arrayTestProgram(
-        \\let A=struct{a:[]int,}
+        \\let A=struct{a:[]mut int,}
         \\let main:()={
         \\let mut owner=A.[a=[1]]
         \\let loan=&owner
         \\let mut detached=loan.*
+        \\let independent=@clone(loan.*)
         \\loan.*.a += [2]
         \\detached.a[0]=9
-        \\@println(loan.*.a[0],@len(loan.*.a),detached.a[0],@len(detached.a))
+        \\@println(loan.*.a[0],@len(loan.*.a),detached.a[0],@len(detached.a),independent.a[0],@len(independent.a))
         \\let mut records=[A.[a=[3]]]
+        \\let saved=@clone(records[0])
         \\let element=&records[0]
         \\let mut old=element.*
         \\element.*.a += [4]
         \\old.a[0]=8
-        \\@println(element.*.a[0],@len(element.*.a),old.a[0],@len(old.a))
+        \\@println(element.*.a[0],@len(element.*.a),old.a[0],@len(old.a),saved.a[0],@len(saved.a))
         \\}
     );
     defer test_gpa.free(c);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
-        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "1 2 9 1\n3 2 8 1\n", "", mode);
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "9 2 9 2 1 1\n8 2 8 2 3 1\n", "", mode);
 }
 
-test "array fields insertion replacement and append backing pointers detach at operation boundaries" {
+test "array fields insertion replacement and concat share recursive backing at operations" {
     const source =
-        \\let Leaf=struct{values:[]int,text:str,}
-        \\let Tree=struct{leaf:Leaf,records:[]Leaf,}
+        \\let Leaf=struct{values:[]mut int,text:str,}
+        \\let Tree=struct{leaf:Leaf,records:[]mut Leaf,}
         \\let Wrapped=union{node:Tree,none,}
         \\let main:()={
         \\let seed=Leaf.[values=[1,2],text="shared"+"!"]
@@ -19639,10 +19637,11 @@ test "array fields insertion replacement and append backing pointers detach at o
         \\match wrapped {.node[snapshot] => {
         \\let mut inserted=[snapshot,snapshot]
         \\inserted[-1]=tree
-        \\inserted += [tree,tree]
-        \\let rhs=inserted
-        \\inserted += rhs
-        \\inserted += inserted
+        \\let extra:[]mut Tree=[tree,tree]
+        \\inserted = inserted + extra
+        \\let rhs:[]mut Tree=inserted
+        \\inserted = inserted + rhs
+        \\inserted = inserted + inserted
         \\@println(@len(inserted),inserted[0].leaf.values[0],inserted[-1].records[-1].text)
         \\}
         \\.none=>{}
@@ -19663,18 +19662,18 @@ test "array fields insertion replacement and append backing pointers detach at o
     try std.testing.expect(tree_id != null);
     const tree = tree_id.?;
     const leaf = sema.ir.getType(tree).?.record.fields[0].ty;
-    const checker = try std.fmt.allocPrint(test_gpa, "static void test_leaf_independent(nov_record_{d} a, nov_record_{d} b) {{\n" ++
-        "assert(nov_array_data(a.f0) != nov_array_data(b.f0)); assert(nov_array_len(a.f0) == nov_array_len(b.f0));\n" ++
+    const checker = try std.fmt.allocPrint(test_gpa, "static void test_leaf_shared(nov_record_{d} a, nov_record_{d} b) {{\n" ++
+        "assert(a.f0.object == b.f0.object); assert(nov_array_len(a.f0) == nov_array_len(b.f0));\n" ++
         "assert(a.f1.owner == b.f1.owner); assert(a.f1.data == b.f1.data); assert(a.f1.len == b.f1.len);\n}}\n" ++
-        "static void test_tree_independent(nov_record_{d} a, nov_record_{d} b) {{\n" ++
-        "test_leaf_independent(a.f0, b.f0); assert(nov_array_data(a.f1) != nov_array_data(b.f1)); assert(nov_array_len(a.f1) == nov_array_len(b.f1));\n" ++
+        "static void test_tree_shared(nov_record_{d} a, nov_record_{d} b) {{\n" ++
+        "test_leaf_shared(a.f0, b.f0); assert(a.f1.object == b.f1.object); assert(nov_array_len(a.f1) == nov_array_len(b.f1));\n" ++
         "nov_record_{d} *x = nov_array_data(a.f1), *y = nov_array_data(b.f1);\n" ++
         "for (uintptr_t i = 0; i < nov_array_len(a.f1); ++i) {{\n" ++
-        "test_leaf_independent(a.f0, x[i]); test_leaf_independent(b.f0, y[i]);\n" ++
-        "for (uintptr_t j = 0; j < nov_array_len(b.f1); ++j) test_leaf_independent(x[i], y[j]);\n" ++
-        "for (uintptr_t j = 0; j < i; ++j) {{test_leaf_independent(x[i], x[j]); test_leaf_independent(y[i], y[j]);}}\n" ++
+        "test_leaf_shared(a.f0, x[i]); test_leaf_shared(b.f0, y[i]);\n" ++
+        "for (uintptr_t j = 0; j < nov_array_len(b.f1); ++j) test_leaf_shared(x[i], y[j]);\n" ++
+        "for (uintptr_t j = 0; j < i; ++j) {{test_leaf_shared(x[i], x[j]); test_leaf_shared(y[i], y[j]);}}\n" ++
         "}}\n}}\n" ++
-        "static void test_tree_transferred(nov_record_{d} a, nov_record_{d} b) {{ assert(nov_array_data(a.f0.f0) == nov_array_data(b.f0.f0)); assert(nov_array_data(a.f1) == nov_array_data(b.f1)); }}\nvoid nov_main(void);", .{ @backingInt(leaf), @backingInt(leaf), @backingInt(tree), @backingInt(tree), @backingInt(leaf), @backingInt(tree), @backingInt(tree) });
+        "void nov_main(void);", .{ @backingInt(leaf), @backingInt(leaf), @backingInt(tree), @backingInt(tree), @backingInt(leaf) });
     defer test_gpa.free(checker);
     const library = try emit(test_gpa, &sema.ir, null);
     defer test_gpa.free(library);
@@ -19705,31 +19704,29 @@ test "array fields insertion replacement and append backing pointers detach at o
             .array_literal => |elements| {
                 literals += 1;
                 for (elements, 0..) |value, index| {
-                    try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[{d}], v{d});\n", .{ if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i, index, @backingInt(value) });
+                    try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[{d}], v{d});\n", .{ "shared", @backingInt(tree), i, index, @backingInt(value) });
                 }
             },
             .array_set => |update| {
                 replacements += 1;
-                try checks.writer.print("    assert(nov_array_data(v{d}) {s} nov_array_data(v{d}));\n", .{ i, if (transfers.canTake(body, update.array, i)) "==" else "!=", @backingInt(update.array) });
-                try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})], v{d});\n", .{ if (transfers.canTake(body, update.value, i)) "transferred" else "independent", @backingInt(tree), i, i, @backingInt(update.index), @backingInt(update.value) });
-                // A transferred base is the output itself after the write.
-                if (!transfers.canTake(body, update.array, i)) try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) if (j != nov_array_index(v{d}, v{d})) test_tree_independent(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[j]);\n", .{ i, i, @backingInt(update.index), @backingInt(tree), i, @backingInt(tree), @backingInt(update.array) });
+                try checks.writer.print("    assert(nov_array_data(v{d}) {s} nov_array_data(v{d}));\n", .{ i, "==", @backingInt(update.array) });
+                try checks.writer.print("    test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})], v{d});\n", .{ "shared", @backingInt(tree), i, i, @backingInt(update.index), @backingInt(update.value) });
+                // Untouched elements retain their nested handles too.
+                try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) if (j != nov_array_index(v{d}, v{d})) test_tree_shared(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[j]);\n", .{ i, i, @backingInt(update.index), @backingInt(tree), i, @backingInt(tree), @backingInt(update.array) });
             },
             .array_append => |append| {
                 appends += 1;
-                // Projected storage is not a detached temporary, even though
-                // the fresh append result is. Only the literal can transfer.
-                try std.testing.expectEqual(body.instructions[@backingInt(append.rhs)].op == .array_literal, transfers.canTake(body, append.rhs, i));
+                // Concatenation creates an outer object, not recursive copies.
                 try checks.writer.print("    assert(nov_array_data(v{d}) != nov_array_data(v{d}) && nov_array_data(v{d}) != nov_array_data(v{d}));\n", .{ i, @backingInt(append.lhs), i, @backingInt(append.rhs) });
                 for ([_]Ir.ValueId{ append.lhs, append.rhs }, 0..) |value, side| {
-                    try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[j + ", .{ @backingInt(value), if (transfers.canTake(body, value, i)) "transferred" else "independent", @backingInt(tree), i });
+                    try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) test_tree_{s}(((nov_record_{d} *)nov_array_data(v{d}))[j + ", .{ @backingInt(value), "shared", @backingInt(tree), i });
                     if (side == 0) try checks.writer.writeByte('0') else try checks.writer.print("nov_array_len(v{d})", .{@backingInt(append.lhs)});
                     try checks.writer.print("], ((nov_record_{d} *)nov_array_data(v{d}))[j]);\n", .{ @backingInt(tree), @backingInt(value) });
                 }
             },
             else => unreachable,
         }
-        try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) for (uintptr_t k = 0; k < j; ++k) test_tree_independent(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[k]);\n", .{ i, @backingInt(tree), i, @backingInt(tree), i });
+        try checks.writer.print("    for (uintptr_t j = 0; j < nov_array_len(v{d}); ++j) for (uintptr_t k = 0; k < j; ++k) test_tree_shared(((nov_record_{d} *)nov_array_data(v{d}))[j], ((nov_record_{d} *)nov_array_data(v{d}))[k]);\n", .{ i, @backingInt(tree), i, @backingInt(tree), i });
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, instrumented, operation.written()));
         const replaced = try std.mem.replaceOwned(u8, test_gpa, instrumented, operation.written(), checks.written());
         test_gpa.free(instrumented);
@@ -19746,7 +19743,7 @@ test "array fields insertion replacement and append backing pointers detach at o
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "16 1 shared!\n", "", mode);
 }
 
-test "array fields backing pointers are recursively independent and strings share" {
+test "array fields ordinary identity shares backing and explicit clone detaches arrays" {
     var module = try Module.init(test_gpa, "array-fields.nov", array_fields_program);
     defer module.deinit();
     var sema = try Lowering.lower(&module);
@@ -19761,14 +19758,16 @@ test "array fields backing pointers are recursively independent and strings shar
     defer test_gpa.free(library);
     const driver = try std.fmt.allocPrint(test_gpa, "#include <assert.h>\nint main(void) {{\n" ++
         "nov_rt_heap.collect_every_allocation = 1;\n" ++
-        "nov_record_{d} a = nov_tree();\n" ++
-        "void **roots[] = {{ &a.f0.f0.object, &a.f0.f1.owner, &a.f1.object }};\n" ++
-        "nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 3);\n" ++
-        "nov_record_{d} b = nov_identity(a);\n" ++
-        "assert(nov_array_data(a.f0.f0) != nov_array_data(b.f0.f0)); assert(nov_array_data(a.f1) != nov_array_data(b.f1));\n" ++
-        "assert(a.f0.f1.owner == b.f0.f1.owner);\n" ++
-        "nov_record_{d} *x = nov_array_data(a.f1), *y = nov_array_data(b.f1);\n" ++
-        "for (uintptr_t i = 0; i < nov_array_len(a.f1); ++i) {{ assert(nov_array_data(x[i].f0) != nov_array_data(y[i].f0)); assert(x[i].f1.owner == y[i].f1.owner); }}\n" ++
+        "nov_record_{d} a = nov_tree(), c = {{0}};\n" ++
+        "void **roots[] = {{ &a.f0.f0.object, &a.f0.f1.owner, &a.f1.object, &c.f0.f0.object, &c.f0.f1.owner, &c.f1.object }};\n" ++
+        "nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 6);\n" ++
+        "nov_record_{d} b = nov_identity(a); c = nov_detached(a);\n" ++
+        "assert(a.f0.f0.object == b.f0.f0.object && a.f1.object == b.f1.object);\n" ++
+        "assert(a.f0.f0.object != c.f0.f0.object && a.f1.object != c.f1.object);\n" ++
+        "assert(a.f0.f1.owner == b.f0.f1.owner && a.f0.f1.owner == c.f0.f1.owner);\n" ++
+        "nov_record_{d} *x = nov_array_data(a.f1), *y = nov_array_data(b.f1), *z = nov_array_data(c.f1);\n" ++
+        "for (uintptr_t i = 0; i < nov_array_len(a.f1); ++i) {{ assert(x[i].f0.object == y[i].f0.object); assert(x[i].f0.object != z[i].f0.object); assert(x[i].f1.owner == z[i].f1.owner); }}\n" ++
+        "((intptr_t *)nov_array_data(c.f0.f0))[0] = 99; assert(((intptr_t *)nov_array_data(a.f0.f0))[0] == 1);\n" ++
         "nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects); nov_gc_shutdown(&nov_rt_heap); return 0; }}\n", .{ @backingInt(tree_id), @backingInt(tree_id), @backingInt(leaf_id) });
     defer test_gpa.free(driver);
     for ([_][]const u8{ "-O0", "-O3" }) |mode| {
@@ -19778,13 +19777,13 @@ test "array fields backing pointers are recursively independent and strings shar
     }
 }
 
-test "array fields reject recursive layouts and unstable borrowed paths" {
+test "array fields reject recursive layouts and readonly array writes through loans" {
     for ([_][]const u8{
         "let A=struct{a:[]A,}\nlet main:()={}",
         "let A=struct{b:[]B,}\nlet B=struct{a:A,}\nlet main:()={}",
         "let A:(T:type)->type=struct{a:[]A(T),}\nlet main:(a:A(int))={}",
         "let A=struct{a:[][]A,}\nlet main:()={}",
-        "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a.a\n}",
+        "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a.a\nr.*[0]=2}",
         "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a\nr.*.a[0]=2}",
     }) |source| {
         var module = try Module.init(test_gpa, "rejected-array-fields.nov", source);
@@ -19802,7 +19801,7 @@ test "array fields reject recursive layouts and unstable borrowed paths" {
     }
 }
 
-test "array fields source-free IR and compiler allocation failures" {
+test "array fields source-free explicit clone IR survives source release" {
     var sema = blk: {
         var module = try Module.init(test_gpa, "array-fields.nov", array_fields_program);
         defer module.deinit();
@@ -19817,6 +19816,9 @@ test "array fields source-free IR and compiler allocation failures" {
     const c = try emitProgram(test_gpa, &sema.ir, null);
     defer test_gpa.free(c);
     try compileAndRunExpected(c, "typedef int nonempty_translation_unit;", 0, array_fields_output, "");
+}
+
+test "array fields compiler allocation failures" {
     try TestAllocations.checkAllAllocationFailures(test_gpa, testArrayEmissionAllocationFailures, .{array_fields_program});
 }
 

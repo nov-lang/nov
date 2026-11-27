@@ -135,10 +135,10 @@ let escaping_shared_cells_and_overwritten_owner: () = {
 @[test]
 let creation_snapshots_and_later_copies: () = {
     let mut values: []mut int = [2]
-    let saved = values
+    let saved = @clone(values)
     let first: Option(Callback) = .some[(n: int) -> int { saved[0] + n }]
     values[0] = 9
-    let newer = values
+    let newer = @clone(values)
     let second: Option(Callback) = .some[(n: int) -> int { newer[0] + n }]
     let later = first
     values[0] = 20

@@ -14,6 +14,9 @@ ir: *const Ir,
 functions: []Function,
 nodes: []Node,
 targets: []bool,
+callable_types: []bool,
+hook_reachable: []bool,
+open_environments: bool = false,
 changed: bool = false,
 
 const Function = struct {
@@ -56,8 +59,40 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
         for (function.captures, 0..) |capture, i| nodes[flow.captures + i] = .{ .ty = capture.ty };
         nodes[flow.result] = .{ .ty = if (signature != null and signature.? == .function) signature.?.function.result else function.ty };
     }
-    var self: CallableFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .nodes = nodes, .targets = targets };
+    const callable_types = try allocator.alloc(bool, ir.types.items.len);
+    errdefer allocator.free(callable_types);
+    for (ir.types.items, callable_types) |ty, *has| has.* = ty == .function or (ty == .record and ty.record.instance_state != .complete);
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (ir.types.items, callable_types) |ty, *has| {
+            if (has.*) continue;
+            const found = switch (ty) {
+                .array => |a| callable_types[@backingInt(a.child)],
+                .reference => |r| callable_types[@backingInt(r.child)],
+                .record => |r| blk: {
+                    for (r.fields) |field| if (callable_types[@backingInt(field.ty)]) break :blk true;
+                    break :blk false;
+                },
+                else => false,
+            };
+            if (found) {
+                has.* = true;
+                changed = true;
+            }
+        }
+    }
+    const hook_reachable = try allocator.alloc(bool, ir.types.items.len);
+    errdefer allocator.free(hook_reachable);
+    var self: CallableFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .nodes = nodes, .targets = targets, .callable_types = callable_types, .hook_reachable = hook_reachable };
     for (ir.functions.items, functions) |function, flow| {
+        if (function.body == null or function.extern_name != null or function.export_name != null) {
+            const signature = ir.getType(function.ty);
+            if (signature != null and signature.? == .function) {
+                self.open_environments = self.open_environments or self.containsCallable(signature.?.function.result);
+                for (signature.?.function.params) |param| self.open_environments = self.open_environments or self.containsCallable(param);
+            }
+        }
         if (function.body == null or function.extern_name != null) self.makeUnknown(flow.result);
         // Nov-public functions still have a closed set of IR callers. Only ABI
         // exports can receive arguments without a corresponding IR callsite.
@@ -65,7 +100,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
             for (0..flow.parameter_count) |i| self.makeUnknown(flow.parameters + i);
         }
         for (function.captures, 0..) |capture, i| {
-            if (capture.mutable) self.makeUnknown(flow.captures + i);
+            if (capture.mutable and self.isFunction(capture.ty)) self.makeUnknown(flow.captures + i);
         }
     }
     self.changed = true;
@@ -74,15 +109,17 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
         for (ir.functions.items, functions, 0..) |function, flow, f| {
             if (function.body) |body| self.visitBody(f, flow, body);
         }
-        // Unknown closures may have environments not constructed by closure_init.
-        // Foreign code can also invoke escaped callbacks with arbitrary arguments
+        // In a closed program every environment comes from closure_init, even
+        // when a borrowed callable cell loses target precision. Only an open
+        // callable interface can introduce unmodeled environments. Foreign code
+        // can also invoke escaped callbacks with arbitrary arguments
         // and invoke function handles returned by those callbacks.
         for (nodes, 0..) |node, n| {
             if (!node.unknown and !node.escaped) continue;
             for (self.targetSlice(n), 0..) |present, f| {
                 if (!present) continue;
                 const flow = functions[f];
-                if (node.unknown) {
+                if (node.unknown and self.open_environments) {
                     for (ir.functions.items[f].captures, 0..) |_, c| self.makeUnknown(flow.captures + c);
                 }
                 if (node.escaped) {
@@ -96,6 +133,8 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
 }
 
 pub fn deinit(self: *CallableFlow) void {
+    self.allocator.free(self.callable_types);
+    self.allocator.free(self.hook_reachable);
     self.allocator.free(self.targets);
     self.allocator.free(self.nodes);
     self.allocator.free(self.functions);
@@ -112,14 +151,19 @@ fn targetSlice(self: *const CallableFlow, node: usize) []bool {
     return self.targets[node * width ..][0..width];
 }
 
+fn containsCallable(self: *const CallableFlow, ty: Ir.TypeId) bool {
+    const i = @backingInt(ty);
+    return i >= self.callable_types.len or self.callable_types[i];
+}
+
 fn makeUnknown(self: *CallableFlow, node: usize) void {
-    if (!self.isFunction(self.nodes[node].ty)) return;
+    if (!self.containsCallable(self.nodes[node].ty)) return;
     if (!self.nodes[node].unknown) {
         self.nodes[node].unknown = true;
         self.changed = true;
     }
     for (self.ir.functions.items, self.targetSlice(node)) |function, *present| {
-        if (function.ty == self.nodes[node].ty and !present.*) {
+        if ((!self.isFunction(self.nodes[node].ty) or function.ty == self.nodes[node].ty) and !present.*) {
             present.* = true;
             self.changed = true;
         }
@@ -127,7 +171,7 @@ fn makeUnknown(self: *CallableFlow, node: usize) void {
 }
 
 fn escape(self: *CallableFlow, node: usize) void {
-    if (self.isFunction(self.nodes[node].ty) and !self.nodes[node].escaped) {
+    if (self.containsCallable(self.nodes[node].ty) and !self.nodes[node].escaped) {
         self.nodes[node].escaped = true;
         self.changed = true;
     }
@@ -144,11 +188,14 @@ fn seed(self: *CallableFlow, node: usize, function: Ir.FunctionId) void {
 }
 
 fn merge(self: *CallableFlow, dst: usize, src: usize) void {
-    if (!self.isFunction(self.nodes[dst].ty)) return;
-    if (self.nodes[dst].ty != self.nodes[src].ty or self.nodes[src].unknown) self.makeUnknown(dst);
-    if (self.nodes[dst].ty != self.nodes[src].ty) return;
-    for (self.targetSlice(dst), self.targetSlice(src)) |*to, from| {
-        if (from and !to.*) {
+    if (!self.containsCallable(self.nodes[dst].ty)) return;
+    if (self.nodes[src].unknown) self.makeUnknown(dst);
+    if (self.isFunction(self.nodes[dst].ty) and self.isFunction(self.nodes[src].ty) and self.nodes[dst].ty != self.nodes[src].ty) {
+        self.makeUnknown(dst);
+        return;
+    }
+    for (self.targetSlice(dst), self.targetSlice(src), self.ir.functions.items) |*to, from, function| {
+        if (from and (!self.isFunction(self.nodes[dst].ty) or function.ty == self.nodes[dst].ty) and !to.*) {
             to.* = true;
             self.changed = true;
         }
@@ -161,7 +208,56 @@ fn valueNode(flow: Function, body: Ir.Body, value: Ir.ValueId) ?usize {
 }
 
 fn forward(self: *CallableFlow, dst: usize, flow: Function, body: Ir.Body, value: Ir.ValueId) void {
-    if (valueNode(flow, body, value)) |src| self.merge(dst, src) else self.makeUnknown(dst);
+    if (valueNode(flow, body, value)) |src| {
+        self.merge(dst, src);
+        // Flatten aggregate contents conservatively. Reverse edges cover writes
+        // through shared array aliases, projections and callee parameters.
+        if (!self.isFunction(self.nodes[dst].ty) or !self.isFunction(self.nodes[src].ty)) self.merge(src, dst);
+    } else self.makeUnknown(dst);
+}
+
+fn forwardHooks(self: *CallableFlow, flow: Function, body: Ir.Body, value: Ir.ValueId, formatting: bool) void {
+    const v = @backingInt(value);
+    if (v >= body.instructions.len) return;
+    @memset(self.hook_reachable, false);
+    self.hook_reachable[@backingInt(body.instructions[v].ty)] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (self.ir.types.items, self.hook_reachable, 0..) |ty, reachable, i| {
+            if (!reachable) continue;
+            const type_id: Ir.TypeId = @fromBackingInt(@intCast(i));
+            const hook: ?Ir.FunctionId = if (formatting)
+                (if (self.ir.getTypeFormatting(type_id)) |entry| entry.formatter else null)
+            else
+                (if (self.ir.getTypeEquality(type_id)) |entry| entry.comparator else null);
+            if (hook) |function| {
+                const h = @backingInt(function);
+                if (h < self.functions.len) {
+                    const target = self.functions[h];
+                    for (0..target.parameter_count) |p| self.forward(target.parameters + p, flow, body, value);
+                }
+                continue;
+            }
+            switch (ty) {
+                .array => |a| {
+                    const child = @backingInt(a.child);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
+                .record => |r| for (r.fields) |field| {
+                    const child = @backingInt(field.ty);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
 }
 
 fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void {
@@ -175,7 +271,7 @@ fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void 
                 if (c < self.functions.len) {
                     const target = self.functions[c];
                     for (self.ir.functions.items[c].captures, 0..) |capture, j| {
-                        if (capture.mutable or j >= closure.captures.len) {
+                        if (j >= closure.captures.len or (capture.mutable and self.isFunction(capture.ty))) {
                             self.makeUnknown(target.captures + j);
                         } else self.forward(target.captures + j, flow, body, closure.captures[j]);
                     }
@@ -200,18 +296,73 @@ fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void 
                     }
                 }
             },
+            .binary => |binary| {
+                if (!binary.enum_tag and (binary.op == .eq or binary.op == .ne)) {
+                    self.forwardHooks(flow, body, binary.lhs, false);
+                    self.forwardHooks(flow, body, binary.rhs, false);
+                }
+            },
+            .array_contains => |contains| {
+                self.forwardHooks(flow, body, contains.value, false);
+                self.forwardHooks(flow, body, contains.array, false);
+            },
+            .to_string => |value| self.forwardHooks(flow, body, value, true),
+            .print => |print| for (print.args) |arg| self.forwardHooks(flow, body, arg, true),
+            .extremum => |extremum| {
+                for (extremum.args) |arg| self.forward(dst, flow, body, arg);
+                if (extremum.comparator) |hook| {
+                    const h = @backingInt(hook);
+                    if (h < self.functions.len) {
+                        const target = self.functions[h];
+                        // Structural extrema invoke their hook without an IR
+                        // call instruction. Flatten the candidate element values
+                        // into both comparator arguments, including callbacks.
+                        for (0..target.parameter_count) |p| for (extremum.args) |arg| {
+                            self.forward(target.parameters + p, flow, body, arg);
+                        };
+                    }
+                }
+            },
             .parameter => |p| {
                 if (p < flow.parameter_count) self.merge(dst, flow.parameters + p) else self.makeUnknown(dst);
             },
             .capture_value => |c| {
                 if (c < self.ir.functions.items[f].captures.len) self.merge(dst, flow.captures + c) else self.makeUnknown(dst);
             },
-            .capture_cell => self.makeUnknown(dst),
-            .value_clone, .local_slot, .local_load => |source| self.forward(dst, flow, body, source),
+            .capture_cell => |c| {
+                if (self.isFunction(instruction.ty) or c >= self.ir.functions.items[f].captures.len) {
+                    self.makeUnknown(dst);
+                } else {
+                    self.merge(dst, flow.captures + c);
+                    self.merge(flow.captures + c, dst);
+                }
+            },
+            .value_clone, .array_clone, .array_readonly, .local_slot, .local_load => |source| self.forward(dst, flow, body, source),
+            .record_init, .array_literal => |values| for (values) |value| self.forward(dst, flow, body, value),
+            .union_init => |u| if (u.payload) |value| {
+                self.forward(dst, flow, body, value);
+            },
+            .field_read, .union_payload => |read| self.forward(dst, flow, body, read.base),
+            .array_index => |read| self.forward(dst, flow, body, read.array),
+            .array_slice => |slice| self.forward(dst, flow, body, slice.base),
+            .array_append => |append| {
+                self.forward(dst, flow, body, append.lhs);
+                self.forward(dst, flow, body, append.rhs);
+            },
+            .array_extend => |extend| if (valueNode(flow, body, extend.array)) |array| {
+                self.forward(array, flow, body, extend.rhs);
+            },
+            .array_set => |set| {
+                self.forward(dst, flow, body, set.array);
+                if (valueNode(flow, body, set.array)) |array| self.forward(array, flow, body, set.value);
+            },
+            .field_store => |store| if (valueNode(flow, body, store.slot)) |slot| {
+                self.forward(slot, flow, body, store.value);
+            },
             .local_store => |store| {
                 if (valueNode(flow, body, store.slot)) |slot| {
                     const op = body.instructions[@backingInt(store.slot)].op;
-                    if (op == .local_slot) self.forward(slot, flow, body, store.value) else self.aliasStore(flow, body);
+                    if (op == .local_slot or (op == .capture_cell and !self.isFunction(self.nodes[slot].ty))) self.forward(slot, flow, body, store.value) else self.aliasStore(flow, body);
                 } else self.aliasStore(flow, body);
             },
             .borrow_reserve => |slot| {
@@ -242,7 +393,7 @@ fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void 
             // future handle-producing operation deliberately lose precision.
             else => self.makeUnknown(dst),
         }
-        if (instruction.boxed) self.makeUnknown(dst);
+        if (instruction.boxed and self.isFunction(instruction.ty)) self.makeUnknown(dst);
     }
     self.yieldValue(flow.result, flow, body, body.result);
 }
@@ -272,7 +423,12 @@ fn visitCall(self: *CallableFlow, flow: Function, body: Ir.Body, dst: usize, cal
         self.makeUnknown(dst);
         return;
     }
-    if (self.nodes[source].unknown) self.makeUnknown(dst);
+    if (self.nodes[source].unknown) {
+        self.makeUnknown(dst);
+        // Unknown foreign handles need not have any matching IR definition.
+        // They can still invoke callback arguments with external inputs.
+        for (args) |arg| if (valueNode(flow, body, arg)) |node| self.escape(node);
+    }
     for (self.targetSlice(source), 0..) |present, f| {
         if (!present) continue;
         const target = self.functions[f];
@@ -333,6 +489,17 @@ pub fn possibleCallees(self: *const CallableFlow, body: Ir.Body, value: Ir.Value
     return null;
 }
 
+/// Incoming argument edges, including exact-signature candidates of unknown
+/// handles. Unlike possibleCallees this is NOT a safety proof: unknown calls
+/// remain unsafe, but do not supply arbitrary inputs to unrelated signatures.
+/// An empty set is bottom (no incoming edge), not an external call.
+pub fn incomingCallees(self: *const CallableFlow, body: Ir.Body, value: Ir.ValueId) ?[]const bool {
+    const flow = self.owner(body) orelse return null;
+    const node = valueNode(flow, body, value) orelse return null;
+    if (!self.isFunction(self.nodes[node].ty)) return null;
+    return self.targetSlice(node);
+}
+
 /// Foreign callbacks may receive arguments without an IR callsite; unknown
 /// closures may additionally carry environments not built by closure_init.
 /// Unlike parameterUnknown, this query applies to non-callable inputs too.
@@ -344,7 +511,7 @@ pub fn externalInputs(self: *const CallableFlow, function: Ir.FunctionId) struct
     for (self.nodes, 0..) |node, n| {
         if (self.targetSlice(n)[f]) {
             parameters = parameters or node.escaped;
-            captures = captures or node.unknown;
+            captures = captures or (node.unknown and self.open_environments);
         }
     }
     return .{ .parameters = parameters, .captures = captures };
@@ -634,8 +801,10 @@ fn testSlotsAndUnknowns(allocator: std.mem.Allocator) !void {
     try std.testing.expect(!flow.mayCallUnsafe(t.body(precise), id(3), unsafe_));
     try std.testing.expect(flow.mayCallUnsafe(t.body(boxed), id(2), unsafe_));
     try std.testing.expect(flow.mayCallUnsafe(t.body(borrowed), id(5), unsafe_));
+    try std.testing.expect(flow.possibleCallees(t.body(borrowed), id(5)) == null);
+    try std.testing.expect(flow.incomingCallees(t.body(borrowed), id(5)) != null);
     try std.testing.expect(flow.mayCallUnsafe(t.body(mutable), id(1), unsafe_));
-    try std.testing.expect(flow.mayCallUnsafe(t.body(projection), id(3), unsafe_));
+    try std.testing.expect(!flow.mayCallUnsafe(t.body(projection), id(3), unsafe_));
     try std.testing.expect(!flow.mayCallUnsafe(t.body(indirect), id(5), unsafe_));
     try std.testing.expect(!flow.mayCallUnsafe(t.body(loop), id(3), unsafe_));
     for ([_]Ir.FunctionId{ first, second }) |function| {
@@ -644,13 +813,13 @@ fn testSlotsAndUnknowns(allocator: std.mem.Allocator) !void {
         try std.testing.expect(!flow.targetSlice(parameter)[@backingInt(bad)]);
     }
     const projected = flow.functions[@backingInt(projection)].values + 3;
-    try std.testing.expect(flow.nodes[projected].unknown);
+    try std.testing.expect(!flow.nodes[projected].unknown);
     try std.testing.expect(flow.targetSlice(projected)[@backingInt(good)]);
-    try std.testing.expect(flow.targetSlice(projected)[@backingInt(bad)]);
+    try std.testing.expect(!flow.targetSlice(projected)[@backingInt(bad)]);
     try std.testing.expect(!flow.targetSlice(projected)[@backingInt(other)]);
     // The unknown bit matters even if every enumerated candidate is safe.
     @memset(unsafe_, false);
-    try std.testing.expect(flow.mayCallUnsafe(t.body(projection), id(3), unsafe_));
+    try std.testing.expect(flow.mayCallUnsafe(t.body(boxed), id(2), unsafe_));
 }
 
 fn testForeignAndMalformed(allocator: std.mem.Allocator) !void {
@@ -715,6 +884,38 @@ fn testForeignAndMalformed(allocator: std.mem.Allocator) !void {
     defer malformed.deinit();
     try std.testing.expect(malformed.mayCallUnsafe(t.body(caller), id(7), safe));
     try std.testing.expect(malformed.mayCallUnsafe(t.body(caller), id(9), safe));
+}
+
+fn testUnknownWithoutCandidates(allocator: std.mem.Allocator) !void {
+    var t = try Fixture.init(allocator);
+    defer t.ir.deinit();
+    const apply = try t.add("escaped_apply", t.apply, &.{
+        ins(t.callback, .{ .parameter = 0 }),
+        ins(t.integer, .{ .call = .{ .callee = id(0), .args = &.{} } }),
+    }, 1);
+    // No IR function has this signature, but an external handle can consume
+    // apply and later invoke it with an arbitrary callback argument.
+    const receive_ty = try t.ir.internType(.{ .function = .{ .params = &.{t.apply}, .result = t.unit } });
+    const entry_ty = try t.ir.internType(.{ .function = .{ .params = &.{receive_ty}, .result = t.integer } });
+    const entry = try t.add("external_entry", entry_ty, &.{
+        ins(receive_ty, .{ .parameter = 0 }),
+        ins(t.apply, .{ .function_ref = apply }),
+        ins(t.unit, .{ .call = .{ .callee = id(0), .args = &.{id(1)} } }),
+        ins(t.integer, .{ .constant = t.zero }),
+    }, 3);
+    t.ir.functions.items[@backingInt(entry)].export_name = try allocator.dupe(u8, "external_entry");
+    var flow = try init(allocator, &t.ir);
+    defer flow.deinit();
+    const candidates = flow.incomingCallees(t.body(entry), id(0)).?;
+    for (candidates) |present| try std.testing.expect(!present);
+    try std.testing.expect(flow.possibleCallees(t.body(entry), id(0)) == null);
+    try std.testing.expect(flow.parameterUnknown(apply, 0));
+    try std.testing.expect(flow.externalInputs(apply).parameters);
+}
+
+test "CallableFlow unknown handles without IR candidates still escape callbacks and every OOM" {
+    try testUnknownWithoutCandidates(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testUnknownWithoutCandidates, .{});
 }
 
 test "CallableFlow owning incomplete foreign escaped exported malformed handles and every OOM" {

@@ -42,7 +42,7 @@ let filter: (items: []`T, predicate: (`T) -> bool) -> []`T = {
 }
 
 ; Stable insertion sort: O(n^2) comparisons/shifts in the worst case.
-; Ordinary value copies may add recursive-copy overhead.
+; Clone the readonly input explicitly before shifting elements.
 @[public]
 let sort: (items: []`T, lessThan: (`T, `T) -> bool) -> []`T = {
     let mut result: []mut `T = @clone(items)

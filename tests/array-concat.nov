@@ -75,7 +75,7 @@ let operands_snapshot_before_later_effects: () = {
         items[0] = [9]
         items
     }
-    let saved = items + change()
+    let saved = @clone(items) + change()
     @assert(saved[0][0] == 3 and saved[1][0] == 9)
     let p = &items
     let referenced = p.* + {

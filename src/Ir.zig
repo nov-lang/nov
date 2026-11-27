@@ -616,6 +616,18 @@ pub fn setFunctionBody(self: *Ir, id: FunctionId, instructions: []const Instruct
     if (instructions.len > std.math.maxInt(u32)) return error.TooManyEntries;
     try self.validateFunction(function);
     try self.validateBody(function, .{ .instructions = instructions, .result = result });
+    try self.publishFunctionBody(id, instructions, result);
+}
+
+/// Publish structure before whole-program effect inference. Executable consumers
+/// must call verify after every body and hook has been published.
+pub fn publishFunctionBody(self: *Ir, id: FunctionId, instructions: []const Instruction, result: ValueId) BuildError!void {
+    const function = self.getFunction(id) orelse return error.InvalidFunctionId;
+    if (function.extern_name != null) return error.ExternFunctionBody;
+    if (function.body != null) return error.BodyAlreadySet;
+    if (instructions.len > std.math.maxInt(u32)) return error.TooManyEntries;
+    try self.validateFunction(function);
+    try self.validateBodyStructure(function, .{ .instructions = instructions, .result = result });
     const owned = try self.allocator.dupe(Instruction, instructions);
     var copied: usize = 0;
     errdefer {
@@ -807,6 +819,12 @@ pub fn internConstant(self: *Ir, constant: Constant) InternError!ConstId {
 /// Checks references, resolved value ranges and canonical identities. Deliberately
 /// simple linear interning/quadratic duplicate checks suit the initial small pool.
 pub fn verify(self: *const Ir) VerifyError!void {
+    try self.verifyStructure();
+    if (try BorrowCheck.checkSharedProgram(self.allocator, self) != null) return error.BorrowConflict;
+}
+
+/// Complete-program metadata and structural validation, before borrow inference.
+pub fn verifyStructure(self: *const Ir) VerifyError!void {
     for (self.equality.items, 0..) |entry, i| {
         try self.validateTypeEquality(entry);
         for (self.equality.items[0..i]) |previous| if (previous.ty == entry.ty) return error.InvalidTypeEquality;
@@ -850,7 +868,7 @@ pub fn verify(self: *const Ir) VerifyError!void {
         if (function.body == null and function.extern_name == null) return error.MissingFunctionBody;
     }
     if (try self.recordLayoutIssue()) |issue| return if (issue.cycle) error.CyclicRecordLayout else error.RecordNestingLimit;
-    for (self.functions.items) |function| if (function.body) |body| try self.validateBody(function, body);
+    for (self.functions.items) |function| if (function.body) |body| try self.validateBodyStructure(function, body);
 }
 
 /// Bounds all later recursive backend walks, including source-free forged IR.
@@ -1367,7 +1385,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const slot = body.instructions[@backingInt(start.reservation)].op.borrow_reserve;
                 const owner = self.getType(try slotType(body, slot, i)).?;
                 if (start.index) |index| {
-                    if (owner != .array) return error.InvalidOperation;
+                    if (owner != .array or (start.mutable and !owner.array.mutable)) return error.InvalidOperation;
                     if (!isNativeInteger(self.getType(try operandType(body, index, i)).?, .signed)) return error.OperandTypeMismatch;
                 }
                 _ = try iterationLoan(body, @fromBackingInt(@intCast(i)), i + 1);
@@ -1547,7 +1565,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 if (!self.hasValueEquality(value)) return error.InvalidOperation;
             },
             .array_set => |r| {
-                if (ty != .array) return error.InvalidOperation;
+                if (ty != .array or !ty.array.mutable) return error.InvalidOperation;
                 if (try operandType(body, r.array, i) != instruction.ty or
                     try operandType(body, r.value, i) != ty.array.child or
                     !isNativeInteger(self.getType(try operandType(body, r.index, i)).?, .signed)) return error.OperandTypeMismatch;
@@ -1568,7 +1586,8 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     if (record != .record or record.record.tagged or index >= record.record.fields.len) return error.InvalidOperation;
                     target_ty = record.record.fields[index].ty;
                 }
-                if (self.getType(target_ty).? != .array) return error.InvalidOperation;
+                const target = self.getType(target_ty).?;
+                if (target != .array or !target.array.mutable) return error.InvalidOperation;
             },
             .array_extend => |r| {
                 if (ty != .void) return error.InvalidOperation;
@@ -3278,6 +3297,23 @@ fn testArrayExtend(allocator: std.mem.Allocator) !void {
     invalid = code;
     invalid[2].op.array_extend.rhs = @fromBackingInt(2);
     try std.testing.expectError(error.InvalidValueId, ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = @fromBackingInt(2) }));
+    const index_ty = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .signed } });
+    const zero = try ir.internConstant(.{ .ty = index_ty, .value = .{ .signed_integer = 0 } });
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    var borrowed = [_]Instruction{
+        code[0],                                                                        code[1],
+        .{ .ty = readonly, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } }, .{ .ty = index_ty, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(2) } }, .{ .ty = unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(4), .index = @fromBackingInt(3), .mutable = true } } },
+        .{ .ty = unit, .span = span, .op = .{ .constant = empty } },
+    };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &borrowed, .result = @fromBackingInt(6) }));
+    borrowed[5].op.borrow_start.mutable = false;
+    try ir.verifyBodyStructure(function, .{ .instructions = &borrowed, .result = @fromBackingInt(6) });
+    borrowed[5].op = .{ .array_clear = .{ .target = .{ .slot = @fromBackingInt(2) } } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &borrowed, .result = @fromBackingInt(6) }));
+    borrowed[5].ty = readonly;
+    borrowed[5].op = .{ .array_set = .{ .array = @fromBackingInt(1), .index = @fromBackingInt(3), .value = @fromBackingInt(3) } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &borrowed, .result = @fromBackingInt(6) }));
 }
 
 test "array_extend verifies writable target readonly source unit result and allocation failures" {
@@ -3292,8 +3328,8 @@ test "scalar array types operations and owned operands are verified" {
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
     const uint = try ir.internType(.{ .integer = .{ .signedness = .unsigned, .bits = native_pointer_bits } });
     const boolean = try ir.internType(.boolean);
-    const array = try ir.internType(.{ .array = .{ .child = integer } });
-    try std.testing.expectEqual(array, try ir.internType(.{ .array = .{ .child = integer } }));
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    try std.testing.expectEqual(array, try ir.internType(.{ .array = .{ .child = integer, .mutable = true } }));
     _ = try ir.internType(.{ .array = .{ .child = array } });
     const unit = try ir.internType(.void);
     try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = unit } }));

@@ -25,7 +25,7 @@ let identity_values_and_copies: () = {
     @assert(std.fn.identity("hello") == "hello")
     @assert(std.fn.identity(@as(f64, 1.5)) == 1.5)
     let mut source = Row.[ values = [1, 2] ]
-    let mut result = std.fn.identity(source)
+    let mut result = @clone(std.fn.identity(source))
     source.values[0] = 9
     result.values[1] = 8
     @assert(source.values == [9, 2] and result.values == [1, 8])
@@ -35,9 +35,9 @@ let identity_values_and_copies: () = {
 @[test]
 let const_snapshots_and_shared_closures: () = {
     let mut source = [[1], [2]]
-    let get = std.fn.const(source)
+    let get = std.fn.const(@clone(source))
     source[0] = [9]
-    let mut first = get()
+    let mut first = @clone(get())
     first[1] = [8]
     @assert(source == [[9], [2]] and first == [[1], [8]])
     @assert(get() == [[1], [2]] and get() == [[1], [2]])
@@ -108,7 +108,7 @@ let compose_distinct_types_order_and_shared_state: () = {
 @[test]
 let compose_managed_results_and_unevaluated_queries: () = {
     let mut source = [1, 2]
-    let snapshot = source
+    let snapshot = @clone(source)
     let get = (ignored: uint) -> []int { snapshot }
     let row = (values: []int) -> Row { Row.[ values = @clone(values) ] }
     let composed = std.fn.compose(row, get)
@@ -153,7 +153,7 @@ let apply_preserves_types_copies_and_shared_state: () = {
     let length: uint = std.fn.apply("hello", count)
     @assert(length == 5)
     let mut source = Row.[ values = [1, 2] ]
-    let mut result = std.fn.apply(source, std.fn.identity)
+    let mut result = @clone(std.fn.apply(source, std.fn.identity))
     source.values[0] = 9
     result.values[1] = 8
     @assert(source.values == [9, 2] and result.values == [1, 8])
@@ -346,7 +346,7 @@ let operator_callbacks_evaluate_once_left_to_right_and_queries_are_pure: () = {
         source[0] = 9
         [2]
     }
-    @assert(std.fn.add(source, replace()) == [1, 2] and source == [9])
+    @assert(std.fn.add(@clone(source), replace()) == [1, 2] and source == [9])
     let mut calls = 0
     let output = Output.[ write = (number: int) { calls += number } ]
     let query: @TypeOf(std.fn.add(output, right())) = std.fn.noop()

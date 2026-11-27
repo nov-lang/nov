@@ -8,7 +8,7 @@ let reset: (items: &mut []mut `T) = @clear(items.*)
 
 let main: () = {
     let mut batch = Batch.[ items = ["Ada", "Grace"] ]
-    let saved = batch
+    let saved = @clone(batch)
     batch.reset()
     @println("Cleared: {batch.items}, saved: {saved.items}")
 
@@ -23,7 +23,7 @@ let main: () = {
 @[test]
 let clear_preserves_copies_and_permits_reuse: () = {
     let mut items = ["Ada", "Grace"]
-    let saved = items
+    let saved = @clone(items)
     @clear(items)
     @assert(@len(items) == 0)
     @assert(@len(saved) == 2)

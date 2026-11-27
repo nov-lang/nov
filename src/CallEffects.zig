@@ -214,24 +214,41 @@ pub fn implicitTraversalSafe(self: *const CallEffects, body: Ir.Body, index: usi
     if (index >= body.instructions.len) return false;
     const op = body.instructions[index].op;
     switch (op) {
-        .to_string => |value| return !self.valueTraversalEffects(body, value).formatting_unsafe,
+        .to_string => |value| return !self.valueTraversalEffects(body, value).formatting_unsafe or self.flatElementHookSafe(body, value, true),
         .print => |print| {
-            for (print.args) |arg| if (self.valueTraversalEffects(body, arg).formatting_unsafe) return false;
+            for (print.args) |arg| if (self.valueTraversalEffects(body, arg).formatting_unsafe and !self.flatElementHookSafe(body, arg, true)) return false;
         },
         .binary => |binary| {
             if (!binary.enum_tag and (binary.op == .eq or binary.op == .ne))
-                return !self.valueTraversalEffects(body, binary.lhs).equality_unsafe;
+                return !self.valueTraversalEffects(body, binary.lhs).equality_unsafe or
+                    (self.flatElementHookSafe(body, binary.lhs, false) and self.flatElementHookSafe(body, binary.rhs, false));
         },
         .array_contains => |contains| {
             const effects = self.valueTraversalEffects(body, contains.value);
-            return !effects.equality_writer and !effects.equality_unsafe;
+            return (!effects.equality_writer and !effects.equality_unsafe) or self.flatElementHookSafe(body, contains.array, false);
         },
         .extremum => |extremum| {
-            if (extremum.array) if (extremum.comparator) |hook| return !self.hookWrites(hook);
+            if (extremum.array) if (extremum.comparator) |hook|
+                return !self.hookWrites(hook) or self.arrays.functionReadSafeFor(body, extremum.args[0], hook);
         },
         else => {},
     }
     return true;
+}
+
+// A flat nominal element has no nested array traversal to protect. Its hook
+// may write unrelated arrays, but not the actual outer source. Nested array
+// layouts retain the conservative transitive-hook restriction above.
+fn flatElementHookSafe(self: *const CallEffects, body: Ir.Body, source: Ir.ValueId, formatting: bool) bool {
+    const s = @backingInt(source);
+    if (s >= body.instructions.len) return false;
+    const ty = self.ir.getType(body.instructions[s].ty) orelse return false;
+    if (ty != .array or self.containsArray(ty.array.child)) return false;
+    const hook: Ir.FunctionId = if (formatting)
+        (if (self.ir.getTypeFormatting(ty.array.child)) |entry| entry.formatter orelse return false else return false)
+    else
+        (if (self.ir.getTypeEquality(ty.array.child)) |entry| entry.comparator orelse return false else return false);
+    return !self.hookWrites(hook) or self.arrays.functionReadSafeFor(body, source, hook);
 }
 
 fn valueTraversalEffects(self: *const CallEffects, body: Ir.Body, value: Ir.ValueId) TraversalEffects {
@@ -332,13 +349,31 @@ pub fn arrayLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: usize
     return index < self.unsafe_functions.len and !self.unsafe_functions[index];
 }
 
+/// Exclusive source access permits effects on proven-disjoint objects, but no
+/// reads or writes of the borrowed object. Scalar-cell checks remain separate.
+pub fn arrayLoanSafeFor(self: *const CallEffects, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
+    if (self.arrayLoanSafe(body, instruction)) return true;
+    return self.arrays.exclusiveSafeFor(&self.flow, body, instruction, source);
+}
+
 /// True when a call cannot mutate possibly external/shared array objects.
 /// Array reads and mutations of proven fresh private outer arrays are allowed.
 /// Like arrayLoanSafe, this is a snapshot query, not reference permission checking.
 pub fn arrayReadLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: usize) bool {
     if (instruction >= body.instructions.len) return false;
     const op = body.instructions[instruction].op;
-    return op == .call and self.readCalleeSafe(body, op.call.callee);
+    return switch (op) {
+        .call => |call| self.readCalleeSafe(body, call.callee),
+        .binary => |binary| !binary.enum_tag and (binary.op == .eq or binary.op == .ne) and !self.valueTraversalEffects(body, binary.lhs).equality_writer,
+        .array_contains => |contains| !self.valueTraversalEffects(body, contains.value).equality_writer,
+        .to_string => |value| !self.valueTraversalEffects(body, value).formatting_writer,
+        .print => |print| blk: {
+            for (print.args) |arg| if (self.valueTraversalEffects(body, arg).formatting_writer) break :blk false;
+            break :blk true;
+        },
+        .extremum => |extremum| if (extremum.comparator) |hook| !self.hookWrites(hook) else true,
+        else => false,
+    };
 }
 
 /// Source-specific readonly permission. The old summary remains a fast path:
@@ -905,16 +940,16 @@ fn testReadCallbacks(allocator: std.mem.Allocator, mode: ReadCallback) !void {
         ins(array, .{ .call = .{ .callee = id(7), .args = &.{ id(13), id(6) } } }),
     }, id(14));
     if (mode == .unknown) {
-        // Projections deliberately lose callable precision, even when the only
-        // concrete candidate with this signature happens to be pure.
-        const record = try ir.internType(.{ .record = .{ .identity = 100, .fields = &.{} } });
-        try ir.setRecordFields(record, &.{.{ .name = "callback", .ty = callback_ty, .span = span }});
+        // A mutable callable cell remains unknown even when its only visible
+        // initial candidate happens to be pure.
+        var cell = ins(callback_ty, .{ .local_slot = id(0) });
+        cell.boxed = true;
         const caller_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
         const caller = try ir.addFunction("unknown_caller", caller_ty, span);
         try ir.setFunctionBody(caller, &.{
             ins(callback_ty, .{ .function_ref = callback }),
-            ins(record, .{ .record_init = &.{id(0)} }),
-            ins(callback_ty, .{ .field_read = .{ .base = id(1), .index = 0 } }),
+            cell,
+            ins(callback_ty, .{ .local_load = id(1) }),
             ins(main_ty, .{ .function_ref = main }),
             ins(array, .{ .call = .{ .callee = id(3), .args = &.{id(2)} } }),
         }, id(4));
@@ -1135,6 +1170,77 @@ test "readonly loans source-specific formal writes fresh factory explicit return
     }
 }
 
+const ParameterCallback = enum { pure, different, same };
+
+fn testParameterCallbacks(allocator: std.mem.Allocator, mode: ParameterCallback) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const callback_ty = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
+    const wrapper_ty = try ir.internType(.{ .function = .{ .params = &.{ array, callback_ty }, .result = integer } });
+    const entry_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    var unknown_cell = ins(entry_ty, .{ .local_slot = id(6) });
+    unknown_cell.boxed = true;
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    const callback = try ir.addFunction("captured_callback", callback_ty, span);
+    const specialized = try ir.addFunction("specialized_callback", callback_ty, span);
+    for ([_]Ir.FunctionId{ callback, specialized }) |function| {
+        const f = &ir.functions.items[@backingInt(function)];
+        f.is_closure = true;
+        f.captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = array, .mutable = false }});
+        if (function == specialized) f.environment_layout = callback;
+        try ir.setFunctionBody(function, &.{
+            ins(array, .{ .capture_value = 0 }),
+            ins(array, .{ .local_slot = id(0) }),
+            ins(unit, if (mode == .pure) .{ .constant = empty } else .{ .array_clear = .{ .target = .{ .slot = id(1) } } }),
+            ins(integer, .{ .parameter = 0 }),
+        }, id(3));
+    }
+    const wrapper = try ir.addFunction("traverse", wrapper_ty, span);
+    try ir.setFunctionBody(wrapper, &.{
+        ins(array, .{ .parameter = 0 }),
+        ins(callback_ty, .{ .parameter = 1 }),
+        ins(callback_ty, .{ .value_clone = id(1) }),
+        ins(integer, .{ .constant = zero }),
+        ins(integer, .{ .call = .{ .callee = id(2), .args = &.{id(3)} } }),
+    }, id(4));
+    const entry = try ir.addFunction("entry", entry_ty, span);
+    try ir.setFunctionBody(entry, &.{
+        ins(array, .{ .array_literal = &.{} }),
+        ins(array, .{ .array_literal = &.{} }),
+        ins(callback_ty, .{ .closure_init = .{ .function = callback, .captures = &.{if (mode == .same) id(0) else id(1)} } }),
+        ins(callback_ty, .{ .closure_specialize = .{ .function = specialized, .environment = id(2) } }),
+        ins(wrapper_ty, .{ .function_ref = wrapper }),
+        ins(integer, .{ .call = .{ .callee = id(4), .args = &.{ id(0), id(3) } } }),
+        ins(entry_ty, .{ .function_ref = entry }),
+        unknown_cell,
+        ins(entry_ty, .{ .local_load = id(7) }),
+        // An unrelated unknown call must not make traverse's array formal TOP.
+        ins(unit, .{ .call = .{ .callee = id(8), .args = &.{} } }),
+    }, id(9));
+    try ir.verify();
+    var effects = try init(allocator, &ir);
+    defer effects.deinit();
+    const body = ir.getFunction(wrapper).?.body.?;
+    try std.testing.expectEqual(mode == .pure, effects.arrayReadLoanSafe(body, 4));
+    try std.testing.expectEqual(mode != .same, effects.arrayReadLoanSafeFor(body, 4, id(0)));
+    try std.testing.expect(effects.flow.possibleCallees(body, id(1)) != null);
+    const formal = effects.arrays.functions[@backingInt(wrapper)].parameters;
+    try std.testing.expect(!effects.arrays.unknown[formal]);
+    try std.testing.expect(!effects.arrays.unsafe_functions[@backingInt(specialized)]);
+    try std.testing.expect(!effects.arrayReadLoanSafe(ir.getFunction(entry).?.body.?, 9));
+}
+
+test "readonly loans parameter specialization pure and disjoint captures survive unrelated unknown calls with OOM" {
+    inline for (std.meta.tags(ParameterCallback)) |mode| {
+        try testParameterCallbacks(std.testing.allocator, mode);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParameterCallbacks, .{mode});
+    }
+}
+
 const SourceCapture = enum { immutable, mutable, rebind, aggregate };
 
 fn testSourceCaptures(allocator: std.mem.Allocator, mode: SourceCapture) !void {
@@ -1276,6 +1382,10 @@ fn testUnknownArrayInputs(allocator: std.mem.Allocator) !void {
     defer effects.deinit();
     const body = ir.getFunction(dispatch).?.body.?;
     try std.testing.expect(!effects.arrayReadLoanSafeFor(body, 3, id(1)));
+    // Rejection comes from actual incoming aliases, not blanket TOP taint.
+    const formal = effects.arrays.functions[@backingInt(dispatch)].parameters;
+    try std.testing.expect(!effects.arrays.unknown[formal]);
+    try std.testing.expect(!effects.arrays.unknown[formal + 1]);
     try std.testing.expectEqual(@as(usize, 2), effects.arrays.width);
 }
 

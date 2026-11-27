@@ -38,7 +38,7 @@ let custom_order_stable_ties_and_independent_results: () = {
     @assert(@min(first, tied).name == "first")
     @assert(@max([first, tied]).name == "first")
     let source = [first, higher, tied]
-    let mut selected = @max(source)
+    let mut selected = @clone(@max(source))
     selected.values[0] = 9
     @assert(selected.name == "higher" and selected.values == [9])
     @assert(source[1].values == [3] and higher.values == [3])
@@ -156,7 +156,7 @@ let array_snapshot_survives_comparator_owner_mutation: () = {
         true
     }
     source = [Probe.[ key = 3, run = mutate ], Probe.[ key = 1, run = mutate ], Probe.[ key = 2, run = mutate ]]
-    let result = @min(source)
+    let result = @min(@clone(source))
     @assert(result.key == 1 and calls == 2 and @len(source) == 0)
 }
 

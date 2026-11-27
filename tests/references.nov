@@ -35,7 +35,7 @@ let main: () = {
     @println("Rebound:", a, p.*)
     @println("Reference:", @TypeOf(p))
     let mut numbers: []mut u8 = [3, 4]
-    let saved = numbers
+    let saved = @clone(numbers)
     let items = &numbers
     items.*[-1] += 1
     @println("Arrays:", saved, items.*)
@@ -115,7 +115,7 @@ let scalar_and_struct_pointees: () = {
 @[test]
 let arrays_indices_and_iteration: () = {
     let mut numbers: []mut u8 = [1, 2, 3]
-    let saved = numbers
+    let saved = @clone(numbers)
     let items = &numbers
     items.*[-1] = 4
     items.* += [5]

@@ -1,4 +1,4 @@
-; Scalar growable arrays have independent storage at value boundaries.
+; Ordinary array transfers share storage; @clone creates an independent snapshot.
 let make: (n: int) -> []int = {
     @print(n)
     [n, n + 10]

@@ -1,6 +1,6 @@
 ; nov run tests/closures.nov
 ; nov test tests/closures.nov
-; Immutable bindings capture snapshots; mutable bindings capture shared storage.
+; Immutable bindings capture values (array handles share); mutable bindings capture cells.
 
 ; let makeAdder: (base: int) -> (int) -> int = (value: int) -> int { base + value }
 let makeAdder = (base: int) -> (int) -> int {
@@ -68,13 +68,13 @@ let outer_updates = () {
 @[test]
 let array_copies = () {
     let mut items: []mut int = [1]
-    let saved = items
+    let saved = @clone(items)
     let snapshot = () -> int { saved[0] }
     let update = () { items[0] += 1 }
     update()
     @assert(items[0] == 2)
     @assert(snapshot() == 1)
-    let copy = items
+    let copy = @clone(items)
     update()
     @assert(copy[0] == 2)
     @assert(items[0] == 3)

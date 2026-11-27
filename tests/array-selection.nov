@@ -142,7 +142,7 @@ let recursive_copies_in_both_directions: () = {
 let predicate_mutations_preserve_snapshot: () = {
     let mut source: []mut int = [1, 2, 3]
     let mut seen: int = 0
-    let found = std.array.findLast(source, (value: int) -> bool {
+    let found = std.array.findLast(@clone(source), (value: int) -> bool {
         seen = seen * 10 + value
         source[0] = 9
         value == 1
@@ -173,7 +173,7 @@ let eager_arguments_once_left_to_right: () = {
     let mut source: []mut int = [1, 2, 3]
     let taken = std.array.take({
         events = events * 10 + 1
-        source
+        @clone(source)
     }, {
         events = events * 10 + 2
         source[0] = 9
@@ -183,7 +183,7 @@ let eager_arguments_once_left_to_right: () = {
     events = 0
     let dropped = std.array.drop({
         events = events * 10 + 1
-        source
+        @clone(source)
     }, {
         events = events * 10 + 2
         source[1] = 8

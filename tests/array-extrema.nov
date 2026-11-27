@@ -175,10 +175,10 @@ let snapshots_and_typeof_queries_are_pure: () = {
         true
     }
     source = [Probe.[ key = 3, run = mutate ], Probe.[ key = 1, run = mutate ], Probe.[ key = 2, run = mutate ]]
-    @assert(present(array.min(source)).key == 1 and calls == 2 and @len(source) == 0)
+    @assert(present(array.min(@clone(source))).key == 1 and calls == 2 and @len(source) == 0)
     calls = 0
     source = [Probe.[ key = 1, run = mutate ], Probe.[ key = 3, run = mutate ], Probe.[ key = 2, run = mutate ]]
-    @assert(present(array.max(source)).key == 3 and calls == 2 and @len(source) == 0)
+    @assert(present(array.max(@clone(source))).key == 3 and calls == 2 and @len(source) == 0)
     let make = () -> []Probe {
         calls += 1
         source

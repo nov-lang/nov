@@ -129,11 +129,38 @@ fn clearSlot(body: Ir.Body, origin: usize, access: usize, slot: Ir.ValueId, path
     return effects.containsArray(ty);
 }
 
+// These operations are compiler-generated traversal setup, not user reads.
+// Exact SSA identity ties permission to this parent, never to an alias.
+fn metadataSource(op: Ir.Operation, source: Ir.ValueId) bool {
+    return switch (op) {
+        .iteration_len => |array| array == source,
+        .iteration_equal_length => |pair| pair.lhs == source or pair.rhs == source,
+        else => false,
+    };
+}
+
+pub fn reservationSetup(body: Ir.Body, reservation: usize, access: usize, value: Ir.ValueId) bool {
+    const op = body.instructions[access].op;
+    if (op != .array_loan and !metadataSource(op, value)) return false;
+    var found = false;
+    for (body.instructions, 0..) |instruction, i| {
+        if (instruction.op != .borrow_start or @backingInt(instruction.op.borrow_start.reservation) != reservation) continue;
+        const parent = Ir.iterationLoan(body, @fromBackingInt(@intCast(i)), i + 1) catch return false;
+        const loan = parent orelse return false;
+        const source = body.instructions[@backingInt(loan)].op.array_loan.array;
+        if (value != source) return false;
+        // Zip setup may reserve the child before declaring its parent.
+        if (access != @backingInt(loan) and !metadataSource(body.instructions[access].op, source)) return false;
+        found = true;
+    }
+    return found;
+}
+
 fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases: *const ArrayAliases, effects: *const CallEffects) Ir.VerifyError!bool {
     const exclusive = body.instructions[origin].op.array_loan.mutable;
     const op = body.instructions[access].op;
     if (effects.mayInvokeUserCode(body, access))
-        return !(if (exclusive) effects.arrayLoanSafe(body, access) else effects.arrayReadLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array));
+        return !(if (exclusive) effects.arrayLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array) else effects.arrayReadLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array));
     switch (op) {
         .loan_use => return false,
         .array_loan => |loan| return (exclusive or loan.mutable) and aliases.valueMayAlias(origin, loan.array),
@@ -213,6 +240,9 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
         .closure_init => |v| v.captures,
         else => &.{},
     };
-    for (operands) |value| if (arrayValue(body, origin, value, ir, aliases, effects)) return true;
+    for (operands) |value| {
+        if (value == body.instructions[origin].op.array_loan.array and metadataSource(op, value)) continue;
+        if (arrayValue(body, origin, value, ir, aliases, effects)) return true;
+    }
     return false;
 }

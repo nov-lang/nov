@@ -10,6 +10,7 @@ const Compilation = @import("Compilation.zig");
 const Source = @import("Source.zig");
 const Dependencies = @import("Dependencies.zig");
 const GlobalInitializers = @import("GlobalInitializers.zig");
+const BorrowCheck = @import("BorrowCheck.zig");
 
 pub const Error = Sema.Error;
 
@@ -79,6 +80,7 @@ pub fn lowerCompilation(comp: *Compilation) Error!Sema {
         if (entry.status != .body_checked) continue;
         entry.status = if (try BodyChecker.lower(comp.getModule(ref.source).?, &result.ir, types, constants, functions, ref.local)) .lowered else .failed;
     }
+    if (!comp.hasErrors()) try validateBorrowing(comp.modules.items[0], &result);
     if (comp.hasErrors()) {
         result.ir.clearFunctions();
         for (result.entries) |*entry| {
@@ -86,11 +88,18 @@ pub fn lowerCompilation(comp: *Compilation) Error!Sema {
             if (entry.status == .lowered) entry.status = .body_checked;
         }
     } else {
-        try result.ir.verify();
         result.lowering_complete = true;
         complete = true;
     }
     return result;
+}
+
+fn validateBorrowing(module: *Module, result: *Sema) Error!void {
+    try result.ir.verifyStructure();
+    if (try BorrowCheck.checkSharedProgram(result.allocator, &result.ir)) |issue| {
+        const target = if (result.compilation) |comp| comp.getModule(issue.conflict.access.source).? else module;
+        try target.diagnostics.append(result.allocator, .{ .tag = .borrow_conflict, .span = issue.conflict.access, .related = issue.conflict.origin });
+    }
 }
 
 /// Lowers a closed, bounded module: compile-time-known global data and
@@ -152,6 +161,7 @@ pub fn lower(module: *Module) Error!Sema {
         if (entry.status != .body_checked) continue;
         entry.status = if (try BodyChecker.lower(module, &result.ir, types, constants, functions, @fromBackingInt(@intCast(i)))) .lowered else .failed;
     }
+    if (!module.hasErrors()) try validateBorrowing(module, &result);
     if (module.hasErrors()) {
         // Never expose dangling placeholders or a partly lowered program as ready.
         result.ir.clearFunctions();
@@ -160,7 +170,6 @@ pub fn lower(module: *Module) Error!Sema {
             if (entry.status == .lowered) entry.status = .body_checked;
         }
     } else {
-        try result.ir.verify();
         result.lowering_complete = true;
         complete = true;
     }

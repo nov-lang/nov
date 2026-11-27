@@ -1,5 +1,5 @@
-/* Value-copy operations over stable managed array handles. Ordinary frontend
- * copies still recursively detach elements in the emitted copy helpers. */
+/* Ordinary transfers share stable managed array handles. Aggregates copy inline
+ * with shallow children; recursive detachment is an explicit emitter operation. */
 static inline void *nov_array_data(nov_array a) { return nov_shared_array_data(a); }
 static inline uintptr_t nov_array_len(nov_array a) { return nov_shared_array_len(a); }
 static inline uintptr_t nov_array_cap(nov_array a) { return nov_shared_array_cap(a); }
@@ -49,6 +49,7 @@ static inline void nov_array_clear(nov_array *a, const nov_gc_descriptor *elemen
 static inline uintptr_t nov_array_index(nov_array a, intptr_t index) {
     return nov_shared_array_index(a, index);
 }
+/* Pure concatenation always allocates a new outer object and shares children. */
 static inline nov_array nov_array_append(nov_array a, nov_array b, const nov_gc_descriptor *element) {
     const uintptr_t left = nov_array_len(a), right = nov_array_len(b);
     const uintptr_t len = nov_shared_array_sum(left, right);

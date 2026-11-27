@@ -252,6 +252,9 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     const capability_tests = b.step("test-cli-array-capabilities", "Run incremental array capability and top-level weakening CLI tests");
     addArrayCapabilityCliTests(b, exe, capability_tests);
     test_step.dependOn(capability_tests);
+    const shared_array_tests = b.step("test-cli-shared-arrays", "Run shared array handles and traversal borrowing CLI tests");
+    addSharedArrayCliTests(b, exe, shared_array_tests);
+    test_step.dependOn(shared_array_tests);
     const clone_tests = b.step("test-cli-clone", "Run recursive clone builtin CLI tests");
     addCloneCliTests(b, exe, clone_tests);
     test_step.dependOn(clone_tests);
@@ -569,7 +572,7 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     _ = fixtures.add("membership-width.nov", "let f: (n: i16, a: []i8) -> bool = n in a\n");
     _ = fixtures.add("membership-string.nov", "let main: () -> void = @println(\"a\" in \"abc\")\n");
     _ = fixtures.add("array-bounds.nov", "let main: () -> void = {let a: []bool = [true]\n@println(a[-2])}\n");
-    _ = fixtures.add("array-compound.nov", "let main: () -> void = {\n    let mut a: []mut i8 = [127, 10]\n    a[0] += 1\n    a[0] -= 1\n    a[0] *= 2\n    a[0] /= -1\n    a[0] %= 3\n    a[-1] += {\n        a = []\n        5\n    }\n    @println(a[0], a[-1], @len(a))\n}\n");
+    _ = fixtures.add("array-compound.nov", "let main: () -> void = {\n    let mut a: []mut i8 = [127, 10]\n    a[0] += 1\n    a[0] -= 1\n    a[0] *= 2\n    a[0] /= -1\n    a[0] %= 3\n    let saved = a\n    a[-1] += {\n        a = []\n        5\n    }\n    @println(saved[0], saved[-1], @len(saved), @len(a))\n}\n");
     _ = fixtures.add("array-bool-compound.nov", "let main: () -> void = {let mut a: []mut bool = [true]\na[0] += false}\n");
     _ = fixtures.add("array-compound-bounds.nov", "let main: () -> void = {let mut a: []mut int = []\na[-1] += {@print(true)\nreturn}}\n");
     _ = fixtures.add("array-length-write.nov", "let main: () -> void = {let mut a: []mut int = []\na.len = 1}\n");
@@ -1277,7 +1280,7 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
             compound.addArgs(&.{ "run", if (bounds) "array-compound-bounds.nov" else "array-compound.nov" });
             if (mode.len != 0) compound.addArg(mode);
             compound.expectExitCode(if (bounds) 1 else 0);
-            compound.expectStdOutEqual(if (bounds) "" else "2 15 2\n");
+            compound.expectStdOutEqual(if (bounds) "" else "2 15 2 0\n");
             compound.expectStdErrEqual(if (bounds) "panic: array index out of bounds\n" else "");
             test_step.dependOn(&compound.step);
         }
@@ -1551,6 +1554,60 @@ fn addArrayCapabilityCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_
             reject.expectExitCode(1);
             reject.expectStdOutEqual("");
             reject.expectStdErrMatch(case.diagnostic);
+            test_step.dependOn(&reject.step);
+        }
+    }
+}
+
+fn addSharedArrayCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    const source = @embedFile("tests/shared-arrays.nov") ++
+        \\
+        \\let main: () = {
+        \\    let writable: []mut int = [1]
+        \\    let alias: []mut int = writable
+        \\    writable += [2]
+        \\    alias[0] = 3
+        \\    let mut readonly: []int = writable
+        \\    @assert(readonly == [3, 2])
+        \\    readonly = [9]
+        \\    @assert(writable == [3, 2] and readonly == [9])
+        \\    let detached: []mut int = @clone(writable)
+        \\    @clear(detached)
+        \\    @assert(writable == [3, 2] and @len(detached) == 0)
+        \\}
+        \\
+    ;
+    addArrayValueHelperCliTests(b, exe, test_step, "shared-arrays.nov", source, "", "PASS ordinary_bindings_assignments_arguments_and_returns_share\nPASS inline_records_and_union_payloads_share_only_array_fields\nPASS immutable_captures_share_handles_but_not_rebinding\nPASS readonly_aliases_and_explicit_writable_snapshots\nPASS readonly_sort_and_reverse_do_not_mutate_source\nPASS callbacks_can_mutate_unrelated_and_explicitly_cloned_sources\n6 passed; 0 failed; 6 total\n");
+    const fixtures = b.addWriteFiles();
+    const library = fixtures.addCopyDirectory(b.path("lib"), "lib", .{});
+    const conflict = "owner access or aliased reference arguments conflict with a live borrow";
+    for ([_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "map-source-write", .source = "let main:()={let mut a=[1,2]\nlet result=std.array.map(a,(x){a[0]=9\nx})\n}" },
+        .{ .name = "filter-alias-append", .source = "let main:()={let a:[]mut int=[1,2]\nlet alias:[]mut int=a\nlet result=std.array.filter(a,(x){alias += [3]\ntrue})\n}" },
+        .{ .name = "each-alias-clear", .source = "let main:()={let a:[]mut int=[1,2]\nlet alias:[]mut int=a\nstd.array.each(a,(x){@clear(alias)})}" },
+        .{ .name = "helper-wrapper", .source = "let walk:(a:[]int,f:(int)->int)->[]int=std.array.map(a,f)\nlet main:()={let mut a=[1,2]\nlet result=walk(a,(x){a[0]=9\nx})\n}" },
+        .{ .name = "helper-alias-callback", .source = "let walk=std.array.map\nlet main:()={let a:[]mut int=[1,2]\nlet alias:[]mut int=a\nlet mutate=(x:int)->int{alias[0]=9\nx}\nlet callback=mutate\nlet result=walk(a,callback)\n}" },
+        .{ .name = "helper-forwarded-callback", .source = "let walk:(a:[]int,f:(int)->int)->[]int=std.array.map(a,f)\nlet forward:(a:[]int,f:(int)->int)->[]int=walk(a,f)\nlet main:()={let mut a=[1,2]\nlet result=forward(a,(x){a += [3]\nx})\n}" },
+        .{ .name = "loop-alias-callback", .source = "let main:()={let a:[]mut int=[1,2]\nlet alias:[]mut int=a\nlet mutate=(){alias[0]=9}\nloop x in a {mutate()}}" },
+        .{ .name = "mutable-readonly-overlap", .source = "let both:(p:&mut int,q:&int)={p.* += q.*}\nlet main:()={let mut a=1\nboth(&a,&a)}" },
+        .{ .name = "exclusive-source-read", .source = "let main:()={let mut a=[1,2]\nlet read=()->int{let n=@len(a)\nreturn 0}\nlet p=&a[read()]\np.*=3\n}" },
+        .{ .name = "callback-slot-write", .source = "let main:()={let mut a=[1,2]\nlet mut callback=(x:int)->int{x}\ncallback=(x:int)->int{a[0]=9\nx}\nlet result=std.array.map(a,callback)\n}" },
+        .{ .name = "extrema-source-clear", .source = "let P=struct{key:int,run:()->bool,\n@[operator(.less_than)]\nlet less:(a:P,b:P)->bool=a.run() and a.key<b.key\n}\nlet main:()={let mut a:[]mut P=[]\nlet clear=()->bool{@clear(a)\ntrue}\na=[P.[key=2,run=clear],P.[key=1,run=clear]]\nlet result=@min(a)\n}" },
+        .{ .name = "equality-source-clear", .source = "let P=struct{key:int,run:()->bool,\n@[operator(.equal)]\nlet equal:(a:P,b:P)->bool=a.run() and a.key==b.key\n}\nlet main:()={let mut a:[]mut P=[]\nlet clear=()->bool{@clear(a)\ntrue}\na=[P.[key=1,run=clear]]\nlet result=a==@clone(a)\n}" },
+    }) |case| {
+        const path = b.fmt("bad-shared-array-{s}.nov", .{case.name});
+        _ = fixtures.add(path, b.fmt("let std=@import(\"std\")\n{s}\n", .{case.source}));
+        for ([_]bool{ false, true }) |emit_c| {
+            const reject = b.addRunArtifact(exe);
+            reject.step.name = b.fmt("CLI shared arrays: reject {s} ({s})", .{ case.name, if (emit_c) "emit-c" else "semantic" });
+            reject.setCwd(fixtures.getDirectory());
+            reject.addArgs(if (emit_c) &.{ "emit-c", path } else &.{ "check", "--semantic", path });
+            reject.addArg("--lib-dir");
+            reject.addDirectoryArg(library);
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch(conflict);
+            reject.expectStdErrMatch("borrow originates here");
             test_step.dependOn(&reject.step);
         }
     }
@@ -2331,7 +2388,7 @@ fn addOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *
         "let models=@import(\"models.nov\")\nlet main:()={let x= -models.Value.[n=1]\n}",
         "let models=@import(\"models.nov\")\nlet global=models.Value.[n=1]+models.Value.[n=2]\nlet main:()={}",
         "let A=struct{\n@[operator(.add)]\nlet plus:(a:A,b:A)->A=a\n}\nlet B=struct{}\nlet main:()={let x=A.[]+B.[]\n}",
-        "let S=struct{f:()->bool,\n@[operator(.add)]\nlet plus:(a:S,b:S)->S=if a.f(){a}else{b}\n}\nlet main:()={let mut xs=[1,2]\nlet change=()->bool{xs=[9]\ntrue}\nlet a=S.[f=change]\nloop &x in xs{let z=a+a\n@println(x.*)}}",
+        "let S=struct{f:()->bool,\n@[operator(.add)]\nlet plus:(a:S,b:S)->S=if a.f(){a}else{b}\n}\nlet main:()={let mut xs=[1,2]\nlet change=()->bool{xs[0]=9\ntrue}\nlet a=S.[f=change]\nloop &x in xs{let z=a+a\n@println(x.*)}}",
     }, 0..) |source, i| {
         const path = b.fmt("bad-operator-{d}.nov", .{i});
         _ = fixtures.add(path, source);
@@ -4779,7 +4836,7 @@ fn addArrayHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\    let frozen = getFilter()(
         \\        {
         \\            events = events * 10 + 2
-        \\            source
+        \\            @clone(source)
         \\        },
         \\        {
         \\            events = events * 10 + 3
@@ -6898,8 +6955,8 @@ fn addConstructorLayoutCliTests(b: *std.Build, exe: *std.Build.Step.Compile, tes
         \\    @assert(number(contextual) == number(copied))
         \\    @assert(number(global) == 7)
         \\    let mut input = [1, 2]
-        \\    let array = U.items[input,]
-        \\    let plain = U.items[input]
+        \\    let array = U.items[@clone(input),]
+        \\    let plain = U.items[@clone(input)]
         \\    let arrayCopy = array
         \\    input[0] = 9
         \\    let contextualArray: U = .items[[1, 2],]
@@ -7953,14 +8010,32 @@ fn addReferenceParameterCliTests(b: *std.Build, exe: *std.Build.Step.Compile, te
     const escape = "references cannot escape";
     const mismatch = "expression does not match the expected type";
     const prefix = "let write:(p:&mut int,n:int)={p.* += n}\nlet pair:(p:&int,q:&int)->int=p.*+q.*\n";
+    for ([_]struct { name: []const u8, source: []const u8 }{
+        .{ .name = "alias-binding", .source = "let main:()={let mut a:int=1\nlet p:&int=&a\n@assert(pair(p,p)==2)\n}" },
+        .{ .name = "alias-direct", .source = "let main:()={let a:int=1\n@assert(pair(&a,&a)==2)\n}" },
+        .{ .name = "alias-forwarding", .source = "let twice:(p:&int)->int=pair(p,p)\nlet main:()={let a=2\n@assert(twice(&a)==4)}" },
+        .{ .name = "alias-possible-owner", .source = "let verify:(flag:bool)={let a:int=1\nlet b:int=2\nlet mut p=&a\nif flag {p=&b}\n@assert(pair(p,&b)==if flag {4} else {3})\n}\nlet main:()={verify(true)\nverify(false)}" },
+        .{ .name = "alias-array-elements", .source = "let main:()={let a:[]int=[1,2]\n@assert(pair(&a[0],&a[1])==3)\n}" },
+        .{ .name = "indirect-alias", .source = "let main:()={let a:int=1\nlet f:(&int,&int)->int=pair\n@assert(f(&a,&a)==2)\n}" },
+    }) |case| {
+        const source = fixtures.add(b.fmt("readonly-reference-{s}.nov", .{case.name}), b.fmt("{s}\n{s}\n", .{ prefix, case.source }));
+        for ([_]bool{ false, true }) |execute| {
+            const check = b.addRunArtifact(exe);
+            check.step.name = b.fmt("CLI reference parameters: readonly {s} ({s})", .{ case.name, if (execute) "run" else "semantic" });
+            check.setEnvironmentVariable("PATH", std.fs.path.dirname(b.graph.zig_exe).?);
+            check.setEnvironmentVariable("NOV_CC", "");
+            check.setEnvironmentVariable("CC", "");
+            check.addArgs(if (execute) &.{"run"} else &.{ "check", "--semantic" });
+            check.addFileArg(source);
+            check.expectExitCode(0);
+            check.expectStdOutEqual("");
+            check.expectStdErrEqual("");
+            test_step.dependOn(&check.step);
+        }
+    }
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
-        .{ .name = "alias-binding", .source = "let main:()={let mut a:int=1\nlet p=&a\nlet result=pair(p,p)\n}", .diagnostic = conflict },
-        .{ .name = "alias-direct", .source = "let main:()={let a:int=1\nlet result=pair(&a,&a)\n}", .diagnostic = conflict },
-        .{ .name = "alias-forwarding", .source = "let bad:(p:&int)->int=pair(p,p)\nlet main:()={}", .diagnostic = conflict },
-        .{ .name = "alias-possible-owner", .source = "let bad:(flag:bool)={let a:int=1\nlet b:int=2\nlet mut p=&a\nif flag {p=&b}\nlet result=pair(p,&b)\n}\nlet main:()=bad(true)", .diagnostic = conflict },
-        .{ .name = "alias-array-elements", .source = "let main:()={let a:[]int=[1,2]\nlet result=pair(&a[0],&a[1])\n}", .diagnostic = conflict },
         .{ .name = "mutable-alias", .source = "let two:(p:&mut int,q:&mut int)={p.* += q.*}\nlet main:()={let mut a:int=1\nlet p=&a\ntwo(p,p)}", .diagnostic = conflict },
-        .{ .name = "indirect-alias", .source = "let main:()={let a:int=1\nlet f:(&int,&int)->int=pair\nlet result=f(&a,&a)\n}", .diagnostic = conflict },
+
         .{ .name = "boxed-captured-owner", .source = "let main:()={let mut a:int=1\nlet get=()->int {a}\nwrite(&a,1)\n@println(get())}", .diagnostic = conflict },
         .{ .name = "late-argument-mutation", .source = "let main:()={let mut a:int=1\nwrite(&a,{a=3\n2})}", .diagnostic = conflict },
         .{ .name = "late-after-rebind", .source = "let main:()={let mut a:int=1\nlet mut b:int=2\nlet mut p=&a\nwrite(p,{p=&b\na=3\n2})}", .diagnostic = conflict },
@@ -8080,7 +8155,7 @@ fn addShadowingCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: 
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
         .{ .name = "iteration-hidden-captured-owner", .source = "let main:()={let mut a=[1,2]\nlet change=(){@clear(a)}\nloop v in a {let a=0\nchange()\n@println(v)}}", .diagnostic = conflict },
         .{ .name = "iteration-hidden-owner-in-closure", .source = "let main:()={let mut a=[1,2]\nlet run=(){let change=(){@clear(a)}\nloop v in a {let a=0\nchange()\n@println(v)}}\nrun()}", .diagnostic = conflict },
-        .{ .name = "iteration-hidden-late-boxed-owner", .source = "let main:()={let mut a=[1,2]\nlet noop=(){}\nloop v in a {let a=0\nnoop()\n@println(v)}\nlet change=(){@clear(a)}\nchange()}", .diagnostic = conflict },
+
         .{ .name = "duplicate-local", .source = "let main:()={let x=1\nlet x=2\n}", .diagnostic = "duplicate declaration 'x'" },
         .{ .name = "duplicate-inner-local", .source = "let main:()={let x=1\n{let x=2\nlet x=3\n}}", .diagnostic = "duplicate declaration 'x'" },
         .{ .name = "duplicate-parameter", .source = "let f:(x:int,x:int)->int=x", .diagnostic = "duplicate parameter 'x'" },
@@ -8617,7 +8692,7 @@ fn addZipIterationCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_ste
         .{ .name = "alias-copy-reference", .body = "let mut a=[1]\nloop x,&y in a,a {}", .diagnostic = conflict },
         .{ .name = "alias-reference-copy", .body = "let mut a=[1]\nloop &x,y in a,a {}", .diagnostic = conflict },
         .{ .name = "source-mutation", .body = "let mut a=[1]\nloop x,y in a,{a[0]=2\n[3]} {}", .diagnostic = conflict },
-        .{ .name = "captured-source-mutation", .body = "let mut a=[1]\nlet mutate=()->[]int{a=[2]\na}\nloop x,y in a,mutate() {}", .diagnostic = conflict },
+        .{ .name = "captured-source-mutation", .body = "let mut a=[1]\nlet mutate=()->[]int{a[0]=2\na}\nloop x,y in a,[3] {let changed=mutate()\n}", .diagnostic = conflict },
         .{ .name = "captured-owner", .body = "let mut a=[1]\nloop &x,i in a,0.. {let read=()->int{a[0]}\n@println(read())}", .diagnostic = conflict },
         .{ .name = "readonly", .body = "let a=[1]\nlet b=[2]\nloop &x,&y in a,b {x.*=3}", .diagnostic = "assignment requires a mutable local" },
         .{ .name = "reference-string", .body = "loop a,&b in [1],\"é\" {}", .diagnostic = "reference iteration requires a local array owner" },

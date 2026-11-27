@@ -67,7 +67,7 @@ let ieee_comparisons_and_membership: () = {
 @[test]
 let mutation_copies_and_generic_containers: () = {
     let mut samples = [Measurement.[ value = 1.5, weight = 2 ]]
-    let saved = samples
+    let saved = @clone(samples)
     loop &sample in samples {
         sample.*.value *= 2
     }

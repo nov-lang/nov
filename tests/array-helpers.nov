@@ -142,14 +142,14 @@ let function_elements_share_environments: () = {
 let argument_order_captures_and_snapshots: () = {
     let mut events: int = 0
     let mut source: []mut int = [1, 2]
-    let frozen = source
+    let frozen = @clone(source)
     let getMap = () -> ([]int, (int) -> int) -> []int {
         events = events * 10 + 1
         std.array.map
     }
     let converted = getMap()({
         events = events * 10 + 2
-        source
+        @clone(source)
     }, {
         events = events * 10 + 3
         source[0] = 9

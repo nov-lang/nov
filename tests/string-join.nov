@@ -63,7 +63,7 @@ let eager_arguments_once_left_to_right: () = {
     let mut parts = ["a", "b"]
     let joined = std.string.join({
         events = events * 10 + 1
-        parts
+        @clone(parts)
     }, {
         events = events * 10 + 2
         parts[0] = "changed"

@@ -13,7 +13,7 @@ let main: () -> void = {
     let flags = [true, false]
     let ready = flags[0]
     let mut values = [result, make(result)[-1]]
-    let original = values
+    let original = @clone(values)
     values[0] += 1
     values += [result]
     @println(1 + {

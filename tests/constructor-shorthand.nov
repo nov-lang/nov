@@ -70,7 +70,7 @@ let mixed_order_and_defaults: () = {
 @[test]
 let source_snapshots: () = {
     let mut value: []mut int = [2, 4]
-    let mut saved = Box([]mut int).[ value ]
+    let mut saved = Box([]mut int).[ value = @clone(value) ]
     value[0] = 20
     value += [6]
     @assert(saved.value[0] == 2 and @len(saved.value) == 2)

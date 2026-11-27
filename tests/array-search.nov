@@ -105,7 +105,7 @@ let find_payload_types_and_recursive_copies: () = {
     let colors: []Color = [.blue, .red]
     @assert(std.array.find(colors, yes).unwrapOr(.red) == .blue)
     let mut source = [Row.[ values = [[1, 2], [3]] ]]
-    let found = std.array.find(source, (value: Row) -> bool {
+    let found = std.array.find(@clone(source), (value: Row) -> bool {
         let mut copy = value
         copy.values = [[8]]
         source[0] = Row.[ values = [[9]] ]
@@ -149,7 +149,7 @@ let eager_arguments_and_mutation_snapshots: () = {
     }
     let index = getIndex()({
         events = events * 10 + 2
-        source
+        @clone(source)
     }, {
         events = events * 10 + 3
         source[0] = 9
@@ -164,7 +164,7 @@ let eager_arguments_and_mutation_snapshots: () = {
     events = 0
     std.array.each({
         events = events * 10 + 1
-        source
+        @clone(source)
     }, {
         events = events * 10 + 2
         source[0] = 7

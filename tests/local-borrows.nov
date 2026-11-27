@@ -45,7 +45,7 @@ let main: () = {
 
     let mut numbers: []mut uint = [1]
     let items = &numbers
-    let snapshot = items.*
+    let snapshot = @clone(items.*)
     items.* += [2]
     items.*[0] = 3
     @println(numbers[0], @len(numbers), snapshot[0])

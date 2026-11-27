@@ -98,7 +98,7 @@ let take_returns_old_values_and_installs_defaults: () = {
 @[test]
 let take_managed_payloads_preserves_independence: () = {
     let mut items = [[1], [2]]
-    let snapshot = items
+    let snapshot = @clone(items)
     let mut previous = std.mem.take(&items)
     @assert(@len(items) == 0 and previous == [[1], [2]])
     previous[0] = [9]

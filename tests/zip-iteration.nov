@@ -128,7 +128,7 @@ let open_indices: () = {
 let reference_pairs: () = {
     let mut left: []mut int = [1, 2, 3]
     let mut right: []mut int = [4, 5, 6]
-    let snapshot = left
+    let snapshot = @clone(left)
     loop &a, &b, index in left, right, @as(int, 0).. {
         a.* += b.*
         b.* = index

@@ -63,14 +63,14 @@ let snapshots_and_closure_fields: () = {
     let mut values = [1, 2]
     let mut count: int = 0
     let record = .[
-        values = values,
+        values = @clone(values),
         next = () -> int {
             count += 1
             count
         },
     ]
     values[0] = 9
-    let mut copy = record
+    let mut copy = @clone(record)
     copy.values[1] = 8
     @assert(record.values[0] == 1 and record.values[1] == 2)
     @assert(copy.values[0] == 1 and copy.values[1] == 8)
