@@ -268,12 +268,16 @@ must not be relaxed implicitly by this change.
 
 ## Borrowed array views
 
-Array slicing should produce a view, not an implicit recursive copy. Current
-copying slices are not the approved final semantics.
+Approved: array slicing always produces a borrowed view, never an implicit copy.
+`items[1..3]` borrows that region of `items`; `@clone(items[1..3])` creates an
+independent owned array. This applies to every supported slice-bound form,
+including omitted bounds, negative bounds, and inclusive `..=` bounds. Mutability
+or context must not silently change a slice into a copy.
 
-Owned growable arrays and borrowed views must remain distinct. View type syntax,
-escape/lifetime rules, and mutable-view construction still require a design
-decision before implementation. Use `@clone` when an independent copy is wanted.
+The current compiler still emits copied slices; that is an implementation gap,
+not an alternative approved semantic mode. Owned growable arrays and borrowed
+views must remain distinct. View type syntax, escape/lifetime rules, and
+mutable-view construction still require a design decision before implementation.
 
 ## Large structs and unions: migrate call sites
 
