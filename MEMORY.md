@@ -121,6 +121,13 @@ struct/union reference-callsite audit remain pending.
   All 6 `array_clear`, 9 default-frontend and 64 of 65 array-backend tests pass;
   the remaining allocation-retry test exposes missing GC retry for clone memo
   scratch allocation. Full CLI passes; broad backend validation timed out at 120s.
+- Clone memo scratch allocation now collects and retries once before panicking,
+  matching managed allocation policy. Source roots and earlier memo entries retain
+  the recursive graph through retries; cleanup removes scratch roots/allocations.
+  Transient-failure topology/cleanup and permanent-exhaustion tests pass at O0/O3.
+  The remaining loop/managed-array fixtures now use explicit capabilities/clones
+  and distinguish a rebound variable from its retained store target. All focused
+  array-backend and value-clone tests, plus the full CLI suite, pass.
 
 ## Approved value semantics
 

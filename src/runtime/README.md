@@ -93,7 +93,10 @@ Memo entries use `NOV_GC_MALLOC` / `NOV_GC_FREE` for stable scratch addresses.
 Their source and target slots temporarily use the arbitrary-removal root registry,
 not the LIFO frame stack, so recursive helper frames can pop normally. All memo
 registrations and scratch entries are removed before the clone returns. Cloned
-backing remains GC-managed. Allocation failure uses the standard panic contract.
+backing remains GC-managed. A failed memo allocation collects and retries once,
+just like managed allocation; permanent exhaustion uses the standard panic contract.
+Generated clone helpers root their source before this possible collection, and
+previous memo entries retain partial targets across recursive retries.
 Scalar/string/closure-only clones need no memo allocation. Ordinary transfers
 share handles and do not use the memo. References cannot be cloned; `@clone(p.*)`
 explicitly clones a borrowed value without copying its reference capability.

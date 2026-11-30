@@ -1,4 +1,4 @@
-/* One memo per explicit clone; implicit value copies keep their legacy behavior. */
+/* One memo per explicit clone; ordinary transfers share array handles. */
 typedef struct nov_clone_entry nov_clone_entry;
 struct nov_clone_entry {
     nov_clone_entry *next;
@@ -20,7 +20,11 @@ static inline nov_array nov_clone_array(nov_clone_context *context, nov_array so
     }
     *fresh = true;
     nov_clone_entry *entry = NOV_GC_MALLOC(sizeof *entry);
-    if (!entry) nov_rt_panic("GC allocation failed");
+    if (!entry) {
+        nov_gc_collect(&nov_rt_heap);
+        entry = NOV_GC_MALLOC(sizeof *entry);
+        if (!entry) nov_rt_panic("GC allocation failed");
+    }
     *entry = (nov_clone_entry){0};
     entry->source = source;
     entry->slots[0] = &entry->source.object;

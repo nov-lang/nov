@@ -9415,6 +9415,55 @@ test "array handles source free empty identities clone topology legacy copies an
     , true);
 }
 
+test "value_clone memo allocation retries preserve topology roots and cleanup O0 O3" {
+    const library = try explicitCloneTestLibrary(test_gpa);
+    defer test_gpa.free(library);
+    const allocator_source =
+        \\#include <stdlib.h>
+        \\static size_t attempts, outstanding;
+        \\static void *retry_malloc(size_t n) {
+        \\    if (++attempts % 2) return NULL;
+        \\    void *p = malloc(n); if (p) ++outstanding; return p;
+        \\}
+        \\static void retry_free(void *p) { if (p) --outstanding; free(p); }
+        \\#define NOV_GC_MALLOC retry_malloc
+        \\#define NOV_GC_FREE retry_free
+        \\
+    ;
+    const harness =
+        \\int main(void) {
+        \\    nov_rt_heap.collect_every_allocation = 1;
+        \\    nov_array row = {0}, rows = {0}; CloneGraph result = {0};
+        \\    void **roots[] = {&row.object, &rows.object, &result.f0.object,
+        \\        &result.f1.object, &result.f2.object, &result.f3.f0.f0.object};
+        \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 6);
+        \\    row = nov_array_new(1, 1, &CLONE_INT);
+        \\    ((int64_t *)nov_array_data(row))[0] = 42;
+        \\    rows = nov_array_new(2, 2, &CLONE_ARRAY);
+        \\    ((nov_array *)nov_array_data(rows))[0] = row;
+        \\    ((nov_array *)nov_array_data(rows))[1] = row;
+        \\    result = nov_clonegraph((CloneGraph){.f0 = row, .f1 = row,
+        \\        .f2 = rows, .f3 = {.tag = 0, .f0 = {.f0 = rows}}});
+        \\    if (result.f0.object == row.object || result.f2.object == rows.object) return 1;
+        \\    if (result.f0.object != result.f1.object || result.f2.object != result.f3.f0.f0.object) return 2;
+        \\    nov_array *children = nov_array_data(result.f2);
+        \\    if (children[0].object != result.f0.object || children[1].object != result.f0.object) return 3;
+        \\    ((int64_t *)nov_array_data(result.f1))[0] = 99;
+        \\    if (((int64_t *)nov_array_data(children[1]))[0] != 99 || ((int64_t *)nov_array_data(row))[0] != 42) return 4;
+        \\    row = rows = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
+        \\    if (((int64_t *)nov_array_data(result.f0))[0] != 99 || nov_rt_heap.globals) return 5;
+        \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
+        \\    if (outstanding || nov_rt_heap.live_objects || nov_rt_heap.frames || nov_rt_heap.globals) return 6;
+        \\    nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+        \\
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ allocator_source, library, harness });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
 test "value_clone memo and backing OOM fail consistently at early and recursive allocations" {
     const library = try explicitCloneTestLibrary(test_gpa);
     defer test_gpa.free(library);
@@ -16605,8 +16654,8 @@ const else_loops =
     \\}
     \\let fallback_return: () -> int = loop false {} else {return 14}
     \\let choose: (take: bool) -> []int = {
-    \\    let mut a: []int = [3, 4]
-    \\    let mut result = loop take {break a} else {a}
+    \\    let mut a: []mut int = [3, 4]
+    \\    let mut result = @clone(loop take {break a} else {a})
     \\    a[0] = 9
     \\    a += [5]
     \\    result[-1] = 8
@@ -16836,7 +16885,7 @@ test "continuation and value loop lowering and emission survive every allocation
 const unconditional_loops =
     \\let build: (early: bool) -> str = {
     \\    let mut text = ""
-    \\    let mut values: []int = []
+    \\    let mut values: []mut int = []
     \\    let mut n: int = 0
     \\    loop {
     \\        let fresh = "a" + "b"
@@ -18770,22 +18819,24 @@ const managed_array_program =
     \\let records:()->[]Outer=[make("a"),make("b")]
     \\let copy:(a:[]Outer)->[]Outer=a
     \\let identity:(a:[]str)->[]str=a
-    \\let append:()->[]Outer={let mut a=records()
+    \\let append:()->[]Outer={let mut a=@clone(records())
     \\a += [make("c")]
     \\a += []
     \\a}
     \\let terminal:()->[]str=["root"+"!",{return []},"BAD"+"!"]
     \\let main:()={
-    \\let mut a=identity(strings())
-    \\let b=a
+    \\let mut a=@clone(identity(strings()))
+    \\let b=@clone(a)
     \\a[0]="changed"+"!"
     \\a += ["tail"+"!"]
     \\@println(b[0],a[0],a[-1],@len(a),"hé\0😀" in b,"hé"+"\0😀" in b,"hé" in b,"" in b,"missing" in b,"" in [])
+    \\let target:[]mut str=a
     \\a[0]={a=["discard"+"!"]
     \\"snapshot"+"!"}
-    \\@println(a[0],a[-1],@len(a),b[-1])
-    \\let mut r=copy(append())
-    \\let original=r
+    \\@println(a[0],@len(a),target[0],target[-1],@len(target),b[-1])
+    \\a=target
+    \\let mut r=@clone(copy(append()))
+    \\let original=@clone(r)
     \\let mut value=r[0]
     \\value.inner.s="value"+"!"
     \\value.inner.n=9
@@ -18794,9 +18845,11 @@ const managed_array_program =
     \\let mut first=r[0]
     \\first.inner.s="first"+"!"
     \\@println(original[0].inner.s,original[-1].inner.s,r[-1].inner.s,r[0].inner.s,first.inner.s,r[-1].inner.n,r[-1].k==Kind.second)
+    \\let recordTarget:[]mut Outer=r
     \\r[0]={r=[make("discard")]
     \\make("stored")}
-    \\@println(r[0].inner.s,r[-1].inner.s,@len(r),original[0].other)
+    \\@println(r[0].inner.s,@len(r),recordTarget[0].inner.s,recordTarget[-1].inner.s,@len(recordTarget),original[0].other)
+    \\r=recordTarget
     \\let option:O(Outer)=.some[r[0]]
     \\let result:R(Outer,Outer)=.ok[original[0]]
     \\@println(match option{.some[v] => v.inner.s
@@ -18808,7 +18861,7 @@ const managed_array_program =
     \\@println(@len(empty),@len(empty2),@len(again),@len(terminal()))
     \\}
 ;
-const managed_array_output = "hé\x00😀 changed! tail! 5 true true false true false false\nsnapshot! tail! 5 static\na! c! value! a! first! 9 true\nstored! value! 3 other!\nstored! a!\n0 0 0 0\n";
+const managed_array_output = "hé\x00😀 changed! tail! 5 true true false true false false\ndiscard! 1 snapshot! tail! 5 static\na! c! value! a! first! 9 true\ndiscard! 1 stored! value! 3 other!\nstored! a!\n0 0 0 0\n";
 
 test "managed arrays copy nested record values and share immutable bytes under forced GC" {
     const c = try arrayTestProgram(managed_array_program);
