@@ -297,9 +297,12 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     const string_slice_tests = b.step("test-cli-string-slices", "Run immutable scalar string slicing CLI tests");
     addStringSliceCliTests(b, exe, string_slice_tests);
     test_step.dependOn(string_slice_tests);
-    const array_slice_tests = b.step("test-cli-array-slices", "Run independent copying array slice CLI tests");
+    const array_slice_tests = b.step("test-cli-array-slices", "Run borrowed array slice and explicit clone CLI tests");
     addArraySliceCliTests(b, exe, array_slice_tests);
     test_step.dependOn(array_slice_tests);
+    const array_view_tests = b.step("test-cli-array-views", "Run readonly borrowed array view CLI tests");
+    addArrayViewCliTests(b, exe, array_view_tests);
+    test_step.dependOn(array_view_tests);
     const str_tests = b.step("test-cli-str", "Run renamed str type CLI tests");
     addStrCliTests(b, exe, str_tests);
     test_step.dependOn(str_tests);
@@ -2885,6 +2888,47 @@ fn addStringByteCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
     }
 }
 
+fn addArrayViewCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    addArrayValueHelperCliTests(b, exe, test_step, "array-views.nov", @embedFile("tests/array-views.nov"), "View: [2, 3]\nClone: [9, 3]\nSource: [1, 2, 3, 4]\n", "PASS readonly_inputs_and_collection_helpers\nPASS subviews_and_rebinding_keep_original_owner\nPASS clones_detach_nested_arrays_and_keep_internal_aliases\nPASS mutable_binding_cfg_and_last_use\nPASS queries_callbacks_and_formatting\nPASS repeated_helpers_keep_private_builders_disjoint\nPASS clone_is_disjoint_from_captured_source\n7 passed; 0 failed; 7 total\n");
+    const fixtures = b.addWriteFiles();
+    for ([_][]const u8{
+        "let main:()={let mut a=[1,2]\nlet v=a[..]\na[0]=9\n@print(v)}",
+        "let main:()={let a:[]mut int=[1,2]\nlet alias:[]mut int=a\nlet v=a[..]\nalias += [3]\n@print(v)}",
+        "let main:()={let mut a=[1,2]\nlet v=a[0..0]\n@clear(a)\n@print(@len(v))}",
+        "let main:()={let mut a=[1,2]\nlet v=a[..]\nlet p=&a[0]\np.*=9\n@print(v)}",
+        "let consume:(v:&[int],n:int)->int=v[0]+n\nlet main:()={let mut a=[1,2]\n@print(consume(a[..],{a[0]=9\n0}))}",
+        "let consume:(v:&[int],a:[]mut int)->int={a[0]=9\nv[0]}\nlet main:()={let a:[]mut int=[1]\n@print(consume(a[..],a))}",
+        "let walk:(v:&[int],f:()->void)->int={f()\nv[0]}\nlet main:()={let mut a=[1]\n@print(walk(a[..],(){a += [2]}))}",
+        "let main:()={let mut v=[1,2][..]\nv[0]=3}",
+        "let main:()={let mut v=[1,2][..]\n@clear(v)}",
+        "let main:()={let mut v=[1,2][..]\nv += [3]}",
+        "let cut:(a:[]int)->&[int]=a[..]",
+        "let cut:(a:[]`T)->`U=a[..]\nlet main:()={let v=cut([1])\n}",
+        "let main:()={let v=[1][..]\nlet f=(){@print(v)}\nf()}",
+        "let main:()={let v=[1][..]\nlet a=[v]\n}",
+        "let R=struct{v:&[int],}\nlet main:()={}",
+        "let U=union{v:&[int],}\nlet main:()={}",
+        "let a=[1]\nlet v=a[..]\nlet main:()={}",
+        "let main:()={let v=[1][..]\nlet p=&v\n}",
+        "@[extern]\nlet f:(v:&[int])\nlet main:()={}",
+        "@[export]\nlet f:(v:&[int])={}\nlet main:()={}",
+        "let main:()={let f:([]int)->uint=(v:&[int])->uint{@len(v)}\n}",
+        "let main:()={let a:[][]mut int=[[1]]\nlet v:&[[]int]=a\n}",
+    }, 0..) |source, index| {
+        const path = b.fmt("invalid-array-view-{d}.nov", .{index});
+        _ = fixtures.add(path, source);
+        for ([_]bool{ false, true }) |emit| {
+            const reject = b.addRunArtifact(exe);
+            reject.setCwd(fixtures.getDirectory());
+            reject.addArgs(if (emit) &.{ "emit-c", path } else &.{ "check", "--semantic", path });
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch("error:");
+            test_step.dependOn(&reject.step);
+        }
+    }
+}
+
 fn addArraySliceCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
     addArrayValueHelperCliTests(b, exe, test_step, "array-slices.nov", @embedFile("tests/array-slices.nov"), "Tail: [2, 3]\nInclusive: [1, 2]\n", "PASS omitted_negative_inclusive_and_empty_bounds\nPASS recursive_storage_is_independent\nPASS exact_types_generic_callbacks_and_storable_elements\nPASS base_precedes_bounds_and_queries_have_no_effects\nPASS known_data_and_slice_based_reduce\n5 passed; 0 failed; 5 total\n");
     const fixtures = b.addWriteFiles();
@@ -4850,9 +4894,9 @@ fn addArrayHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\let identity: (value: `T) -> `T = value
         \\let verify: () = {
         \\    let items: []int = [1, 2, 3]
-        \\    let callable: ([]int, (int) -> int) -> []int = array.map
-        \\    let select: ([]int, (int) -> bool) -> []int = direct.filter
-        \\    let reduce: ([]int, int, (int, int) -> int) -> int = api.fold
+        \\    let callable: (&[int], (int) -> int) -> []int = array.map
+        \\    let select: (&[int], (int) -> bool) -> []int = direct.filter
+        \\    let reduce: (&[int], int, (int, int) -> int) -> int = api.fold
         \\    let mapped = map(items, identity)
         \\    let copied = callable(mapped, identity)
         \\    let keep = (value: int) -> bool { value > 1 }
@@ -4865,7 +4909,7 @@ fn addArrayHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\    @assert(api.array.map(["public"], identity)[0] == "public")
         \\    let mut events: int = 0
         \\    let mut source: []mut int = [1, 2]
-        \\    let getFilter = () -> ([]int, (int) -> bool) -> []int {
+        \\    let getFilter = () -> (&[int], (int) -> bool) -> []int {
         \\        events = events * 10 + 1
         \\        array.filter
         \\    }
@@ -5558,9 +5602,9 @@ fn addCollectionHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
         \\let alternate = @import("lib/./array.nov")
         \\let verify: () = {
         \\    let join: ([]str, str) -> str = strings.join
-        \\    let take: ([]int, uint) -> []int = arrays.take
-        \\    let drop: ([]int, uint) -> []int = alternate.drop
-        \\    let findLast: ([]int, (int) -> bool) -> std.Option(int) = arrays.findLast
+        \\    let take: (&[int], uint) -> []int = arrays.take
+        \\    let drop: (&[int], uint) -> []int = alternate.drop
+        \\    let findLast: (&[int], (int) -> bool) -> std.Option(int) = arrays.findLast
         \\    @assert(join(["é", "😀"], "\0") == "é\0😀")
         \\    @assert(take([1, 2, 3], 2)[-1] == 2)
         \\    @assert(drop([1, 2, 3], 2)[0] == 3)
@@ -5952,7 +5996,7 @@ fn addArrayPredicateQueryCliTests(b: *std.Build, exe: *std.Build.Step.Compile, t
         \\let query = api.{0s}
         \\let predicate: (value: `T) -> bool = value > 2
         \\let verify: () = {{
-        \\    let concrete: ([]int, (int) -> bool) -> {1s} = query
+        \\    let concrete: (&[int], (int) -> bool) -> {1s} = query
         \\    @assert(concrete([1, 4, 5], predicate){2s} == 2)
         \\    @assert(query([1, 4, 5], (value) {{ value > 2 }}){2s} == 2)
         \\    @assert(direct.{0s}([1, 4, 5], (value) {{ value > 2 }}){2s} == 2)
@@ -6054,7 +6098,7 @@ fn addArrayReduceCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\let api = @import("api.nov")
         \\let combine: (a: `T, b: `T) -> `T = a - b
         \\let verify: () = {
-        \\    let concrete: ([]int, (int, int) -> int) -> std.Option(int) = api.reduce
+        \\    let concrete: (&[int], (int, int) -> int) -> std.Option(int) = api.reduce
         \\    @assert(concrete([9, 2], combine).unwrapOr(0) == 7)
         \\    @assert(direct.reduce([9, 2], (a, b) { a - b }).unwrapOr(0) == 7)
         \\    @assert(alternate.reduce([9, 2], combine).unwrapOr(0) == 7)
@@ -6148,7 +6192,7 @@ fn addArraySortCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: 
         \\let sort = api.sort
         \\let less: (a: `T, b: `T) -> bool = a < b
         \\let verify: () = {
-        \\    let concrete: ([]int, (int, int) -> bool) -> []int = sort
+        \\    let concrete: (&[int], (int, int) -> bool) -> []int = sort
         \\    let items: []int = [3, 1, 2]
         \\    @assert(concrete(items, less)[0] == 1)
         \\    @assert(sort(items, less)[1] == 2)
@@ -6305,8 +6349,8 @@ fn addArraySearchCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\let verify: () = {
         \\    let items: []int = [1, 2, 3]
         \\    let predicate = (value: int) -> bool { value > 1 }
-        \\    let search: ([]int, (int) -> bool) -> option.Option(int) = find
-        \\    let locate: ([]int, (int) -> bool) -> alternate.Option(uint) = api.findIndex
+        \\    let search: (&[int], (int) -> bool) -> option.Option(int) = find
+        \\    let locate: (&[int], (int) -> bool) -> alternate.Option(uint) = api.findIndex
         \\    let found: standard.Option(int) = search(items, predicate)
         \\    let index: standard.Option(uint) = locate(items, predicate)
         \\    @assert(found.unwrapOr(0) == 2 and index.unwrapOr(99) == 1)
@@ -6314,7 +6358,7 @@ fn addArraySearchCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
         \\    @assert(direct.find(items, predicate).unwrapOr(0) == 2)
         \\    @assert(direct.findIndex(items, predicate).unwrapOr(99) == 1)
         \\    let mut sum: int = 0
-        \\    let visit: ([]int, (int) -> void) -> void = api.each
+        \\    let visit: (&[int], (int) -> void) -> void = api.each
         \\    visit(items, (value: int) -> void { sum += value })
         \\    @assert(sum == 6)
         \\}

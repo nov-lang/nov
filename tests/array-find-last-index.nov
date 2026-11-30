@@ -115,7 +115,7 @@ let eager_snapshots_aliases_inference_and_pure_queries: () = {
     @assert(query.isNone() and effects == 0 and source == [1, 2, 3])
     @assert(findLastIndex(items(), callback()).unwrapOr(99) == 1)
     @assert(effects == 4 and @len(source) == 0)
-    let concrete: ([]u8, (u8) -> bool) -> std.Option(uint) = findLastIndex
+    let concrete: (&[u8], (u8) -> bool) -> std.Option(uint) = findLastIndex
     @assert(concrete([1, 2], yes).unwrapOr(99) == 1)
     let mut constructed = 0
     let empty = () -> []int {

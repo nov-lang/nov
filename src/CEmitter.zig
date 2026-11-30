@@ -17,6 +17,7 @@ const Ir = @import("Ir.zig");
 const Module = @import("Module.zig");
 const Lowering = @import("Lowering.zig");
 const GcRuntime = @import("GcRuntime.zig");
+const array_view_source = @embedFile("runtime/array_view.h");
 const Formatter = @import("Formatter.zig");
 const Diagnostics = @import("Diagnostics.zig");
 const Compilation = @import("Compilation.zig");
@@ -209,7 +210,7 @@ fn analyze(allocator: std.mem.Allocator, ir: *const Ir, origins: []?Origin, diag
             .record => |record| for (record.fields) |field| {
                 reachable.mark(field.ty, .{ .function = origin.function, .span = field.span });
             },
-            .range => |element| reachable.mark(element, origin),
+            .range, .array_view => |element| reachable.mark(element, origin),
             .array => |array| reachable.mark(array.child, origin),
             .integer => |integer| switch (integer.bits) {
                 8, 16, 32, 64 => {},
@@ -240,6 +241,14 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
             break;
         }
     }
+    var array_views = false;
+    for (origins, ir.types.items) |origin, ty| {
+        if (origin != null and ty == .array_view) {
+            array_views = true;
+            try w.writeAll("#define NOV_ARRAY_VIEW_DEFINED\ntypedef struct { void *object; uintptr_t start, len; } nov_array_view;\n");
+            break;
+        }
+    }
     try writeRuntime(ir, w);
     try writeFloatRuntime(allocator, ir, origins, w);
     try writeRuneRuntime(ir, w);
@@ -250,6 +259,7 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
         try w.writeAll("static nov_gc_heap nov_rt_heap = { .next_collection = 65536 };\n");
         try w.writeAll(@embedFile("runtime/shared_array.h"));
         try w.writeAll(@embedFile("runtime/array.h"));
+        if (array_views) try w.writeAll(array_view_source);
         if (usesStringConcat(ir)) try w.writeAll(@embedFile("runtime/string.h"));
         if (usesStringByteCopies(ir)) try w.writeAll(@embedFile("runtime/string_bytes.h"));
         try writeStringConversions(ir, w);
@@ -277,7 +287,7 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
     @memset(declared, false);
     const root_counts = try allocator.alloc(usize, ir.types.items.len);
     defer allocator.free(root_counts);
-    for (ir.types.items, root_counts) |ty, *count| count.* = @intFromBool(ty == .string or ty == .array or (ty == .function and usesClosures(ir)));
+    for (ir.types.items, root_counts) |ty, *count| count.* = @intFromBool(ty == .string or ty == .array or ty == .array_view or (ty == .function and usesClosures(ir)));
     const closures = usesClosures(ir);
     if (closures) {
         for (origins, ir.types.items, 0..) |origin, ty, i| {
@@ -1228,7 +1238,7 @@ fn usesClosures(ir: *const Ir) bool {
 fn managedType(ir: *const Ir, ty: Ir.Type) bool {
     // The caller roots the owner for the entire call, never the borrowed pointer.
     if (ty == .reference) return false;
-    return Ir.isManaged(ty) or (ty == .function and usesClosures(ir));
+    return ty == .array_view or Ir.isManaged(ty) or (ty == .function and usesClosures(ir));
 }
 
 fn needsRootFrame(ir: *const Ir, function: Ir.Function) bool {
@@ -1306,6 +1316,7 @@ fn writeIterationCount(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, value: I
     const id = @backingInt(value);
     switch (ir.getType(body.instructions[id].ty).?) {
         .array => try w.print("(nov_iteration_count){{(uint64_t)nov_array_len(v{d}), false}}", .{id}),
+        .array_view => try w.print("(nov_iteration_count){{(uint64_t)nov_array_view_len(v{d}), false}}", .{id}),
         .string => try w.print("(nov_iteration_count){{(uint64_t)nov_string_scalar_len(v{d}), false}}", .{id}),
         // Cast before subtraction: unsigned modular subtraction gives the exact
         // ordered distance even across signed zero and at both signed extremes.
@@ -2014,6 +2025,7 @@ fn writeType(ir: *const Ir, w: *std.Io.Writer, id: Ir.TypeId) WriteError!void {
         .function => try w.print("nov_fn_{d}", .{@backingInt(id)}),
         .range => try w.print("nov_range_{d}", .{@backingInt(id)}),
         .array => try w.writeAll("nov_array"),
+        .array_view => try w.writeAll("nov_array_view"),
         .string => try w.writeAll("nov_string"),
         .record => try w.print("nov_record_{d}", .{@backingInt(id)}),
     }
@@ -2480,7 +2492,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             value_used[@backingInt(r.end)] = true;
         },
         .range_start, .range_end, .range_inclusive, .array_clone, .array_readonly, .value_clone, .array_len, .iteration_len, .to_string, .string_to_bytes, .bytes_to_string => |value| value_used[@backingInt(value)] = true,
-        inline .string_slice, .array_slice => |r| {
+        inline .string_slice, .array_slice, .array_view_slice => |r| {
             value_used[@backingInt(r.base)] = true;
             if (r.start) |value| value_used[@backingInt(value)] = true;
             if (r.end) |value| value_used[@backingInt(value)] = true;
@@ -2592,6 +2604,16 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
     };
 
     const managed = needsRootFrame(ir, function);
+    var array_views = false;
+    for (signature.params) |param| if (ir.getType(param).? == .array_view) {
+        array_views = true;
+    };
+    for (body.instructions) |instruction| if (ir.getType(instruction.ty).? == .array_view) {
+        array_views = true;
+    };
+    // Like the shared-array helpers below, the opt-in view runtime can provide
+    // entry points that this particular program does not call.
+    if (array_views) try w.writeAll("    (void)nov_array_view_of; (void)nov_array_view_len; (void)nov_array_view_slice; (void)nov_array_view_at; (void)nov_array_view_materialize;\n");
     if (usesClosures(ir)) try w.writeAll("    (void)nov_env_element;\n");
     // Reference-only clear needs runtime helpers but no callee-owned GC roots.
     // Library hosts own shutdown; keep unused-function warnings portable.
@@ -2886,7 +2908,9 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
             }
             const value = instruction.op.value_clone;
             try w.print("    v{d} = ", .{i});
-            if (try ir.needsArrayCopy(instruction.ty))
+            if (ir.getType(body.instructions[@backingInt(value)].ty).? == .array_view) {
+                try w.print("nov_array_view_materialize(v{d}, &nov_element_{d});\n    v{d} = nov_value_clone_{d}(v{d})", .{ @backingInt(value), @backingInt(ty.array.child), i, @backingInt(instruction.ty), i });
+            } else if (try ir.needsArrayCopy(instruction.ty))
                 try w.print("nov_value_clone_{d}(v{d})", .{ @backingInt(instruction.ty), @backingInt(value) })
             else
                 try w.print("v{d}", .{@backingInt(value)});
@@ -2964,7 +2988,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 try writeType(ir, w, instruction.ty);
                 try w.print(" v{d};\n", .{i});
             }
-            try writeExtremum(ir, root_counts, w, instruction, i);
+            try writeExtremum(ir, root_counts, w, body, instruction, i);
             if (!value_used[i]) try w.print("    (void)v{d};\n", .{i});
             continue;
         }
@@ -2992,7 +3016,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                     switch (ir.getType(source_ty).?) {
                         .string => try w.print("v{d}", .{@backingInt(value)}),
                         .boolean => try w.print("(v{d} ? (nov_string){{NULL, (const unsigned char *)\"true\", 4}} : (nov_string){{NULL, (const unsigned char *)\"false\", 5}})", .{@backingInt(value)}),
-                        .integer, .float, .rune, .array, .record, .enumeration, .range => try w.print("nov_to_string_{d}(v{d})", .{ @backingInt(source_ty), @backingInt(value) }),
+                        .integer, .float, .rune, .array, .array_view, .record, .enumeration, .range => try w.print("nov_to_string_{d}(v{d})", .{ @backingInt(source_ty), @backingInt(value) }),
                         else => unreachable,
                     }
                 },
@@ -3004,15 +3028,34 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                     try w.print(", {s}, {s})", .{ if (r.end != null) "true" else "false", if (r.inclusive) "true" else "false" });
                 },
                 .binary => |b| try w.print("nov_string_concat(v{d}, v{d})", .{ @backingInt(b.lhs), @backingInt(b.rhs) }),
-                .array_index => |r| {
-                    try w.writeAll("((nov_string *)");
-                    try w.print("nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
-                },
+                .array_index => |r| try writeArrayIndex(ir, w, body, instruction.ty, r.array, r.index),
                 .call => |call| try writeCall(ir, w, body, call),
                 else => unreachable,
             }
             try w.writeAll(";\n");
             if (!value_used[i] or instruction.op == .local_slot) try w.print("    (void)v{d};\n", .{i});
+            continue;
+        }
+        if (ty == .array_view) {
+            try w.print("    v{d} = ", .{i});
+            switch (instruction.op) {
+                .parameter => |p| try w.print("p{d}", .{p}),
+                .local_slot, .local_load => |v| try w.print("v{d}", .{@backingInt(v)}),
+                .array_view_slice => |r| {
+                    const base_is_array = ir.getType(body.instructions[@backingInt(r.base)].ty).? == .array;
+                    try w.writeAll("nov_array_view_slice(");
+                    if (base_is_array) try w.writeAll("nov_array_view_of(");
+                    try w.print("v{d}", .{@backingInt(r.base)});
+                    if (base_is_array) try w.writeByte(')');
+                    try w.writeAll(", ");
+                    if (r.start) |v| try w.print("v{d}", .{@backingInt(v)}) else try w.writeAll("0");
+                    try w.writeAll(", ");
+                    if (r.end) |v| try w.print("v{d}", .{@backingInt(v)}) else try w.writeAll("0");
+                    try w.print(", {s}, {s})", .{ if (r.end != null) "true" else "false", if (r.inclusive) "true" else "false" });
+                },
+                else => unreachable,
+            }
+            try w.print(";\n    (void)v{d};\n", .{i});
             continue;
         }
         if (ty == .array) {
@@ -3067,9 +3110,9 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 try w.writeByte(')');
             },
             .iteration_len => |value| {
-                const array = ir.getType(body.instructions[@backingInt(value)].ty).? == .array;
-                if (array)
-                    try w.print("(nov_array_len(v{d}) > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t)nov_array_len(v{d}))", .{ @backingInt(value), @backingInt(value) })
+                const base_ty = ir.getType(body.instructions[@backingInt(value)].ty).?;
+                if (base_ty == .array or base_ty == .array_view)
+                    try w.print("({s}(v{d}) > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t){s}(v{d}))", .{ if (base_ty == .array) "nov_array_len" else "nov_array_view_len", @backingInt(value), if (base_ty == .array) "nov_array_len" else "nov_array_view_len", @backingInt(value) })
                 else
                     try w.print("(v{d}.len > INTPTR_MAX ? (nov_rt_panic(\"iterable too long\"), (intptr_t)0) : (intptr_t)v{d}.len)", .{ @backingInt(value), @backingInt(value) });
             },
@@ -3083,6 +3126,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                         try w.writeByte(')');
                     },
                     .array => try w.print("nov_array_len(v{d})", .{@backingInt(value)}),
+                    .array_view => try w.print("nov_array_view_len(v{d})", .{@backingInt(value)}),
                     else => unreachable,
                 }
             },
@@ -3090,13 +3134,11 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 if (ir.getType(body.instructions[@backingInt(r.array)].ty).? == .string) {
                     try w.print("nov_string_rune_at(v{d}, v{d})", .{ @backingInt(r.array), @backingInt(r.index) });
                 } else {
-                    try w.writeAll("((");
-                    try writeType(ir, w, instruction.ty);
-                    try w.print(" *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) });
+                    try writeArrayIndex(ir, w, body, instruction.ty, r.array, r.index);
                 }
             },
             .array_contains => |r| try w.print("nov_array_contains_{d}(v{d}, v{d})", .{ @backingInt(body.instructions[@backingInt(r.value)].ty), @backingInt(r.value), @backingInt(r.array) }),
-            .array_literal, .array_clone, .value_clone, .array_slice, .array_set, .array_append, .array_extend, .array_clear, .to_string, .string_to_bytes, .bytes_to_string, .field_store => unreachable,
+            .array_literal, .array_clone, .value_clone, .array_slice, .array_view_slice, .array_set, .array_append, .array_extend, .array_clear, .to_string, .string_to_bytes, .bytes_to_string, .field_store => unreachable,
             .constant => |id| try writeConstant(w, ir.constants.items[@backingInt(id)], ty),
             .parameter => |index| try w.print("p{d}", .{index}),
             .local_slot, .local_load, .array_readonly => |value| try w.print("v{d}", .{@backingInt(value)}),
@@ -3334,7 +3376,7 @@ fn writePayloadChecks(allocator: std.mem.Allocator, ir: *const Ir, copy_types: [
     }
 }
 
-fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instruction: Ir.Instruction, index: usize) WriteError!void {
+fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, body: Ir.Body, instruction: Ir.Instruction, index: usize) WriteError!void {
     const op = instruction.op.extremum;
     const rooted = counts[@backingInt(instruction.ty)] != 0;
 
@@ -3351,11 +3393,13 @@ fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instru
     }
     if (op.array) {
         const array = @backingInt(op.args[0]);
-        try w.print("    if (!nov_array_len(v{d})) nov_rt_panic(\"@{s} requires a nonempty array\");\n    nov_ext_0 = ((", .{ array, if (op.maximum) "max" else "min" });
-        try writeType(ir, w, instruction.ty);
-        try w.print(" *)nov_array_data(v{d}))[0];\n    for (uintptr_t nov_ext_i = 1; nov_ext_i < nov_array_len(v{d}); ++nov_ext_i) {{\n    nov_ext_1 = ((", .{ array, array });
-        try writeType(ir, w, instruction.ty);
-        try w.print(" *)nov_array_data(v{d}))[nov_ext_i];\n", .{array});
+        const view = ir.getType(body.instructions[array].ty).? == .array_view;
+        const length = if (view) "nov_array_view_len" else "nov_array_len";
+        try w.print("    if (!{s}(v{d})) nov_rt_panic(\"@{s} requires a nonempty array\");\n    nov_ext_0 = ", .{ length, array, if (op.maximum) "max" else "min" });
+        try writeExtremumElement(ir, w, instruction.ty, array, view, "0");
+        try w.print(";\n    for (uintptr_t nov_ext_i = 1; nov_ext_i < {s}(v{d}); ++nov_ext_i) {{\n    nov_ext_1 = ", .{ length, array });
+        try writeExtremumElement(ir, w, instruction.ty, array, view, "nov_ext_i");
+        try w.writeAll(";\n");
         try writeExtremumStep(ir, w, instruction);
         try w.writeAll("    }\n");
     } else {
@@ -3370,6 +3414,15 @@ fn writeExtremum(ir: *const Ir, counts: []const usize, w: *std.Io.Writer, instru
     try w.writeAll(";\n    (void)nov_ext_1; (void)nov_ext_2; (void)nov_ext_3;\n");
     if (rooted) try w.writeAll("    nov_gc_pop(&nov_rt_heap, &nov_ext_frame);\n");
     try w.writeAll("    }\n");
+}
+
+fn writeExtremumElement(ir: *const Ir, w: *std.Io.Writer, child: Ir.TypeId, array: usize, view: bool, index: []const u8) WriteError!void {
+    try w.writeAll("((const ");
+    try writeType(ir, w, child);
+    if (view)
+        try w.print(" *)nov_shared_array_data((nov_shared_array){{v{d}.object}}))[v{d}.start + {s}]", .{ array, array, index })
+    else
+        try w.print(" *)nov_array_data(v{d}))[{s}]", .{ array, index });
 }
 
 fn writeExtremumStep(ir: *const Ir, w: *std.Io.Writer, instruction: Ir.Instruction) WriteError!void {
@@ -3881,11 +3934,25 @@ const ArrayTransfers = struct {
     }
 };
 
+fn writeArrayIndex(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, element: Ir.TypeId, array: Ir.ValueId, index: Ir.ValueId) WriteError!void {
+    if (ir.getType(body.instructions[@backingInt(array)].ty).? == .array_view) {
+        try w.writeAll("*(const ");
+        try writeType(ir, w, element);
+        try w.print(" *)nov_array_view_at(v{d}, v{d}, sizeof(", .{ @backingInt(array), @backingInt(index) });
+        try writeType(ir, w, element);
+        try w.writeAll("))");
+    } else {
+        try w.writeAll("((");
+        try writeType(ir, w, element);
+        try w.print(" *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(array), @backingInt(array), @backingInt(index) });
+    }
+}
+
 fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: ArrayTransfers, instruction: Ir.Instruction, i: usize) WriteError!void {
     const element = ir.getType(instruction.ty).?.array.child;
     try w.print("    v{d} = ", .{i});
     switch (instruction.op) {
-        .array_index => |r| try w.print("((nov_array *)nov_array_data(v{d}))[nov_array_index(v{d}, v{d})]", .{ @backingInt(r.array), @backingInt(r.array), @backingInt(r.index) }),
+        .array_index => |r| try writeArrayIndex(ir, w, body, instruction.ty, r.array, r.index),
         .field_read, .union_payload => |read| try w.print("v{d}.f{d}", .{ @backingInt(read.base), read.index }),
         .borrow_read => |borrow| try writeBorrowRead(ir, w, body, borrow),
         .array_literal => |elements| {
@@ -3941,6 +4008,277 @@ fn writeArrayValue(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, transfers: A
         else => unreachable,
     }
     try w.writeAll(";\n");
+}
+
+fn emitArrayViewTest(allocator: std.mem.Allocator) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const unsigned = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const boolean = try ir.internType(.boolean);
+    const string = try ir.internType(.string);
+    const unit = try ir.internType(.void);
+    const row = try ir.internType(.{ .array = .{ .child = integer } });
+    const record = try ir.internType(.{ .record = .{ .identity = 0, .fields = &.{} } });
+    try ir.setRecordFields(record, &.{.{ .name = "row", .ty = row, .span = span }});
+    const range = try ir.internType(.{ .range = integer });
+    const callback = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
+    const elements = [_]Ir.TypeId{ integer, string, row, record, range, callback };
+    const id = struct {
+        fn v(i: u32) Ir.ValueId {
+            return @fromBackingInt(i);
+        }
+    }.v;
+    const hook_sig = try ir.internType(.{ .function = .{ .params = &.{record}, .result = string } });
+    const hook = try ir.addFunction("viewrecordformat", hook_sig, span);
+    try ir.setFunctionBody(hook, &.{
+        .{ .ty = record, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = row, .span = span, .op = .{ .field_read = .{ .base = id(0), .index = 0 } } },
+        .{ .ty = string, .span = span, .op = .{ .to_string = id(1) } },
+    }, id(2));
+    try ir.setTypeFormatting(record, "ViewRecord", hook);
+    for (elements, 0..) |element, kind| {
+        const view = try ir.internType(.{ .array_view = element });
+        const array = try ir.internType(.{ .array = .{ .child = element } });
+        const writable = try ir.internType(.{ .array = .{ .child = element, .mutable = true } });
+        const read_sig = try ir.internType(.{ .function = .{ .params = &.{ view, integer }, .result = element } });
+        const name = try std.fmt.allocPrint(allocator, "viewread{d}", .{kind});
+        defer allocator.free(name);
+        const read = try ir.addFunction(name, read_sig, span);
+        try ir.setFunctionBody(read, &.{
+            .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = integer, .span = span, .op = .{ .parameter = 1 } },
+            .{ .ty = element, .span = span, .op = .{ .array_index = .{ .array = id(0), .index = id(1) } } },
+        }, id(2));
+        for ([_]Ir.TypeId{ array, writable }, 0..) |result, capability| {
+            const sig = try ir.internType(.{ .function = .{ .params = &.{ array, integer, integer }, .result = result } });
+            const clone_name = try std.fmt.allocPrint(allocator, "viewclone{d}_{d}", .{ kind, capability });
+            defer allocator.free(clone_name);
+            const clone = try ir.addFunction(clone_name, sig, span);
+            try ir.setFunctionBody(clone, &.{
+                .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+                .{ .ty = integer, .span = span, .op = .{ .parameter = 1 } },
+                .{ .ty = integer, .span = span, .op = .{ .parameter = 2 } },
+                .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = id(0), .start = id(1), .end = id(2), .inclusive = true } } },
+                .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = id(3), .start = null, .end = null } } },
+                .{ .ty = view, .span = span, .op = .{ .local_slot = id(4) } },
+                .{ .ty = view, .span = span, .op = .{ .local_load = id(5) } },
+                .{ .ty = result, .span = span, .op = .{ .value_clone = id(6) } },
+            }, id(7));
+        }
+        if (kind == 5) continue;
+        const print_sig = try ir.internType(.{ .function = .{ .params = &.{view}, .result = unit } });
+        const print_name = try std.fmt.allocPrint(allocator, "viewprint{d}", .{kind});
+        defer allocator.free(print_name);
+        const print = try ir.addFunction(print_name, print_sig, span);
+        try ir.setFunctionBody(print, &.{
+            .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = unit, .span = span, .op = .{ .print = .{ .args = &.{id(0)}, .newline = true } } },
+        }, id(1));
+        const text_sig = try ir.internType(.{ .function = .{ .params = &.{view}, .result = string } });
+        const text_name = try std.fmt.allocPrint(allocator, "viewtext{d}", .{kind});
+        defer allocator.free(text_name);
+        const text = try ir.addFunction(text_name, text_sig, span);
+        try ir.setFunctionBody(text, &.{
+            .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = string, .span = span, .op = .{ .to_string = id(0) } },
+        }, id(1));
+    }
+    const view = try ir.internType(.{ .array_view = integer });
+    const sig = try ir.internType(.{ .function = .{ .params = &.{ view, row }, .result = unsigned } });
+    const query = try ir.addFunction("viewquery", sig, span);
+    try ir.setFunctionBody(query, &.{
+        .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = row, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = integer, .span = span, .op = .{ .iteration_len = id(0) } },
+        .{ .ty = boolean, .span = span, .op = .{ .iteration_equal_length = .{ .lhs = id(0), .rhs = id(1) } } },
+        .{ .ty = unit, .span = span, .op = .{ .assertion = .{ .condition = id(3), .message = null, .location = "view" } } },
+        .{ .ty = unsigned, .span = span, .op = .{ .array_len = id(0) } },
+    }, id(5));
+    const window_sig = try ir.internType(.{ .function = .{ .params = &.{ view, integer, integer, integer }, .result = integer } });
+    const window = try ir.addFunction("viewwindow", window_sig, span);
+    try ir.setFunctionBody(window, &.{
+        .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = integer, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = integer, .span = span, .op = .{ .parameter = 2 } },
+        .{ .ty = integer, .span = span, .op = .{ .parameter = 3 } },
+        .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = id(0), .start = id(1), .end = id(2), .inclusive = true } } },
+        .{ .ty = integer, .span = span, .op = .{ .array_index = .{ .array = id(4), .index = id(3) } } },
+    }, id(5));
+    const length_sig = try ir.internType(.{ .function = .{ .params = &.{view}, .result = integer } });
+    const length = try ir.addFunction("viewiterationlength", length_sig, span);
+    try ir.setFunctionBody(length, &.{
+        .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = integer, .span = span, .op = .{ .iteration_len = id(0) } },
+    }, id(1));
+    for ([_]Ir.TypeId{ view, range }, 0..) |other, kind| {
+        const equal_sig = try ir.internType(.{ .function = .{ .params = &.{ view, other }, .result = boolean } });
+        const name = try std.fmt.allocPrint(allocator, "viewequal{d}", .{kind});
+        defer allocator.free(name);
+        const equal = try ir.addFunction(name, equal_sig, span);
+        try ir.setFunctionBody(equal, &.{
+            .{ .ty = view, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = other, .span = span, .op = .{ .parameter = 1 } },
+            .{ .ty = boolean, .span = span, .op = .{ .iteration_equal_length = .{ .lhs = id(0), .rhs = id(1) } } },
+        }, id(2));
+    }
+    const rows = try ir.internType(.{ .array = .{ .child = row, .mutable = true } });
+    const rows_view = try ir.internType(.{ .array_view = row });
+    const detach_sig = try ir.internType(.{ .function = .{ .params = &.{rows_view}, .result = rows } });
+    const detach = try ir.addFunction("viewdetach", detach_sig, span);
+    try ir.setFunctionBody(detach, &.{
+        .{ .ty = rows_view, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = rows, .span = span, .op = .{ .value_clone = id(0) } },
+    }, id(1));
+    const library = try emit(allocator, &ir, null);
+    defer allocator.free(library);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    try out.writer.writeAll(library);
+    for (ir.functions.items) |function| {
+        try out.writer.print("#define {s} ", .{function.name});
+        try writeScopedFunctionName(&out.writer, function);
+        try out.writer.writeByte('\n');
+    }
+    for (elements, 0..) |element, kind| {
+        try out.writer.writeAll("typedef ");
+        try writeType(&ir, &out.writer, element);
+        try out.writer.print(" ViewElement{d};\n#define view_element{d} nov_element_{d}\n", .{ kind, kind, @backingInt(element) });
+    }
+    return out.toOwnedSlice();
+}
+
+fn testArrayViewEmission(allocator: std.mem.Allocator) !void {
+    const c = emitArrayViewTest(allocator) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
+    defer allocator.free(c);
+}
+
+test "array view source free reads roots subslices formatting clone topology O0 O3 UBSan" {
+    const library = try emitArrayViewTest(test_gpa);
+    defer test_gpa.free(library);
+    const harness =
+        \\#include <assert.h>
+        \\int main(void) {
+        \\ nov_array row={0}, rows={0}, clone={0}, records={0}, strings={0}, ranges={0}, functions={0};
+        \\ nov_array_view view={0}; nov_string text={0};
+        \\ void **roots[]={&row.object,&rows.object,&clone.object,&records.object,&strings.object,&ranges.object,&functions.object,&view.object,&text.owner};
+        \\ nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,9);
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ row=nov_array_new(2,2,&view_element0); ((ViewElement0*)nov_array_data(row))[0]=17; ((ViewElement0*)nov_array_data(row))[1]=29;
+        \\ view=nov_array_view_of(row); fail_allocations=1;
+        \\ assert(viewquery(view,row)==2 && viewread0(view,-1)==29); viewprint0(view);
+        \\ assert(viewwindow(view,0,-1,-1)==29 && viewwindow(view,-1,-1,0)==29);
+        \\ assert(viewiterationlength(view)==2 && viewequal0(view,view));
+        \\ assert(!viewequal0(view,(nov_array_view){row.object,1,1}));
+        \\ assert(viewequal1(view,(ViewElement4){-1,1,false}));
+        \\ assert(!viewequal1(view,(ViewElement4){-1,1,true}));
+        \\ assert(!viewequal1(view,(ViewElement4){INTPTR_MIN,INTPTR_MAX,true}));
+        \\ fail_allocations=0;
+        \\ rows=nov_array_new(3,3,&view_element2); for(uintptr_t i=0;i<3;++i)((nov_array*)nov_array_data(rows))[i]=row;
+        \\ clone=viewclone2_1(rows,1,-1);
+        \\ assert(nov_array_len(clone)==2 && clone.object!=rows.object);
+        \\ nov_array first=((nov_array*)nov_array_data(clone))[0], second=((nov_array*)nov_array_data(clone))[1];
+        \\ assert(first.object==second.object && first.object!=row.object);
+        \\ ((ViewElement0*)nov_array_data(first))[0]=99; assert(((ViewElement0*)nov_array_data(row))[0]==17);
+        \\ view=nov_array_view_slice(nov_array_view_of(rows),1,-1,true,true); rows.object=NULL; row.object=NULL;
+        \\ nov_gc_collect(&nov_rt_heap);
+        \\ fail_allocations=1; assert(nov_array_len(viewread2(view,0))==2); viewprint2(view); fail_allocations=0;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);
+        \\ text=viewtext2(view); assert(text.len==20 && !memcmp(text.data,"[[17, 29], [17, 29]]",20));
+        \\ nov_gc_push(&nov_rt_heap,&frame,roots,9);
+        \\ clone.object=NULL; records.object=NULL; strings.object=NULL; ranges.object=NULL; functions.object=NULL;
+        \\ row=viewread2(view,0);
+        \\ nov_gc_pop(&nov_rt_heap,&frame);
+        \\ clone=viewdetach(view);
+        \\ nov_gc_push(&nov_rt_heap,&frame,roots,9);
+        \\ text.owner=NULL;
+        \\ assert(nov_array_len(clone)==2 && clone.object!=view.object);
+        \\ assert(((nov_array*)nov_array_data(clone))[0].object==((nov_array*)nov_array_data(clone))[1].object);
+        \\ assert(((nov_array*)nov_array_data(clone))[0].object!=row.object);
+        \\ records=nov_array_new(1,1,&view_element3); ((ViewElement3*)nov_array_data(records))[0].f0=row;
+        \\ assert(viewread3(nov_array_view_of(records),0).f0.object==row.object);
+        \\ clone=viewclone3_0(records,0,0); assert(((ViewElement3*)nov_array_data(clone))[0].f0.object!=row.object);
+        \\ viewprint3(nov_array_view_of(records)); text=viewtext3(nov_array_view_of(records));
+        \\ assert(text.len==10 && !memcmp(text.data,"[[17, 29]]",10));
+        \\ strings=nov_array_new(1,1,&view_element1); ((nov_string*)nov_array_data(strings))[0]=nov_string_concat((nov_string){NULL,(const unsigned char*)"a",1},(nov_string){NULL,(const unsigned char*)"b",1});
+        \\ text=viewtext1(nov_array_view_of(strings)); assert(text.len==4 && !memcmp(text.data,"[ab]",4));
+        \\ ranges=nov_array_new(1,1,&view_element4); ((ViewElement4*)nov_array_data(ranges))[0]=(ViewElement4){1,3,true};
+        \\ functions=nov_array_new(1,1,&view_element5);
+        \\ fail_allocations=1;
+        \\ assert(viewread1(nov_array_view_of(strings),0).len==2);
+        \\ assert(viewread4(nov_array_view_of(ranges),0).end==3);
+        \\ assert(viewread5(nov_array_view_of(functions),0)==NULL);
+        \\ fail_allocations=0; nov_gc_pop(&nov_rt_heap,&frame); nov_gc_collect(&nov_rt_heap);
+        \\ assert(!nov_rt_heap.live_objects && !nov_rt_heap.globals); nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ approved_helper_allocator, library, harness });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "[17, 29]\n[[17, 29], [17, 29]]\n[[17, 29]]\n", "", mode);
+}
+
+test "array view source free emitted slice index and iteration bounds O0 O3 UBSan" {
+    const library = try emitArrayViewTest(test_gpa);
+    defer test_gpa.free(library);
+    const cases = [_]struct { operation: []const u8, message: []const u8 }{
+        .{ .operation = "(void)viewwindow(view,0,-1,INTPTR_MIN);", .message = "array index out of bounds" },
+        .{ .operation = "(void)viewwindow(view,0,-1,2);", .message = "array index out of bounds" },
+        .{ .operation = "(void)viewwindow(view,INTPTR_MIN,-1,0);", .message = "array slice out of bounds" },
+        .{ .operation = "(void)viewwindow(view,0,2,0);", .message = "array slice out of bounds" },
+        .{ .operation = "(void)viewwindow(view,2,0,0);", .message = "array slice out of bounds" },
+        .{ .operation = "view.len=(uintptr_t)INTPTR_MAX+1;(void)viewiterationlength(view);", .message = "iterable too long" },
+    };
+    for (cases) |case| {
+        const harness = try std.mem.concat(test_gpa, u8, &.{
+            "int main(void){nov_array a=nov_array_new(2,2,&view_element0);nov_array_view view=nov_array_view_of(a);",
+            case.operation,
+            "return 99;}\n",
+        });
+        defer test_gpa.free(harness);
+        const c = try std.mem.concat(test_gpa, u8, &.{ library, harness });
+        defer test_gpa.free(c);
+        const diagnostic = try std.fmt.allocPrint(test_gpa, "panic: {s}\n", .{case.message});
+        defer test_gpa.free(diagnostic);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 1, "", diagnostic, mode);
+    }
+}
+
+test "array view source free clone runtime OOM O0 O3" {
+    const library = try emitArrayViewTest(test_gpa);
+    defer test_gpa.free(library);
+    const allocator_source =
+        \\#include <stdlib.h>
+        \\#include <stdint.h>
+        \\static size_t remaining=SIZE_MAX;
+        \\static void *budget_malloc(size_t n) { if(!remaining)return NULL;--remaining;return malloc(n); }
+        \\#define NOV_GC_MALLOC budget_malloc
+        \\#define NOV_GC_FREE free
+        \\
+    ;
+    for (0..9) |budget| {
+        const harness = try std.fmt.allocPrint(test_gpa,
+            \\int main(void) {{
+            \\ nov_array row={{0}},rows={{0}},result={{0}};void **roots[]={{&row.object,&rows.object,&result.object}};
+            \\ nov_gc_roots frame={{0}};nov_gc_push(&nov_rt_heap,&frame,roots,3);nov_rt_heap.collect_every_allocation=1;
+            \\ row=nov_array_new(1,1,&view_element0);rows=nov_array_new(2,2,&view_element2);
+            \\ ((nov_array*)nov_array_data(rows))[0]=row;((nov_array*)nov_array_data(rows))[1]=row;
+            \\ remaining={d};result=viewclone2_0(rows,0,1);
+            \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+            \\}}
+        , .{budget});
+        defer test_gpa.free(harness);
+        const c = try std.mem.concat(test_gpa, u8, &.{ allocator_source, library, harness });
+        defer test_gpa.free(c);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", if (budget < 8) 1 else 0, "", if (budget < 8) "panic: GC allocation failed\n" else "", mode);
+    }
+}
+
+test "array view source free compiler allocation rollback" {
+    try std.testing.checkAllAllocationFailures(test_gpa, testArrayViewEmission, .{});
 }
 
 fn emitArraySliceTest(allocator: std.mem.Allocator) ![]u8 {
@@ -4070,12 +4408,12 @@ test "array slicing source free managed strings owner mutation bound snapshots f
         \\        first}..{@print("U")
         \\        first=0
         \\        @as(int,3)}])
-        \\    if @len(selected)!=2 or selected[0][0]!="cd" or selected[1][0]!="ef" or rows[1][0]!="changed!" or first!=0 {@panic("snapshot before bounds")}
+        \\    if @len(selected)!=2 or selected[0][0]!="changed!" or selected[1][0]!="ef" or rows[1][0]!="changed!" or first!=0 {@panic("view after bounds")}
         \\    loop &row in selected {row.*=["replace"+"!"]}
         \\    if rows[2][0]!="ef" {@panic("slice alias")}
         \\    let tail=rows[{rows+=[["more"+"!"]]
         \\        @as(int,1)}..]
-        \\    if @len(tail)!=3 or @len(rows)!=5 {@panic("omitted end snapshot")}
+        \\    if @len(tail)!=4 or @len(rows)!=5 {@panic("omitted end after bounds")}
         \\    let ordered=base()[{@print("S")
         \\        @as(int,1)}..{@print("E")
         \\        @as(int,2)}]
@@ -5119,7 +5457,7 @@ fn formatName(ir: *const Ir, ty: Ir.TypeId) []const u8 {
 }
 
 fn aggregateFormattingType(ty: Ir.Type) bool {
-    return ty == .array or ty == .record or ty == .enumeration or ty == .range;
+    return ty == .array or ty == .array_view or ty == .record or ty == .enumeration or ty == .range;
 }
 
 fn markFormatType(ir: *const Ir, used: []bool, id: Ir.TypeId) void {
@@ -5130,6 +5468,7 @@ fn markFormatType(ir: *const Ir, used: []bool, id: Ir.TypeId) void {
     switch (ir.getType(id).?) {
         .range => |element| markFormatType(ir, used, element),
         .array => |array| markFormatType(ir, used, array.child),
+        .array_view => |element| markFormatType(ir, used, element),
         .record => |record| for (record.fields) |field| {
             if (ir.getType(field.ty).? != .void) markFormatType(ir, used, field.ty);
         },
@@ -5264,6 +5603,21 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                 try w.writeAll("    nov_format_bytes(sink, (const unsigned char *)(value.inclusive ? \"..=\" : \"..\"), value.inclusive ? 3 : 2);\n");
                 try w.print("    nov_format_{d}(sink, value.end, true);\n", .{@backingInt(element)});
             },
+            .array_view => |element| {
+                try w.writeAll("    nov_array_view_validate(value);\n    void **roots[] = {&value.object};\n    nov_gc_roots frame = {0};\n    nov_gc_push(&nov_rt_heap, &frame, roots, 1);\n");
+                try writeFormatLiteral(w, "[");
+                try w.writeAll("    for (uintptr_t i = 0; i < value.len; ++i) {\n    if (i) {\n");
+                try writeFormatLiteral(w, ", ");
+                // The signed indexing API cannot represent the upper half of
+                // uintptr_t. A one-element subview keeps the read index zero.
+                try w.print("    }}\n    nov_format_{d}(sink, *(const ", .{@backingInt(element)});
+                try writeType(ir, w, element);
+                try w.writeAll(" *)nov_array_view_at((nov_array_view){value.object, value.start + i, 1}, 0, sizeof(");
+                try writeType(ir, w, element);
+                try w.writeAll(")), true);\n    }\n");
+                try writeFormatLiteral(w, "]");
+                try w.writeAll("    nov_gc_pop(&nov_rt_heap, &frame);\n");
+            },
             .array => |array| {
                 const element = array.child;
                 try writeFormatLiteral(w, "[");
@@ -5345,7 +5699,7 @@ fn writePrint(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, print: anytype) W
         if (i != 0) try w.writeAll("    nov_rt_check(fputc(' ', stdout));\n");
         const ty = ir.types.items[@backingInt(body.instructions[@backingInt(arg)].ty)];
         switch (ty) {
-            .array, .record, .enumeration, .range => try w.print("    {{ nov_format_sink sink = {{0}}; sink.streaming = true; nov_format_{d}(&sink, v{d}, true); }}\n", .{ @backingInt(body.instructions[@backingInt(arg)].ty), @backingInt(arg) }),
+            .array, .array_view, .record, .enumeration, .range => try w.print("    {{ nov_format_sink sink = {{0}}; sink.streaming = true; nov_format_{d}(&sink, v{d}, true); }}\n", .{ @backingInt(body.instructions[@backingInt(arg)].ty), @backingInt(arg) }),
             .float => |bits| try w.print("    {{ char bytes[32]; int len = nov_rt_float_format_{d}(bytes, v{d}); if (fwrite(bytes, 1, (size_t)len, stdout) != (size_t)len) nov_rt_panic(\"stdout write failed\"); }}\n", .{ bits, @backingInt(arg) }),
             .rune => try w.print("    nov_rt_print_rune(v{d});\n", .{@backingInt(arg)}),
             .string => try w.print("    if (v{d}.len && fwrite(v{d}.data, 1, (size_t)v{d}.len, stdout) != (size_t)v{d}.len) nov_rt_panic(\"stdout write failed\");\n", .{ @backingInt(arg), @backingInt(arg), @backingInt(arg), @backingInt(arg) }),

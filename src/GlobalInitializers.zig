@@ -290,37 +290,37 @@ test "array slice evaluator copies Data and rejects invalid scalar bounds under 
 
 fn testArraySliceData(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "global-array-slice.nov",
-        \\let tail=items[first..=-1]
+        \\let tail=@clone(items[first..=-1])
         \\let count=@len(tail)
         \\let first:int=-2
         \\let items=[1,2,3]
-        \\let all=items[..=]
-        \\let empty=items[3..3]
+        \\let all=@clone(items[..=])
+        \\let empty=@clone(items[3..3])
         \\let none:[]str=[]
         \\let R=struct{rows:[][]str,}
         \\let U=union{some:R,none,}
         \\let rows=[["a","b"],["c"]]
-        \\let record=R.[rows=rows[..]]
+        \\let record=R.[rows=@clone(rows[..])]
         \\let wrapped=U.some[record]
         \\let wrappers=[wrapped]
-        \\let managed=wrappers[..]
-        \\let nested=record.rows[-2..=0][0][1..]
+        \\let managed=@clone(wrappers[..])
+        \\let nested=@clone(record.rows[-2..=0][0][1..])
         \\let flag_values=[true,false]
-        \\let flags=flag_values[..]
+        \\let flags=@clone(flag_values[..])
         \\let float_values=[1.0,2.0]
-        \\let floats=float_values[..]
+        \\let floats=@clone(float_values[..])
         \\let rune_values=['é','x']
-        \\let runes=rune_values[..]
+        \\let runes=@clone(rune_values[..])
         \\let E=enum{one,two,}
         \\let enum_values=[E.one,E.two]
-        \\let enums=enum_values[..]
+        \\let enums=@clone(enum_values[..])
         \\let callback:()->int=1
         \\let callback_values=[callback]
-        \\let callbacks=callback_values[..]
+        \\let callbacks=@clone(callback_values[..])
         \\let range_values=[0..2,3..=4]
-        \\let ranges=range_values[..]
-        \\let Alias=@TypeOf(items[{1/0}..])
-        \\let queried:Alias=items[..]
+        \\let ranges=@clone(range_values[..])
+        \\let Alias=@TypeOf(@clone(items[{1/0}..]))
+        \\let queried:Alias=@clone(items[..])
         \\let no=false and @len(items[{1/0}..])==0
         \\let yes=true or @len(items[..=3])==0
         \\let proof_tail=tail==[2,3]
@@ -353,7 +353,7 @@ fn testArraySliceData(allocator: std.mem.Allocator) !void {
         const body = result.ir.getFunction(global.initializer).?.body.?;
         for (body.instructions) |instruction| {
             try std.testing.expect(instruction.op != .call);
-            if (instruction.op == .array_slice) slices += 1;
+            if (instruction.op == .array_view_slice) slices += 1;
         }
         if (std.mem.eql(u8, global.name, "count") or std.mem.startsWith(u8, global.name, "proof_")) {
             const instruction = body.instructions[@backingInt(body.result)];
@@ -392,12 +392,12 @@ test "array slice globals reject reached invalid bounds and user calls under OOM
         "items[-4..]",                              "items[..4]", "items[2..1]", "items[..=3]", "items[..=-4]",
         "items[@as(int,-9223372036854775807)-1..]",
     }) |expression| {
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ "let items=[1,2,3]\nlet f:()->int=0\nlet value=", expression });
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ "let items=[1,2,3]\nlet f:()->int=0\nlet value=@clone(", expression, ")" });
         defer std.testing.allocator.free(source);
         try testArraySliceRejection(std.testing.allocator, source, .unsupported_global_initializer);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArraySliceRejection, .{ source, .unsupported_global_initializer });
     }
-    const call_source = "let items=[1,2,3]\nlet f:()->int=0\nlet value=items[f()..]";
+    const call_source = "let items=[1,2,3]\nlet f:()->int=0\nlet value=@clone(items[f()..])";
     try testArraySliceRejection(std.testing.allocator, call_source, .unsupported_dependency_expression);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArraySliceRejection, .{ call_source, .unsupported_dependency_expression });
 }
@@ -1117,6 +1117,20 @@ const Evaluator = struct {
                     if (offset == index) return .{ .scalar = .{ .rune = codepoint } };
                 }
                 return error.InvalidData;
+            },
+            .array_view_slice => |slice| {
+                const base = self.get(slice.base);
+                if (base != .aggregate) return error.InvalidData;
+                const len = base.aggregate.len;
+                const first = if (slice.start) |id| try self.arraySliceBound(id, len) else 0;
+                const end = if (slice.end) |id| try self.arraySliceBound(id, len) else len;
+                const inclusive = slice.end != null and slice.inclusive;
+                if (inclusive and end == len) return error.InvalidData;
+                const last = end + @intFromBool(inclusive);
+                if (first > last) return error.InvalidData;
+                // Evaluation data is immutable; runtime owners remain represented
+                // by the view instruction until an explicit clone materializes it.
+                return .{ .aggregate = base.aggregate[first..last] };
             },
             .array_slice => |slice| {
                 const base = self.get(slice.base);

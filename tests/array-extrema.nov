@@ -101,12 +101,12 @@ let enum_union_generic_hooks_and_callbacks: () = {
     @assert(array.min(@as([]Ranked, [])) == std.Option(Ranked).none[])
     @assert(array.max(@as([]Amount, [])) == std.Option(Amount).none[])
     @assert(array.min(@as([]Box(uint), [])) == std.Option(Box(uint)).none[])
-    let minimum: ([]u8) -> std.Option(u8) = array.min
-    let maximum: ([]u8) -> std.Option(u8) = array.max
+    let minimum: (&[u8]) -> std.Option(u8) = array.min
+    let maximum: (&[u8]) -> std.Option(u8) = array.max
     @assert(present(minimum([3, 1])) == @as(u8, 1))
     @assert(present(maximum([3, 1])) == @as(u8, 3))
-    let lows = array.map([[3, 1], [], [4, 2]], array.min)
-    let highs = array.map([[3, 1], [], [4, 2]], array.max)
+    let lows = array.map([[3, 1], [], [4, 2]], (items) { array.min(items) })
+    let highs = array.map([[3, 1], [], [4, 2]], (items) { array.max(items) })
     @assert(lows == [std.Option(int).some[1], .none[], .some[2]])
     @assert(highs == [std.Option(int).some[3], .none[], .some[4]])
 }

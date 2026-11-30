@@ -266,7 +266,7 @@ fn validateOperatorSignatures(self: *Sema, module: *Module) Error!void {
         const valid_signature = signature == .function and signature.function.params.len == arity and blk: {
             var has_owner = false;
             for (signature.function.params) |param| {
-                if (self.ir.getType(param).? == .reference) break :blk false;
+                if (self.ir.getType(param).? == .reference or self.ir.getType(param).? == .array_view) break :blk false;
                 has_owner = has_owner or param == receiver;
             }
             break :blk has_owner and self.ir.getType(signature.function.result).? != .reference and

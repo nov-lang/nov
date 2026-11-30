@@ -11,6 +11,75 @@ const BodyChecker = @import("BodyChecker.zig");
 
 pub const Error = Ir.InternError;
 
+/// Canonical source spelling, independent of the alias used to resolve a type.
+/// Nominal names use their defining module; callers own the output writer.
+pub fn writeTypeName(module: *const Module, ir: *const Ir, writer: *std.Io.Writer, id: Ir.TypeId) (std.Io.Writer.Error || error{InvalidTypeId})!void {
+    return writeTypeNameDepth(module, ir, writer, id, max_type_depth);
+}
+
+fn writeTypeNameDepth(module: *const Module, ir: *const Ir, writer: *std.Io.Writer, id: Ir.TypeId, remaining: usize) (std.Io.Writer.Error || error{InvalidTypeId})!void {
+    if (remaining == 0) return writer.writeAll("...");
+    const ty = ir.getType(id) orelse return error.InvalidTypeId;
+    switch (ty) {
+        .void => try writer.writeAll("void"),
+        .boolean => try writer.writeAll("bool"),
+        .rune => try writer.writeAll("rune"),
+        .string => try writer.writeAll("str"),
+        .integer => |integer| try writer.print("{s}{d}", .{ if (integer.signedness == .signed) "i" else "u", integer.bits }),
+        .float => |bits| try writer.print("f{d}", .{bits}),
+        .array_view => |child| {
+            try writer.writeAll("&[");
+            try writeTypeNameDepth(module, ir, writer, child, remaining - 1);
+            try writer.writeAll("]");
+        },
+        .array => |array| {
+            try writer.writeAll(if (array.mutable) "[]mut " else "[]");
+            try writeTypeNameDepth(module, ir, writer, array.child, remaining - 1);
+        },
+        .reference => |reference| {
+            try writer.writeAll(if (reference.mutable) "&mut " else "&");
+            try writeTypeNameDepth(module, ir, writer, reference.child, remaining - 1);
+        },
+        .range => |child| {
+            try writer.writeAll("..");
+            try writeTypeNameDepth(module, ir, writer, child, remaining - 1);
+        },
+        .function => |function| {
+            try writer.writeAll("(");
+            for (function.params, 0..) |param, i| {
+                if (i != 0) try writer.writeAll(", ");
+                try writeTypeNameDepth(module, ir, writer, param, remaining - 1);
+            }
+            try writer.writeAll(") -> ");
+            try writeTypeNameDepth(module, ir, writer, function.result, remaining - 1);
+        },
+        .enumeration => |enumeration| try writer.writeAll(enumeration.name),
+        .record => |record| {
+            if (record.anonymous != .none) {
+                try writer.writeAll("struct{ ");
+                for (record.fields, 0..) |field, i| {
+                    if (i != 0) try writer.writeAll(", ");
+                    if (record.anonymous == .named) try writer.print("{s}: ", .{field.name});
+                    try writeTypeNameDepth(module, ir, writer, field.ty, remaining - 1);
+                }
+                try writer.writeAll(" }");
+            } else {
+                const owner = if (module.compilation) |comp| comp.getModule(record.source) orelse return error.InvalidTypeId else module;
+                const declaration = owner.getDeclaration(@fromBackingInt(record.identity)) orelse return error.InvalidTypeId;
+                try writer.writeAll(declaration.name);
+                if (record.type_args.len != 0) {
+                    try writer.writeAll("(");
+                    for (record.type_args, 0..) |arg, i| {
+                        if (i != 0) try writer.writeAll(", ");
+                        try writeTypeNameDepth(module, ir, writer, arg, remaining - 1);
+                    }
+                    try writer.writeAll(")");
+                }
+            }
+        },
+    }
+}
+
 pub fn hasInferredSignature(ast: *const Ast, node: Ast.Node.Index) bool {
     const proto = ast.fullFnProto(node) orelse return false;
     if (proto.ast.infer_result) return true;
@@ -169,7 +238,7 @@ fn resolveEnvironmentInner(module: *Module, ir: *Ir, node: Ast.Node.Index, env: 
                     if (!param.inferred) try work.append(module.allocator, .{ .visit = .{ .module = owner, .node = param.type_expr, .depth = visit.depth + 1, .alias_depth = visit.alias_depth, .local = visit.local } });
                 }
                 if (proto.ast.return_type) |result| try work.append(module.allocator, .{ .visit = .{ .module = owner, .node = result, .depth = visit.depth + 1, .alias_depth = visit.alias_depth, .local = visit.local } });
-            } else if (ast.nodes.items(.tag)[visit.node] == .array_type or ast.nodes.items(.tag)[visit.node] == .ref_type or (ast.nodes.items(.tag)[visit.node] == .range and ast.nodes.items(.data)[visit.node].lhs == 0)) {
+            } else if (ast.nodes.items(.tag)[visit.node] == .array_type or ast.nodes.items(.tag)[visit.node] == .array_view_type or ast.nodes.items(.tag)[visit.node] == .ref_type or (ast.nodes.items(.tag)[visit.node] == .range and ast.nodes.items(.data)[visit.node].lhs == 0)) {
                 try work.append(module.allocator, .{ .visit = .{ .module = owner, .node = ast.nodes.items(.data)[visit.node].rhs, .depth = visit.depth + 1, .alias_depth = visit.alias_depth, .local = visit.local } });
             } else if (ast.fullCall(visit.node)) |call| {
                 if (isTypeOf(ast, call)) continue;
@@ -278,12 +347,18 @@ fn resolveDepth(module: *Module, ir: *Ir, node: Ast.Node.Index, depth: usize, al
             try resolveDepth(module, ir, return_node, depth + 1, aliases, signature_env)
         else
             try ir.internType(.void);
-        if (result != null and ir.getType(result.?).? == .reference) {
+        if (result != null and (ir.getType(result.?).? == .reference or ir.getType(result.?).? == .array_view)) {
             _ = try diagnose(module, proto.ast.return_type.?, .borrow_escape);
             valid = false;
         }
         if (!valid or result == null) return null;
         return try ir.internType(.{ .function = .{ .params = params.items, .result = result.? } });
+    }
+    if (ast.nodes.items(.tag)[node] == .array_view_type) {
+        const child = (try resolveDepth(module, ir, ast.nodes.items(.data)[node].rhs, depth + 1, aliases, env)) orelse return null;
+        if (ir.getType(child).? == .reference or ir.getType(child).? == .array_view) return diagnose(module, node, .borrow_escape);
+        if (!Ir.isArrayElement(ir.getType(child).?)) return diagnose(module, node, .unsupported_type);
+        return try ir.internType(.{ .array_view = child });
     }
     if (ast.nodes.items(.tag)[node] == .ref_type) {
         const data = ast.nodes.items(.data)[node];
@@ -300,7 +375,7 @@ fn resolveDepth(module: *Module, ir: *Ir, node: Ast.Node.Index, depth: usize, al
     }
     if (ast.nodes.items(.tag)[node] == .array_type) {
         const element = (try resolveDepth(module, ir, ast.nodes.items(.data)[node].rhs, depth + 1, aliases, env)) orelse return null;
-        if (ir.getType(element).? == .reference) return diagnose(module, node, .borrow_escape);
+        if (ir.getType(element).? == .reference or ir.getType(element).? == .array_view) return diagnose(module, node, .borrow_escape);
         if (!Ir.isArrayElement(ir.getType(element).?)) return diagnose(module, node, .unsupported_type);
         return try ir.internType(.{ .array = .{ .child = element, .mutable = ast.nodes.items(.data)[node].lhs != 0 } });
     }
@@ -705,7 +780,7 @@ pub fn completeRecordReadOnly(module: *Module, ir: *Ir, ty: Ir.TypeId) Error!boo
         const data = ast.nodes.items(.data)[member];
         const field_ty = if (data.lhs == 0) try ir.internType(.void) else (try resolveInScopeReadOnly(owner, ir, data.lhs, id, null, &.{})) orelse return false;
         const ft = ir.getType(field_ty).?;
-        if (ft == .reference or !(if (record.tagged) Ir.isUnionPayload(ft) else Ir.isRecordField(ft))) {
+        if (ft == .reference or ft == .array_view or !(if (record.tagged) Ir.isUnionPayload(ft) else Ir.isRecordField(ft))) {
             _ = try diagnose(owner, member, .unsupported_type);
             return false;
         }
@@ -812,7 +887,7 @@ fn instantiateArgumentsMode(module: *Module, ir: *Ir, id: Module.DeclId, args: [
         if (!tagged and data.lhs == 0) return diagnose(module, member, .unsupported_type);
         const field_ty = if (data.lhs == 0) try ir.internType(.void) else (try resolveWithMode(module, ir, data.lhs, bindings.items, expansions + 1, publish_methods)) orelse return null;
         const ft = ir.getType(field_ty).?;
-        if (ft == .reference) return diagnose(module, member, .borrow_escape);
+        if (ft == .reference or ft == .array_view) return diagnose(module, member, .borrow_escape);
         if (ft == .record and ft.record.instance_state == .building) return diagnose(module, member, .generic_cycle);
         if (!(if (tagged) Ir.isUnionPayload(ft) else Ir.isRecordField(ft))) return diagnose(module, member, .unsupported_type);
         const token = ast.nodes.items(.main_token)[member];
@@ -1868,6 +1943,61 @@ test "TypeOf imported values respect visibility and reject namespaces and types"
         try std.testing.expectEqual(@as(?Ir.TypeId, null), try resolve(module, &ir, testTypeNode(module, name)));
         try std.testing.expect(module.diagnostics.items.len > before);
     }
+}
+
+fn testArrayViewResolution(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "views.nov", "let Element = Later\nlet Later = i32\nlet View = &[Element]\nlet value: View\nlet direct: &[i32]\nlet nested: &[[]mut i32]\nlet signature: (v: View, q: @TypeOf(v)) -> void");
+    defer module.deinit();
+    try module.classifyAliases();
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    try std.testing.expect(module.getDeclaration(module.lookup("View").?).?.is_type_alias);
+    try std.testing.expect(module.getDeclaration(module.lookup("Element").?).?.is_type_alias);
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const view = (try resolve(&module, &ir, testTypeNode(&module, "value"))).?;
+    try std.testing.expectEqual(view, (try resolve(&module, &ir, testTypeNode(&module, "direct"))).?);
+    const signature = (try resolve(&module, &ir, testTypeNode(&module, "signature"))).?;
+    try std.testing.expectEqualSlices(Ir.TypeId, &.{ view, view }, ir.getType(signature).?.function.params);
+    const nested = (try resolve(&module, &ir, testTypeNode(&module, "nested"))).?;
+    var buffer: [256]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try writeTypeName(&module, &ir, &writer, nested);
+    try std.testing.expectEqualStrings("&[[]mut i32]", writer.buffered());
+    writer = std.Io.Writer.fixed(&buffer);
+    try writeTypeName(&module, &ir, &writer, signature);
+    try std.testing.expectEqualStrings("(&[i32], &[i32]) -> void", writer.buffered());
+    try std.testing.expect(!module.hasErrors());
+    try ir.verify();
+}
+
+test "array view aliases resolution TypeOf and canonical printing survive every OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewResolution, .{});
+}
+
+fn testArrayViewResolutionFailure(allocator: std.mem.Allocator, source: []const u8, tag: Module.Diagnostic.Tag) !void {
+    var module = try Module.init(allocator, "bad-view.nov", source);
+    defer module.deinit();
+    try module.classifyAliases();
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    try std.testing.expectEqual(@as(?Ir.TypeId, null), try resolve(&module, &ir, testTypeNode(&module, "value")));
+    try std.testing.expectEqual(tag, module.diagnostics.items[0].tag);
+    try ir.verify();
+}
+
+test "array views reject invalid children and direct alias TypeOf generic storage escapes under OOM" {
+    for ([_]struct { source: []const u8, tag: Module.Diagnostic.Tag }{
+        .{ .source = "let value: &[void]", .tag = .unsupported_type },
+        .{ .source = "let value: &[Missing]", .tag = .unknown_type },
+        .{ .source = "let value: &[&i32]", .tag = .borrow_escape },
+        .{ .source = "let value: &[&[i32]]", .tag = .borrow_escape },
+        .{ .source = "let value: []&[i32]", .tag = .borrow_escape },
+        .{ .source = "let View = &[i32]\nlet value: () -> View", .tag = .borrow_escape },
+        .{ .source = "let value: (p: &[i32]) -> @TypeOf(p)", .tag = .borrow_escape },
+        .{ .source = "let G: (T: type) -> type = struct { item: T, }\nlet value: G(&[i32])", .tag = .borrow_escape },
+        .{ .source = "let G: (T: type) -> type = union { item: T, }\nlet value: G(&[i32])", .tag = .borrow_escape },
+    }) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewResolutionFailure, .{ case.source, case.tag });
 }
 
 fn testLocalReferenceTypes(allocator: std.mem.Allocator) !void {

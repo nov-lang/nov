@@ -2,8 +2,9 @@
 
 The approved shared-array value model is active in the frontend, C backend and
 whole-program borrow checker. Ordinary transfers share array object handles;
-recursive detachment is explicit with `@clone`. Borrowed views and the large
-struct/union reference-callsite audit remain pending.
+recursive detachment is explicit with `@clone`. Readonly borrowed array views are
+implemented; mutable/escaping views and further aggregate-reference audit remain
+follow-up work.
 
 ## Incremental implementation progress
 
@@ -236,8 +237,9 @@ clone's capability. Nested child types remain invariant; cloning is not a
 recursive capability conversion.
 
 Ordinary transfers no longer recursively copy arrays. The backend retains copy
-helpers for explicit clone and the existing copied-slice behavior only; last-use
-copy elimination does not change ordinary sharing semantics.
+helpers for explicit clone and legacy source-free copied-slice fixtures only;
+source slicing borrows a view. Last-use copy elimination does not change ordinary
+sharing semantics.
 
 ## Static borrowing across aliases
 
@@ -310,10 +312,45 @@ Approved initial design:
   array. No append or clear through a view. Readonly collection helpers should
   accept both owned arrays and views without implicit element copies.
 
-Implementation is underway. Parsing/formatting distinguish `&[T]` from `&[]T`
-and reject deferred mutable-view syntax. Runtime/lowering/borrow-proof and library
-integration are the next implementation step; retained copied slicing is not an
-alternative approved source contract.
+Implemented initial slice:
+- Parsing/formatting and canonical type metadata distinguish views from owning
+  arrays and handle references. View elements must be ordinary storable types.
+- Every source array slice lowers to `array_view_slice`, not legacy copying
+  `array_slice`. The source handle precedes once-only bound effects; bounds
+  normalize afterward, and construction activates the readonly loan.
+- `ViewFlow.zig` derives carrier provenance/liveness from IR, including slot
+  overwrites, SSA snapshots, incoming parameters, aliases, subviews and CFG loops.
+  `TraversalLoans` reuses whole-owner readonly permissions without trusting
+  frontend `.loan_use` metadata. Array/callback/call-effect flow carries owner
+  identity across calls; unknown effects remain conservative.
+- C descriptors retain a real rooted header pointer plus native unsigned start
+  and length, never an interior GC root. Construction/indexing/length/subslicing
+  allocate no element storage. `@clone(view)` currently materializes a shallow
+  array then recursively clones it; eliminating that temporary is deferred.
+- Readonly `std.array` inputs take `&[T]`; owned arrays contextually borrow their
+  full contents. Callback signatures remain invariant, and typed helper aliases
+  must use view parameters. `reduce` traverses a borrowed tail without copying.
+- Global known-data expressions may consume temporary views with `@len`/`@clone`,
+  but cannot store one. View-valued conditional/match/loop results, view equality,
+  reference iteration, mutable views and escaping views remain unsupported.
+
+Validation: the full CLI suite passes, including default/debug/release and
+relocated stdlib checks. The view-selected unit group passes 19/19; direct
+IR-derived borrow-safety tests pass in Debug and ReleaseSafe, resolver and known
+global slice tests pass, and standalone runtime tests pass O0/O3 with UBSan.
+Coverage includes OOM, aliases, slot overwrites, loops, callbacks, extrema hooks,
+bounds, empty views, source rebinding, clone topology and forced GC. Repeated
+helper calls exclude per-activation private-builder writes from external effect
+summaries; unknown/escaping effects still fail closed. Generic borrowing arguments
+wait for actual array constraints/defaults instead of prematurely inferring views.
+`tests/array-views.nov` has seven executable tests; `tests/array-slices.nov` retains
+five. `examples/collections.nov` demonstrates a view and explicit editable clone.
+
+Broad backend and broad `view` unit filters exceeded 120 seconds. A cold full
+CLI run also exceeded 240 seconds before its cached rerun passed. No full
+unfiltered-unit pass is claimed. Context-insensitive callback summaries can still
+conservatively reject safe calls when one specialization has different callback
+effects at different call sites.
 
 ## Large structs and unions: migrate call sites
 
@@ -369,7 +406,8 @@ clear cases and document the guidance without making semantics size-dependent.
 5. Migrate stdlib, examples, tests, and documentation, including large
    struct/union reference parameters. Cover defaults, closures, generics, and
    effect-free `@TypeOf` queries.
-6. Implement borrowed views once their remaining design questions are settled.
+6. Readonly local/call-scoped borrowed views are delivered; mutable and escaping
+   views remain future work.
 
 Validate alias visibility, rebinding, capability weakening, recursive clone
 independence, borrow conflicts through hidden/nested aliases, GC rooting, and

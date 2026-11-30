@@ -7,6 +7,7 @@ const Ir = @import("Ir.zig");
 
 pub const source = @embedFile("runtime/gc.h");
 pub const shared_array_source = @embedFile("runtime/shared_array.h");
+pub const array_view_source = @embedFile("runtime/array_view.h");
 
 test "GC template is embedded without changing scalar emission" {
     var ir = Ir.init(std.testing.allocator);
@@ -42,6 +43,8 @@ const shared_array_harness =
     \\static nov_gc_heap nov_rt_heap;
     \\#include "shared_array.h"
     \\#include "shared_array.h"
+    \\#include "array_view.h"
+    \\#include "array_view.h"
     \\_Static_assert(sizeof(nov_shared_array) == sizeof(void *), "one word handle");
     \\static const nov_gc_descriptor integer = {sizeof(uintptr_t), _Alignof(uintptr_t), 0, NULL};
     \\typedef struct { uintptr_t tag; nov_shared_array child; void *other; } nested;
@@ -212,6 +215,42 @@ const shared_array_harness =
     \\    nov_gc_pop(&nov_rt_heap, &frame);
     \\    empty_heap();
     \\}
+    \\static void views(void) {
+    \\    nov_shared_array a = {0}, copy = {0}, child = {0};
+    \\    nov_array_view view = {0}, sub = {0};
+    \\    void **slots[] = {&a.object, &copy.object, &child.object, &view.object, &sub.object};
+    \\    nov_gc_roots frame = {0};
+    \\    size_t before;
+    \\    nov_gc_push(&nov_rt_heap, &frame, slots, 5);
+    \\    a = nov_shared_array_new(4, 4, &integer);
+    \\    data(a)[0] = 10; data(a)[1] = 20; data(a)[2] = 30; data(a)[3] = 40;
+    \\    before = attempts; fail_from = attempts + 1;
+    \\    view = nov_array_view_slice(nov_array_view_of(a), -3, -1, true, true);
+    \\    sub = nov_array_view_slice(view, 1, 0, false, true);
+    \\    assert(view.object == a.object && view.start == 1 && nov_array_view_len(view) == 3);
+    \\    assert(sub.object == a.object && sub.start == 2 && sub.len == 2);
+    \\    assert(*(const uintptr_t *)nov_array_view_at(view, -3, sizeof(uintptr_t)) == 20);
+    \\    assert(*(const uintptr_t *)nov_array_view_at(sub, -1, sizeof(uintptr_t)) == 40);
+    \\    assert(!nov_array_view_slice(sub, 2, 0, false, false).len);
+    \\    assert(!nov_array_view_slice((nov_array_view){0}, 0, 0, false, true).len);
+    \\    assert(attempts == before); fail_from = 0;
+    \\    a.object = NULL; view.object = NULL;
+    \\    nov_gc_collect(&nov_rt_heap);
+    \\    assert(*(const uintptr_t *)nov_array_view_at(sub, 0, sizeof(uintptr_t)) == 30);
+    \\    copy = nov_array_view_materialize(sub, &integer);
+    \\    assert(data(copy)[0] == 30 && copy.object != sub.object);
+    \\    data(copy)[0] = 99;
+    \\    assert(*(const uintptr_t *)nov_array_view_at(sub, 0, sizeof(uintptr_t)) == 30);
+    \\    child = nov_shared_array_new(1, 1, &integer); data(child)[0] = 71;
+    \\    a = nov_shared_array_new(2, 2, &managed);
+    \\    children(a)[0].child = child; children(a)[1].child = child;
+    \\    view = nov_array_view_of(a); child.object = NULL; a.object = NULL;
+    \\    nov_gc_collect(&nov_rt_heap);
+    \\    copy = nov_array_view_materialize(view, &managed);
+    \\    assert(children(copy)[0].child.object == children(copy)[1].child.object);
+    \\    assert(data(children(copy)[1].child)[0] == 71);
+    \\    nov_gc_pop(&nov_rt_heap, &frame); empty_heap();
+    \\}
     \\int main(int argc, char **argv) {
     \\    nov_shared_array a = {0}, b = {0};
     \\    void **slots[] = {&a.object, &b.object};
@@ -219,13 +258,33 @@ const shared_array_harness =
     \\    nov_gc_init(&nov_rt_heap);
     \\    nov_rt_heap.collect_every_allocation = 1;
     \\    if (argc == 1) {
-    \\        aliases(); nested_values(); internal_roots(); allocation_retries();
+    \\        aliases(); nested_values(); internal_roots(); allocation_retries(); views();
     \\        nov_gc_shutdown(&nov_rt_heap);
     \\        assert(!outstanding);
     \\        return 0;
     \\    }
     \\    nov_gc_push(&nov_rt_heap, &frame, slots, 2);
-    \\    if (!strcmp(argv[1], "oom-header")) {
+    \\    if (!strncmp(argv[1], "view-", 5)) {
+    \\        nov_array_view view;
+    \\        a = nov_shared_array_new(2, 2, &integer);
+    \\        view = nov_array_view_of(a);
+    \\        if (!strcmp(argv[1], "view-min")) (void)nov_array_view_index(view, INTPTR_MIN);
+    \\        else if (!strcmp(argv[1], "view-end")) (void)nov_array_view_index(view, 2);
+    \\        else if (!strcmp(argv[1], "view-reverse")) (void)nov_array_view_slice(view, 2, 1, true, false);
+    \\        else if (!strcmp(argv[1], "view-inclusive")) (void)nov_array_view_slice(view, 0, 2, true, true);
+    \\        else if (!strcmp(argv[1], "view-bound-min")) (void)nov_array_view_slice(view, INTPTR_MIN, 0, false, false);
+    \\        else if (!strcmp(argv[1], "view-overflow")) {
+    \\            view.start = UINTPTR_MAX; view.len = 2;
+    \\            (void)nov_array_view_slice(view, 1, 0, false, false);
+    \\        } else if (!strcmp(argv[1], "view-byte-overflow")) {
+    \\            nov_shared_array_header header = {NULL, UINTPTR_MAX, UINTPTR_MAX};
+    \\            view = (nov_array_view){&header, SIZE_MAX / sizeof(uintptr_t), 1};
+    \\            (void)nov_array_view_at(view, 0, sizeof(uintptr_t));
+    \\        } else {
+    \\            fail_from = attempts + (!strcmp(argv[1], "view-oom-header") ? 1 : 2);
+    \\            b = nov_array_view_materialize(view, &integer);
+    \\        }
+    \\    } else if (!strcmp(argv[1], "oom-header")) {
     \\        fail_from = attempts + 1;
     \\        a = nov_shared_array_new(0, 0, &integer);
     \\    } else if (!strcmp(argv[1], "oom-backing")) {
@@ -276,7 +335,7 @@ fn expectSharedArrayProcess(result: std.process.RunResult, code: u8, stderr: []c
     try std.testing.expectEqualStrings(stderr, result.stderr);
 }
 
-test "shared array standalone forced GC aliases shallow copies cycles bounds overflow and OOM O0 O3" {
+test "shared array and array view standalone forced GC aliases shallow copies cycles bounds overflow and OOM O0 O3" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const zig_exe = std.testing.environ.getAlloc(allocator, "NOV_TEST_ZIG") catch null;
@@ -285,6 +344,7 @@ test "shared array standalone forced GC aliases shallow copies cycles bounds ove
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "gc.h", .data = source });
     try tmp.dir.writeFile(io, .{ .sub_path = "shared_array.h", .data = shared_array_source });
+    try tmp.dir.writeFile(io, .{ .sub_path = "array_view.h", .data = array_view_source });
     try tmp.dir.writeFile(io, .{ .sub_path = "test.c", .data = shared_array_harness });
     const program = "shared-array-test" ++ (if (builtin.os.tag == .windows) ".exe" else "");
     const dir_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
@@ -306,6 +366,15 @@ test "shared array standalone forced GC aliases shallow copies cycles bounds ove
         try expectSharedArrayProcess(compiled, 0, "");
         const cases = [_]struct { arg: ?[]const u8 = null, message: []const u8 = "" }{
             .{},
+            .{ .arg = "view-min", .message = "array index out of bounds" },
+            .{ .arg = "view-end", .message = "array index out of bounds" },
+            .{ .arg = "view-reverse", .message = "array slice out of bounds" },
+            .{ .arg = "view-inclusive", .message = "array slice out of bounds" },
+            .{ .arg = "view-bound-min", .message = "array slice out of bounds" },
+            .{ .arg = "view-overflow", .message = "array slice out of bounds" },
+            .{ .arg = "view-byte-overflow", .message = "array size overflow" },
+            .{ .arg = "view-oom-header", .message = "GC allocation failed" },
+            .{ .arg = "view-oom-backing", .message = "GC allocation failed" },
             .{ .arg = "negative", .message = "array index out of bounds" },
             .{ .arg = "min-index", .message = "array index out of bounds" },
             .{ .arg = "end-index", .message = "array index out of bounds" },

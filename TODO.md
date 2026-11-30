@@ -8,7 +8,7 @@ copy shared immutable descriptors; structs/unions copy inline and shallowly with
 shared array fields. `=` rebinds only; element stores, `+=` and `@clear` mutate
 the shared object. `+` creates a fresh outer object with shallow children.
 Array defaults materialize separately per constructor. Only explicit `@clone`
-and the currently retained copied-slice behavior detach array storage.
+detaches array storage; slices produce readonly borrowed `&[T]` views.
 
 Whole-program static proof runs after all bodies, with source-qualified diagnostics.
 Readonly value traversals protect source objects and reachable arrays; reference
@@ -20,18 +20,19 @@ hooks remain conservative. The large struct/union reference-callsite audit is
 still pending, not completed by this migration.
 
 The earlier last-use copy-elimination work is not the production ownership contract.
-Explicit graph clones and copied slices remain potentially expensive; repeated
+Explicit graph clones remain potentially expensive; repeated
 append in map/filter can still be quadratic. Append allocates new backing inside
 the same stable object; `@clear` retains capacity and drops removed managed children.
-Capacity reuse/APIs, stack promotion, `Seq`, `@move`, truncation and final slice
-views remain deferred; COW remains a deferred **unaccepted proposal**. No broader
+Capacity reuse/APIs, stack promotion, `Seq`, `@move`, truncation, mutable views
+and escaping views remain deferred; COW is a deferred **unaccepted proposal**. No broader
 optimization work is resumed. `defer` remains explicitly postponed.
 
 Plain/generic acyclic struct array fields support reads, replacement, append and
 supported indexed updates. Updates retain the evaluated object before index/RHS
 effects rather than writing a detached snapshot back into the field. Existing
 whole-record/record-element loans support array-field replacement/append and shallow
-reads, but not indexed field updates. No field-specific loans are added. Nested
+reads, but not indexed field updates. Struct field-path borrows retain whole-owner
+protection, not disjoint-field loans. Nested
 arrays retain layout/depth limits. Immutable captures copy values shallowly with
 shared array handles; mutable captures share cells. See `tests/array-fields.nov`.
 
@@ -110,14 +111,13 @@ including void/error results. Array results share handles through shallow aggreg
 closure copies share cells, and `@TypeOf` runs no effects or hooks.
 See `lib/README.md`, `tests/fn.nov` (thirteen tests) and the curated
 `examples/functions.nov` (stdlib apply, arithmetic and add fold callback).
-This does not change slice semantics or settle the unresolved array-view design.
+Array operators retain owning-array semantics; readonly borrowed slices are described below.
 
 
-Array slicing is implemented for all ordinary storable element types, returning
-the base's exact `[]T` type with fresh, recursively independent array backing,
-not a borrow/view. Nested arrays, record fields and active union payloads follow
-the retained recursive slice-copy rules; strings and closure environments retain
-their usual sharing. String slicing remains an immutable shared-owner view unchanged.
+Array slicing produces readonly borrowed `&[T]` views for all ordinary storable
+element types, without allocating or copying elements. Views retain the source
+header, offset and length. `@clone(view)` creates recursively detached owned
+storage, preserving internal alias topology. String slicing is unchanged.
 Bounds are exact native signed `int`; negatives are relative to length, omitted
 start is 0 and omitted end is length. `..` is exclusive; `..=` normalizes an
 explicit end, requires it below length, then adds 1. An omitted inclusive end
@@ -126,17 +126,18 @@ normalization, with no clamping. Adjacent reversed inclusive bounds can be empty
 empty `[..]` / `[..=]` work, but empty `[..=0]` panics. Runtime bounds failures
 use `array slice out of bounds` in every mode. Known-data globals support slices,
 with reached invalid bounds rejected at compile time.
-The base is evaluated and snapshotted before start/end, each evaluated once
-left-to-right. `@TypeOf` validates without effects or out-of-bounds evaluation.
-Slice expressions are not writable lvalues or borrowable views. Reference bases
-require explicit `r.*` slicing, not implicit autodereference. Direct literal
-suffixes such as `[1, 2][..]` remain unsupported; use a named array or `@as`
-expression, without a grammar expansion. Recursive copies, including the base
-snapshot, remain potentially expensive; no slicing optimization is claimed.
-See `tests/array-slices.nov` (five tests) and `zig build test-cli-array-slices`.
-Final array/slice views remain deferred and unapproved; shared object handles are active.
+The base handle precedes once-only start/end effects; bounds normalize afterward
+and construction starts a whole-owner readonly loan. IR-derived liveness protects
+aliases/subviews through last use, including calls and CFG slot overwrites. Source
+rebinding does not redirect a view. Indexing, iteration/zip, `@len`, printing and
+cloning work; readonly collection inputs borrow owned arrays without copying.
+Views cannot be returned, captured, globally/aggregate-stored or passed through
+C ABI signatures. Mutable views, escaping views, view-valued control-flow merges,
+reference iteration and view equality remain unsupported. Reference bases require
+explicit `r.*` slicing; direct literal indexing/slicing works. `@TypeOf` is effect-free.
+See `tests/array-views.nov`, `tests/array-slices.nov` and their CLI targets.
 
-``std.array.reduce(items: []`T, combine: (`T, `T) -> `T) -> Option(`T)`` is
+``std.array.reduce(items: &[`T], combine: (`T, `T) -> `T) -> Option(`T)`` is
 implemented as ordinary Nov, without a compiler builtin. Empty input returns
 `.none[]`; singleton input returns `.some[first]` with no callback. Otherwise the
 first element seeds a stable left fold, calling `combine(accumulator, item)`
@@ -147,7 +148,7 @@ Traversals protect source objects; cloned/unrelated writers are allowed. Array
 results otherwise share handles, closure cells stay shared, panics propagate,
 and `@TypeOf` has no effects. Its user-library implementation can now traverse
 `items[1..]` after seeding; the existing reduce regression works with that sliced
-implementation. Its retained copied slice can still be expensive. See
+implementation without copying its tail. See
 `tests/array-reduce.nov` (five tests), `zig build test-cli-array-reduce`
 (all modes, relocated stdlib, import aliases and negative check/emit-C fixtures),
 and actual-stdlib source-free forced-GC O0/O3/runtime-OOM backend tests.

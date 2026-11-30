@@ -110,7 +110,8 @@ fn checkInternal(allocator: std.mem.Allocator, source_body: Ir.Body, ir: ?*const
     };
     var has_borrows = false;
     for (body.instructions) |instruction| if (instruction.op == .borrow_reserve or instruction.op == .reference_parameter or
-        (shared_arrays and instruction.op == .array_loan))
+        (shared_arrays and (instruction.op == .array_loan or instruction.op == .array_view_slice or
+            (instruction.op == .parameter and ir.?.getType(instruction.ty).? == .array_view))))
     {
         has_borrows = true;
         break;
@@ -298,6 +299,7 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
         .array_index => |*v| &.{v.array},
         .array_set => |*v| &.{v.array},
         .array_slice => |*v| &.{v.base},
+        .array_view_slice => |*v| &.{v.base},
         .array_len, .iteration_len, .array_clone, .value_clone, .array_readonly, .to_string, .bytes_to_string => |*v| v[0..1],
         .array_append => |*v| &.{ v.lhs, v.rhs },
         .array_extend => |*v| if (mutable) &.{ v.array, v.rhs } else &.{v.array},
@@ -312,7 +314,7 @@ fn sharedArrayAccess(aliases: *const ArrayAliases, body: Ir.Body, reservation: u
     for (operands) |value| {
         if (TraversalLoans.reservationSetup(body, reservation, access, value)) continue;
         const ty = ir.?.getType(body.instructions[@backingInt(value)].ty);
-        if (ty != null and ty.? == .array and aliases.valueMayAlias(reservation, value)) return true;
+        if (ty != null and (ty.? == .array or ty.? == .array_view) and aliases.valueMayAlias(reservation, value)) return true;
         if (ty != null and ty.? == .record and
             (if (effects) |summary| summary.containsArray(body.instructions[@backingInt(value)].ty) else true)) return true;
     }
@@ -2067,4 +2069,487 @@ fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [
         }
     }
     return null;
+}
+
+const ViewTests = struct {
+    ir: Ir,
+    unit: Ir.TypeId,
+    integer: Ir.TypeId,
+    unsigned: Ir.TypeId,
+    boolean: Ir.TypeId,
+    array: Ir.TypeId,
+    view: Ir.TypeId,
+    zero: Ir.ConstId,
+    void_value: Ir.ConstId,
+    yes: Ir.ConstId,
+
+    const id = sharedTestId;
+    const ins = readonlyInstruction;
+    fn init(allocator: std.mem.Allocator) !ViewTests {
+        var ir = Ir.init(allocator);
+        errdefer ir.deinit();
+        const unit = try ir.internType(.void);
+        const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+        const unsigned = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+        const boolean = try ir.internType(.boolean);
+        const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+        const view = try ir.internType(.{ .array_view = integer });
+        const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+        const void_value = try ir.internConstant(.{ .ty = unit, .value = .void });
+        const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+        return .{ .ir = ir, .unit = unit, .integer = integer, .unsigned = unsigned, .boolean = boolean, .array = array, .view = view, .zero = zero, .void_value = void_value, .yes = yes };
+    }
+    fn function(self: *ViewTests, params: []const Ir.TypeId) !Ir.FunctionId {
+        const signature = try self.ir.internType(.{ .function = .{ .params = params, .result = self.unit } });
+        var buffer: [48]u8 = undefined;
+        const name = try std.fmt.bufPrint(&buffer, "view_test_{d}", .{self.ir.functions.items.len});
+        return self.ir.addFunction(name, signature, .{ .start = 0, .end = 0 });
+    }
+    fn publish(self: *ViewTests, function_id: Ir.FunctionId, code: []const Ir.Instruction) !void {
+        try self.ir.publishFunctionBody(function_id, code, id(@intCast(code.len - 1)));
+    }
+    fn expect(self: *ViewTests, conflict: bool) !void {
+        try self.ir.verifyStructure();
+        self.ir.verify() catch |err| {
+            if (err == error.OutOfMemory) return err;
+            try std.testing.expectEqual(error.BorrowConflict, err);
+            try std.testing.expect(conflict);
+            return;
+        };
+        try std.testing.expect(!conflict);
+    }
+    fn slice(self: *const ViewTests, base: u32) Ir.Instruction {
+        return ins(self.view, .{ .array_view_slice = .{ .base = id(base), .start = null, .end = null } });
+    }
+    fn unitValue(self: *const ViewTests) Ir.Instruction {
+        return ins(self.unit, .{ .constant = self.void_value });
+    }
+};
+
+const ViewLocalCase = enum { live, overwritten, snapshot, subview, expired, clone, rebind_owner, old_owner_alias, disjoint, clear, mutable_element, reference_path };
+fn testViewLocals(allocator: std.mem.Allocator, case: ViewLocalCase) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .local_slot = id(0) }),
+        ins(t.array, .{ .local_load = id(1) }),
+        ins(t.array, .{ .array_literal = &.{} }), // 3
+        ins(t.array, .{ .local_slot = id(3) }),
+        ins(t.array, .{ .local_load = id(4) }),
+        t.slice(2), // 6
+        ins(t.view, .{ .local_slot = id(6) }),
+        t.slice(5), // 8
+        ins(t.view, .{ .local_load = id(7) }), // 9 immutable snapshot
+        t.unitValue(),
+        ins(t.view, .{ .local_load = id(7) }),
+        t.slice(11), // 12
+        ins(t.unit, .{ .array_extend = .{ .array = id(2), .rhs = id(5) } }),
+        ins(t.unsigned, .{ .array_len = id(12) }),
+        t.unitValue(),
+    };
+    switch (case) {
+        .live, .subview => {},
+        .overwritten => code[10] = ins(t.unit, .{ .local_store = .{ .slot = id(7), .value = id(8) } }),
+        .snapshot => {
+            code[10] = ins(t.unit, .{ .local_store = .{ .slot = id(7), .value = id(8) } });
+            code[12] = t.slice(9);
+        },
+        .expired => code[14] = t.unitValue(),
+        .clone => code[12] = ins(t.array, .{ .value_clone = id(11) }),
+        .rebind_owner => code[13] = ins(t.unit, .{ .local_store = .{ .slot = id(1), .value = id(5) } }),
+        .old_owner_alias => {
+            code[10] = ins(t.unit, .{ .local_store = .{ .slot = id(1), .value = id(5) } });
+        },
+        .disjoint => code[13] = ins(t.unit, .{ .array_extend = .{ .array = id(5), .rhs = id(2) } }),
+        .clear => code[13] = ins(t.unit, .{ .array_clear = .{ .target = .{ .slot = id(1) } } }),
+        .reference_path => {
+            code[10] = ins(t.unit, .{ .borrow_reserve = id(1) });
+            code[11] = ins(t.unit, .{ .borrow_start = .{ .reservation = id(10), .index = null } });
+            code[12] = ins(t.unit, .{ .reference_slot = id(11) });
+            code[14] = ins(t.unsigned, .{ .array_len = id(9) });
+        },
+        .mutable_element => {
+            code[10] = ins(t.integer, .{ .constant = t.zero });
+            code[11] = ins(t.unit, .{ .borrow_reserve = id(1) });
+            code[12] = ins(t.unit, .{ .borrow_start = .{ .reservation = id(11), .index = id(10) } });
+            code[14] = ins(t.unsigned, .{ .array_len = id(9) });
+        },
+    }
+    try t.publish(entry, &code);
+    const conflict = switch (case) {
+        .overwritten, .expired, .clone, .rebind_owner, .disjoint => false,
+        else => true,
+    };
+    try t.expect(conflict);
+}
+
+test "IR-derived views local aliases snapshots overwrite subviews clone rebinding and OOM" {
+    for (std.enums.values(ViewLocalCase)) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewLocals, .{case});
+}
+
+fn testViewParameters(allocator: std.mem.Allocator, duplicate: bool, fresh: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{ t.array, t.view });
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .parameter = 0 }),
+        ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }),
+        ins(t.view, .{ .parameter = 1 }), // Late materialization must not start the loan here.
+        ins(t.unsigned, .{ .array_len = id(3) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }),
+        ins(t.view, .{ .parameter = 1 }),
+        ins(t.unsigned, .{ .array_len = id(6) }),
+        t.unitValue(),
+    };
+    if (duplicate) code[2] = t.unitValue() else {
+        code[5] = t.unitValue();
+        code[6] = t.unitValue();
+        code[7] = t.unitValue();
+    }
+    if (fresh) {
+        code[2] = ins(t.unit, .{ .array_extend = .{ .array = id(1), .rhs = id(0) } });
+        code[5] = ins(t.unit, .{ .array_extend = .{ .array = id(1), .rhs = id(0) } });
+    }
+    try t.publish(entry, &code);
+    try t.expect(!fresh);
+}
+
+test "IR-derived views incoming formals start at entry duplicate materialization and OOM" {
+    for ([_]bool{ false, true }) |duplicate| for ([_]bool{ false, true }) |fresh| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewParameters, .{ duplicate, fresh });
+    };
+}
+
+const ViewCallCase = enum { reader, writer, disjoint_writer, later_argument, callback, disjoint_callback, unknown };
+fn testViewCalls(allocator: std.mem.Allocator, case: ViewCallCase) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const callback_ty = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const reader = try t.function(&.{t.view});
+    try t.publish(reader, &.{ ins(t.view, .{ .parameter = 0 }), ins(t.unsigned, .{ .array_len = id(0) }), t.unitValue() });
+    const writer = try t.function(&.{t.array});
+    try t.publish(writer, &.{ ins(t.array, .{ .parameter = 0 }), ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }), t.unitValue() });
+    const callback = try t.function(&.{});
+    t.ir.functions.items[@backingInt(callback)].is_closure = true;
+    const captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    t.ir.functions.items[@backingInt(callback)].captures = captures;
+    try t.publish(callback, &.{ ins(t.array, .{ .capture_value = 0 }), ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }), t.unitValue() });
+    const wrapper: ?Ir.FunctionId = if (case == .callback or case == .disjoint_callback) blk: {
+        const function_id = try t.function(&.{ t.view, callback_ty });
+        try t.publish(function_id, &.{ ins(t.view, .{ .parameter = 0 }), ins(callback_ty, .{ .parameter = 1 }), ins(t.unit, .{ .call = .{ .callee = id(1), .args = &.{} } }), ins(t.unsigned, .{ .array_len = id(0) }), t.unitValue() });
+        break :blk function_id;
+    } else null;
+    const entry = try t.function(if (case == .unknown) &.{callback_ty} else &.{});
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(0), // 2
+        ins(t.ir.getFunction(reader).?.ty, .{ .function_ref = reader }),
+        ins(t.unit, .{ .call = .{ .callee = id(3), .args = &.{id(2)} } }),
+        ins(t.unsigned, .{ .array_len = id(2) }),
+        t.unitValue(),
+    };
+    switch (case) {
+        .reader => {},
+        .writer, .disjoint_writer => {
+            code[3] = ins(t.ir.getFunction(writer).?.ty, .{ .function_ref = writer });
+            code[4] = ins(t.unit, .{ .call = .{ .callee = id(3), .args = if (case == .writer) &.{id(0)} else &.{id(1)} } });
+        },
+        .later_argument => {
+            const pair = try t.function(&.{ t.view, t.array });
+            try t.publish(pair, &.{t.unitValue()});
+            code[1] = ins(t.integer, .{ .constant = t.zero });
+            code[3] = ins(t.ir.getFunction(pair).?.ty, .{ .function_ref = pair });
+            code[4] = ins(t.array, .{ .array_set = .{ .array = id(0), .index = id(1), .value = id(1) } });
+            code[5] = ins(t.unit, .{ .call = .{ .callee = id(3), .args = &.{ id(2), id(4) } } });
+        },
+        .callback, .disjoint_callback => {
+            code[3] = ins(callback_ty, .{ .closure_init = .{ .function = callback, .captures = if (case == .callback) &.{id(0)} else &.{id(1)} } });
+            code[4] = ins(t.ir.getFunction(wrapper.?).?.ty, .{ .function_ref = wrapper.? });
+            code[5] = ins(t.unit, .{ .call = .{ .callee = id(4), .args = &.{ id(2), id(3) } } });
+        },
+        .unknown => {
+            code[3] = ins(callback_ty, .{ .parameter = 0 });
+            code[4] = ins(t.unit, .{ .call = .{ .callee = id(3), .args = &.{} } });
+        },
+    }
+    try t.publish(entry, &code);
+    try t.expect(switch (case) {
+        .reader, .disjoint_writer, .disjoint_callback => false,
+        else => true,
+    });
+}
+
+test "IR-derived views source-specific calls callback captures unknown effects and OOM" {
+    for (std.enums.values(ViewCallCase)) |case| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewCalls, .{case});
+    }
+}
+
+fn testViewBranches(allocator: std.mem.Allocator, joined_write: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(1),
+        ins(t.view, .{ .local_slot = id(2) }),
+        ins(t.boolean, .{ .constant = t.yes }),
+        t.slice(0), // then 5
+        ins(t.unit, .{ .local_store = .{ .slot = id(3), .value = id(5) } }),
+        t.unitValue(),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // else 8
+        t.unitValue(),
+        ins(t.unit, .{ .branch = .{ .condition = id(4), .then_start = 5, .else_start = 8, .then_value = id(7), .else_value = id(9) } }),
+        if (joined_write) ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }) else t.unitValue(),
+        ins(t.view, .{ .local_load = id(3) }),
+        ins(t.unsigned, .{ .array_len = id(12) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(joined_write);
+}
+
+fn testViewLoops(allocator: std.mem.Allocator, carried: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .local_slot = id(0) }),
+        ins(t.array, .{ .local_load = id(1) }),
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(3),
+        ins(t.view, .{ .local_slot = id(4) }), // Outer carrier.
+        ins(t.boolean, .{ .constant = t.yes }), // condition 6
+        ins(t.unit, .{ .array_extend = .{ .array = id(2), .rhs = id(3) } }), // body 7
+        ins(t.view, .{ .local_load = id(5) }),
+        ins(t.unsigned, .{ .array_len = id(8) }), // Uses previous iteration's descriptor.
+        t.slice(2),
+        if (carried) ins(t.unit, .{ .local_store = .{ .slot = id(5), .value = id(10) } }) else t.unitValue(),
+        ins(t.unsigned, .{ .array_len = id(10) }),
+        ins(t.unit, .loop_continue),
+        ins(t.unit, .{ .loop = .{ .condition_start = 6, .body_start = 7, .condition = id(6), .body = id(13) } }),
+        ins(t.view, .{ .local_load = id(5) }),
+        ins(t.unsigned, .{ .array_len = id(15) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(carried);
+}
+
+test "IR-derived views CFG sibling isolation joins loop carriers continue definition kills and OOM" {
+    for ([_]bool{ false, true }) |variant| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewBranches, .{variant});
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewLoops, .{variant});
+    }
+}
+
+fn testViewPriorLoans(allocator: std.mem.Allocator, reference: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.array, .{ .local_slot = id(0) }),
+        ins(t.integer, .{ .constant = t.zero }),
+        if (reference) ins(t.unit, .{ .borrow_reserve = id(1) }) else ins(t.unit, .{ .array_loan = .{ .array = id(0), .mutable = true } }),
+        if (reference) ins(t.unit, .{ .borrow_start = .{ .reservation = id(3), .index = id(2) } }) else t.unitValue(),
+        t.slice(0),
+        ins(t.unsigned, .{ .array_len = id(5) }),
+        if (reference) ins(t.unit, .{ .borrow_store = .{ .borrow = id(4), .value = id(2), .path = &.{} } }) else ins(t.unit, .{ .loan_use = id(3) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(true);
+}
+
+test "IR-derived views construction respects existing raw and traversal exclusive loans and OOM" {
+    for ([_]bool{ false, true }) |reference| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewPriorLoans, .{reference});
+}
+
+const ViewChildCase = enum { child_write, projected_clear, parent_replace };
+fn testViewChildren(allocator: std.mem.Allocator, case: ViewChildCase) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const outer = try t.ir.internType(.{ .array = .{ .child = t.array, .mutable = true } });
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(outer, .{ .array_literal = &.{id(0)} }),
+        ins(outer, .{ .local_slot = id(1) }),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(t.array, .{ .array_index = .{ .array = id(1), .index = id(3) } }),
+        t.slice(4),
+        if (case == .projected_clear) ins(t.unit, .{ .borrow_reserve = id(2) }) else t.unitValue(),
+        if (case == .projected_clear) ins(t.unit, .{ .borrow_start = .{ .reservation = id(6), .index = id(3) } }) else t.unitValue(),
+        switch (case) {
+            .projected_clear => ins(t.unit, .{ .array_clear = .{ .target = .{ .borrow = id(7) } } }),
+            .child_write => ins(t.array, .{ .array_set = .{ .array = id(0), .index = id(3), .value = id(3) } }),
+            .parent_replace => ins(outer, .{ .array_set = .{ .array = id(1), .index = id(3), .value = id(0) } }),
+        },
+        ins(t.unsigned, .{ .array_len = id(5) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(case != .parent_replace);
+}
+
+test "IR-derived views child owner projections clear and parent handle replacement under OOM" {
+    for (std.enums.values(ViewChildCase)) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewChildren, .{case});
+}
+
+fn testViewCallableElements(allocator: std.mem.Allocator, same: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const callback = try t.function(&.{});
+    const callback_ty = t.ir.getFunction(callback).?.ty;
+    t.ir.functions.items[@backingInt(callback)].is_closure = true;
+    t.ir.functions.items[@backingInt(callback)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.publish(callback, &.{ ins(t.array, .{ .capture_value = 0 }), ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }), t.unitValue() });
+    const callback_array = try t.ir.internType(.{ .array = .{ .child = callback_ty } });
+    const callback_view = try t.ir.internType(.{ .array_view = callback_ty });
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(0),
+        ins(callback_ty, .{ .closure_init = .{ .function = callback, .captures = if (same) &.{id(0)} else &.{id(1)} } }),
+        ins(callback_array, .{ .array_literal = &.{id(3)} }),
+        ins(callback_view, .{ .array_view_slice = .{ .base = id(4), .start = null, .end = null } }),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(callback_ty, .{ .array_index = .{ .array = id(5), .index = id(6) } }),
+        ins(t.unit, .{ .call = .{ .callee = id(7), .args = &.{} } }),
+        ins(t.unsigned, .{ .array_len = id(2) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(same);
+}
+
+test "IR-derived views retain indexed callable targets and captured owner provenance under OOM" {
+    for ([_]bool{ false, true }) |same| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewCallableElements, .{same});
+}
+
+fn testViewFormatting(allocator: std.mem.Allocator, writes: bool, print: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 7000, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{.{ .name = "items", .ty = t.array, .span = span }});
+    const array = try t.ir.internType(.{ .array = .{ .child = record } });
+    const view = try t.ir.internType(.{ .array_view = record });
+    const text = try t.ir.internType(.string);
+    const text_value = try t.ir.internConstant(.{ .ty = text, .value = .{ .string = "entry" } });
+    const format_ty = try t.ir.internType(.{ .function = .{ .params = &.{record}, .result = text } });
+    const formatter = try t.ir.addFunction("view_formatter", format_ty, span);
+    try t.publish(formatter, &.{
+        ins(record, .{ .parameter = 0 }),
+        if (writes) ins(t.array, .{ .field_read = .{ .base = id(0), .index = 0 } }) else ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(1), .rhs = id(1) } }),
+        ins(text, .{ .constant = text_value }),
+    });
+    try t.ir.setTypeFormatting(record, "ViewEntry", formatter);
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(0),
+        ins(record, .{ .record_init = &.{id(0)} }),
+        ins(array, .{ .array_literal = &.{id(2)} }),
+        ins(view, .{ .array_view_slice = .{ .base = id(3), .start = null, .end = null } }),
+        if (print) ins(t.unit, .{ .print = .{ .args = &.{id(4)}, .newline = false } }) else ins(text, .{ .to_string = id(4) }),
+        ins(t.unsigned, .{ .array_len = id(1) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(writes);
+}
+
+test "IR-derived views formatting hooks are checked for printing and conversion under OOM" {
+    for ([_]bool{ false, true }) |writes| for ([_]bool{ false, true }) |print| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, print });
+    };
+}
+
+const ViewUseCase = enum { length, index, iteration_length, equal_length, print, text, clone, extremum };
+fn testViewConsumers(allocator: std.mem.Allocator, case: ViewUseCase) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const text = try t.ir.internType(.string);
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(0),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }),
+        switch (case) {
+            .length => ins(t.unsigned, .{ .array_len = id(1) }),
+            .index => ins(t.integer, .{ .array_index = .{ .array = id(1), .index = id(2) } }),
+            .iteration_length => ins(t.integer, .{ .iteration_len = id(1) }),
+            .equal_length => ins(t.boolean, .{ .iteration_equal_length = .{ .lhs = id(1), .rhs = id(0) } }),
+            .print => ins(t.unit, .{ .print = .{ .args = &.{id(1)}, .newline = false } }),
+            .text => ins(text, .{ .to_string = id(1) }),
+            .clone => ins(t.array, .{ .value_clone = id(1) }),
+            .extremum => ins(t.integer, .{ .extremum = .{ .maximum = false, .array = true, .args = &.{id(1)} } }),
+        },
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(true);
+}
+
+test "IR-derived views every runtime consumer retains its loan without markers under OOM" {
+    for (std.enums.values(ViewUseCase)) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewConsumers, .{case});
+}
+
+fn testViewReferenceParameters(allocator: std.mem.Allocator, expired: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const reference = try t.ir.internType(.{ .reference = .{ .child = t.integer, .mutable = true } });
+    const entry = try t.function(&.{ t.view, reference });
+    var code = [_]Ir.Instruction{
+        ins(t.unit, .{ .reference_parameter = .{ .index = 1, .ty = reference } }),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(t.unit, .{ .borrow_store = .{ .borrow = id(0), .value = id(1), .path = &.{} } }),
+        ins(t.view, .{ .parameter = 0 }),
+        ins(t.unsigned, .{ .array_len = id(3) }),
+        t.unitValue(),
+    };
+    if (expired) {
+        code[2] = ins(t.view, .{ .parameter = 0 });
+        code[3] = ins(t.unsigned, .{ .array_len = id(2) });
+        code[4] = ins(t.unit, .{ .borrow_store = .{ .borrow = id(0), .value = id(1), .path = &.{} } });
+    }
+    try t.publish(entry, &code);
+    try t.expect(!expired);
+}
+
+test "IR-derived views incoming scalar references may designate elements and respect last use under OOM" {
+    for ([_]bool{ false, true }) |expired| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewReferenceParameters, .{expired});
 }

@@ -47,7 +47,7 @@ runtime is emitted for managed values and closures; programs using only scalars
 and ordinary functions retain scalar-only emission.
 See the [runtime API and root discipline](src/runtime/README.md) for layout, C
 boundary, OOM, testing, and unsupported-reference contracts. Array slicing returns
-independent copied values; array views and general pointers remain deferred.
+readonly borrowed views; general pointers and escaping views remain deferred.
 Bounded explicit local references and array-element borrowing are supported below. Immutable UTF-8 strings are supported below.
 
 ```sh
@@ -702,8 +702,8 @@ formatting does not make those forms executable. Array formatting does not check
 expected literal types, scope, mutability, or whether a base is an array; it does
 not extend global initialization rules or add new language semantics. Other members,
 indexed compound stores and stores through computed bases remain unsupported.
-Array views, general pointers (beyond bounded local references), other unsupported
-memory/container forms, labels, iterator/other unsupported loop forms, attributes, quoted identifiers,
+Mutable/escaping array views, general pointers (beyond bounded local references),
+other unsupported memory/container forms, labels, iterator/other unsupported loop forms, attributes, quoted identifiers,
 BOMs and shebangs remain unsupported or invalid. Unsupported syntax is reported
 without modifying the file. Formatted output is reparsed and checked for structural,
 token, and comment preservation before atomic replacement; any failed preservation
@@ -1358,8 +1358,8 @@ not runtime expressions or a new compile-time evaluator. See
 Ordinary array transfers copy a stable one-word object handle, regardless of
 last use. Structs/unions remain inline shallow values: their array fields share
 handles. Scalars, enums and ranges copy by value; strings copy shared immutable
-descriptors. Only explicit `@clone` and the currently retained copied-slice
-behavior detach array storage. Array defaults materialize separately per constructor.
+descriptors. Only explicit `@clone` detaches array storage; slicing borrows a
+readonly view without copying elements. Array defaults materialize separately per constructor.
 
 The earlier last-use copy-elimination work is not the production array ownership
 contract. Precise GC roots and payload validity checks remain required; temporary
@@ -1367,8 +1367,8 @@ roots may conservatively retain objects until slot reuse or function exit.
 The large struct/union reference-callsite audit is still pending.
 
 Copy-on-write is a **deferred, unaccepted proposal**, not the chosen implementation.
-Capacity reuse, stack promotion, `Seq`, explicit `@move`, truncation and final
-slice views remain deferred; shared handles do not approve those designs.
+Capacity reuse, stack promotion, `Seq`, explicit `@move`, truncation, mutable views
+and escaping views remain deferred; shared handles do not approve those designs.
 
 #### Mutable method receivers
 
@@ -1892,7 +1892,7 @@ operations remain available through demand specialization. See
 
 #### Array helpers
 
-`std.array.flatMap(items: []T, convert: (T) -> []U) -> []U` flattens callback
+`std.array.flatMap(items: &[T], convert: (T) -> []U) -> []U` flattens callback
 arrays by one layer, retaining source and per-result order. It invokes the callback
 once per element (never for empty input); empty results contribute no elements.
 Arguments are eager and values retain ordinary shared-array handles and
@@ -1900,7 +1900,7 @@ closure environments. Callback failure stops traversal. This ordinary Nov helper
 uses existing append behavior, with no new allocation/performance guarantee. See
 [`tests/array-flat-map.nov`](tests/array-flat-map.nov).
 
-`std.array.reverse(items: []T) -> []T` returns a reversed copy without changing
+`std.array.reverse(items: &[T]) -> []T` returns a reversed copy without changing
 its input. All storable element types work; nested array handles remain shared,
 while immutable strings and closure environments retain their usual sharing.
 Empty/singleton inputs work. This is ordinary Nov code using existing indexing and
@@ -1937,27 +1937,31 @@ Filtered: 6 8
 Folded: 14
 ```
 
-Signatures below use `T`/`U` for inferred backtick type variables:
+Readonly collection inputs use `&[T]`; owned arrays borrow their full contents
+at call sites, while slice arguments pass their existing windows without copying.
+Returned arrays remain owned. Typed helper aliases must name view parameters;
+function/callback signatures stay invariant. Signatures below use `T`/`U` for
+inferred backtick type variables:
 
-- `map(items: []T, convert: (T) -> U) -> []U` converts each element.
-- `filter(items: []T, predicate: (T) -> bool) -> []T` retains matching elements
+- `map(items: &[T], convert: (T) -> U) -> []U` converts each element.
+- `filter(items: &[T], predicate: (T) -> bool) -> []T` retains matching elements
   in their original order.
-- `fold(items: []T, initial: U, combine: (U, T) -> U) -> U` folds left from the
+- `fold(items: &[T], initial: U, combine: (U, T) -> U) -> U` folds left from the
   seed: `combine(combine(initial, items[0]), items[1])`, and so on.
 
-- `any(items: []T, predicate: (T) -> bool) -> bool` stops at the first true result.
-- `all(items: []T, predicate: (T) -> bool) -> bool` stops at the first false result.
-- `find(items: []T, predicate: (T) -> bool) -> Option(T)` returns the first match.
-- `findLast(items: []T, predicate: (T) -> bool) -> Option(T)` visits from the end,
+- `any(items: &[T], predicate: (T) -> bool) -> bool` stops at the first true result.
+- `all(items: &[T], predicate: (T) -> bool) -> bool` stops at the first false result.
+- `find(items: &[T], predicate: (T) -> bool) -> Option(T)` returns the first match.
+- `findLast(items: &[T], predicate: (T) -> bool) -> Option(T)` visits from the end,
   stopping immediately at the last matching element and returning it by value.
-- `take(items: []T, count: uint) -> []T` keeps the first `min(count, @len(items))` elements.
-- `drop(items: []T, count: uint) -> []T` discards those elements, keeping the remainder.
-- `findIndex(items: []T, predicate: (T) -> bool) -> Option(uint)` returns the first
+- `take(items: &[T], count: uint) -> []T` keeps the first `min(count, @len(items))` elements.
+- `drop(items: &[T], count: uint) -> []T` discards those elements, keeping the remainder.
+- `findIndex(items: &[T], predicate: (T) -> bool) -> Option(uint)` returns the first
   matching zero-based index; indices use pointer-sized unsigned `uint`.
-- `each(items: []T, action: (T) -> void) -> void` visits every element without
+- `each(items: &[T], action: (T) -> void) -> void` visits every element without
   building a result array. A nonvoid callback is an error, not silently discarded.
 
-- `sort(items: []T, less: (T, T) -> bool) -> []T` returns an independent stable
+- `sort(items: &[T], less: (T, T) -> bool) -> []T` returns an independent stable
   sorted copy, leaving the source unchanged. The comparator is required:
   `less(a, b)` means `a` belongs before `b`; `a < b` gives ascending numeric order
   and `a > b` gives descending order. Supply a consistent strict ordering; elements
@@ -2286,11 +2290,11 @@ let main: () -> void = {
   @println(a[0], original[-1], @len(a)) ; 99 23 1
   ```
 - **Tracked cost — broader optimization deferred.** Ordinary handle transfers
-  do not recursively copy. Explicit graph cloning and retained copied slices can
-  still be expensive. Append currently allocates fresh backing in the same stable
+  do not recursively copy. Explicit graph cloning can still be expensive;
+  readonly slices borrow without copying elements. Append currently allocates fresh backing in the same stable
   object; capacity reuse and amortized constant-time growth are not promised.
   COW is a deferred **unaccepted proposal**; stack promotion, `Seq`, `@move`,
-  truncation and final slice views remain deferred. Compiler roots may retain
+  truncation, mutable views and escaping views remain deferred. Compiler roots may retain
   temporary objects until instruction-slot reuse or function return.
 - Ordinary array copies share element storage. Record elements copy inline and
   shallowly, including shared nested array handles and immutable strings. Indexing
@@ -2323,9 +2327,9 @@ let main: () -> void = {
   backing. Truncation, capacity APIs and initialization on length growth remain
   deferred. `@len(values)` is not assignable; `values = []` rebinds a mutable array
   to an empty value rather than retaining its buffer. Array equality compares
-  lengths and then elements recursively. Slicing returns copied arrays (see
-  [Slice](#slice)); no array views, pointer elements, escaping references or capacity
-  API is delivered. Array globals support data-only initialization. Bounded value/reference iteration is
+  lengths and then elements recursively. Slicing returns readonly borrowed views
+  (see [Slice](#slice)); mutable/escaping views, pointer elements, escaping references
+  and capacity APIs remain unsupported. Array globals support data-only initialization. Bounded value/reference iteration is
   supported (see [Loop](#loop)). The formatter supports
   the array syntax described above without extending these semantics.
   Arrays print/interpolate as `[a, b]` when their elements are recursively
@@ -2624,12 +2628,27 @@ A broader bind operator remains a separate future proposal.
 
 ## Slice
 
-Array slicing returns the **same `[]T` type as the base**, with fresh, recursively
-independent array storage, not a borrow or view. All ordinary storable element
-types work. Nested array backing is copied recursively, including arrays in
-records and active union payloads; immutable strings and closure environments
-retain their ordinary sharing rules. Strings still use
-[immutable scalar-offset shared views](#strings), without copying bytes.
+Array slicing returns a **readonly borrowed view `&[T]`**, without allocating or
+copying elements. It retains the original array object plus an offset and length.
+`&[T]` is distinct from owning `[]T` / `[]mut T` and from `&[]T`, which borrows
+an array-handle binding. All ordinary storable element types work; child types and
+capabilities are preserved exactly. Strings still use
+[immutable scalar-offset shared views](#strings).
+
+```nov
+let mut items = [1, 2, 3, 4]
+let middle: &[int] = items[1..3]
+@println(middle) ; [2, 3]
+let mut independent = @clone(middle)
+independent[0] = 9
+@println(items) ; [1, 2, 3, 4]
+```
+
+Views support indexing, subslicing, value iteration/zip, `@len`, printing with
+nested converters, and explicit `@clone(view)` to an owned array. Readonly array
+helpers take `&[T]`; passing an owned array to a view parameter or annotated view
+binding borrows its full contents without copying. Function/callback signatures
+remain invariant; a callback taking `[]T` is not a callback taking `&[T]`.
 
 Supported forms include `items[start..end]`, `items[..end]`, `items[start..]`
 and `items[..]`, with either exclusive `..` or inclusive `..=`:
@@ -2644,28 +2663,37 @@ and `items[..]`, with either exclusive `..` or inclusive `..=`:
   empty when those bounds normalize validly. An empty array accepts `empty[..]`
   and `empty[..=]`, but `empty[..=0]` panics.
 - Invalid bounds panic with `array slice out of bounds` in every runtime mode.
-  Known-data global initializers support slicing; reached invalid bounds are
+  Known-data global initializers may consume temporary slices with `@len` or
+  `@clone`; a view itself cannot be stored globally. Reached invalid bounds are
   rejected at compile time.
 
-The base is evaluated and snapshotted first, then start and end are evaluated
-once, left to right. Bound effects cannot change the captured base. `@TypeOf`
-validates the base and bound types without executing effects or evaluating
-out-of-bounds accesses/slices; `@TypeOf(items[..])` is the base's `[]T` type.
+The base handle is evaluated first, then start and end once, left to right.
+Rebinding the base variable during bound evaluation cannot redirect the captured
+object. Bounds are normalized against that object's length after bound effects;
+the readonly loan begins when the view is constructed. `@TypeOf` validates types
+without running effects or checking bound values; `@TypeOf(items[..])` is `&[T]`.
 
-A slice expression is not a writable lvalue and cannot be borrowed as an array
-view. Use an explicit `@clone` into `[]mut T` to edit a readonly slice result. References
-require explicit dereferencing, as in `r.*[1..]`; slicing does not implicitly
-autodereference `r`. The parser does **not** support a direct array-literal
-suffix such as `[1, 2][..]`; use a named array or an explicitly typed `@as`
-expression instead. No grammar expansion is introduced.
+A live view prevents mutation/resizing of the whole source object through any
+alias, even outside the selected region or for an empty view. Multiple readonly
+views may overlap. Loans end at provable last use; a mutable view binding can be
+rebound without modifying elements. Rebinding an owning-array variable leaves
+existing views attached to its old object. GC roots retain that object; the
+compiler never traces an interior pointer as a root.
 
-The ordinary user-library `std.array.reduce` can iterate `items[1..]` after
-seeding from the first element. This is not an optimization: slicing retains its
-copied-value behavior and can recursively copy arrays; ordinary later transfers
-share handles. Final slice views remain deferred and unapproved. See
-[`tests/array-slices.nov`](tests/array-slices.nov) (five tests),
-`zig build test-cli-array-slices`, and the existing
-[`tests/array-reduce.nov`](tests/array-reduce.nov) regression.
+Initially views are local/call-scoped: returning, capturing, storing in arrays,
+structs/unions or globals, reference-to-view construction, and foreign ABI use
+reject. View-valued conditional/match/loop results are not yet supported; local
+view assignments inside those control-flow constructs work. Mutation, append,
+`@clear`, reference iteration, and equality on views are unsupported. Use
+`@clone(view)` for owned storage, mutable elements, or structural comparisons.
+Mutable-view construction syntax remains deferred.
+
+References require explicit dereferencing, as in `r.*[1..]`. Array literals can
+be indexed/sliced directly: `[1, 2][0]` and `[1, 2][..]` both work. The ordinary
+`std.array.reduce` traverses `items[1..]` without copying its tail. See
+[`tests/array-views.nov`](tests/array-views.nov),
+[`tests/array-slices.nov`](tests/array-slices.nov), and
+`zig build test-cli-array-views test-cli-array-slices`.
 
 ## Range
 
@@ -2936,8 +2964,8 @@ advances to the next element. With `else`, value breaks and exhaustion results
 must match exactly; without `else`, these loops yield `void` and reject value
 breaks. The item is scoped to the body, and `else` is outside the completed
 loop's control scope. See [`tests/iteration.nov`](tests/iteration.nov).
-General iterator protocols, array views and labels remain unsupported; copied
-array slices are ordinary `[]T` iteration sources. This does not enable arbitrary
+Readonly array views are value-iteration sources. General iterator protocols,
+mutable/reference view iteration and labels remain unsupported. This does not enable arbitrary
 library-container iteration.
 
 ### Zip iteration and indices
@@ -2988,7 +3016,7 @@ these limits (see also [Range](#range)).
 
 ```nov
 ; items can be a supported array or a string; type is inferred
-; copied array slices work as arrays; array views and general iterators are not supported
+; readonly array views also work; general iterators are not supported
 loop item in items {}
 
 ; n takes values [0;10[
@@ -3789,7 +3817,7 @@ The base, start and end evaluate once, left to right. Slicing returns an immutab
 allocation-free UTF-8 view sharing the original GC owner, without copying bytes;
 even a small view retains the full allocation. `@len(text)` still counts Unicode scalars.
 For example, `"é😀x"[1..-1] == "😀"`. Unlike these string views,
-[array slices](#slice) recursively copy array storage. See
+[array slices](#slice) borrow readonly array views, initially without escape support. See
 [`tests/string-slices.nov`](tests/string-slices.nov).
 
 For editing, keep the distinction between a mutable binding and mutable storage:
@@ -4163,8 +4191,9 @@ value explicitly; cloning does not extend a borrow or duplicate exclusive access
 `@TypeOf(@clone(expression))` validates the operand without running its effects.
 
 Ordinary assignments, arguments, returns and captures share stable array handles.
-Explicit cloning and retained copied slices are the only array-detachment
-boundaries; cloning does not clone strings or closure environments.
+Explicit cloning is the array-detachment boundary; `@clone(view)` materializes
+an owned array and recursively detaches its elements. Cloning does not clone
+strings or closure environments.
 See [`tests/clone.nov`](tests/clone.nov) and `zig build test-cli-clone`.
 
 ### Minimum and maximum

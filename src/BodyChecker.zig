@@ -228,7 +228,7 @@ pub fn inferClosureType(module: *Module, ir: *Ir, ref: GenericFunctions.Ref, exp
             try context.bindings.put(module.allocator, capture.name, .{ .known = .{ .ty = capture.ty }, .name_span = span, .mutable = capture.mutable, .template = template });
         }
         const result = (try context.probe(descriptor.body, 0)) orelse (try context.probeDefault(descriptor.body, 0)) orelse break :probe_result;
-        if (ir.getType(result.ty).? == .reference) break :probe_result;
+        if (ir.getType(result.ty).? == .reference or ir.getType(result.ty).? == .array_view) break :probe_result;
         concrete = try ir.internType(.{ .function = .{ .params = params.items, .result = result.ty } });
     }
     if (concrete != null) descriptor.body = 0;
@@ -266,6 +266,10 @@ fn checkInner(module: *Module, ir: *Ir, types: []const ?Ir.TypeId, id: Module.De
     const type_id = (if (sema) |analysis| try analysis.requestType(module, id) else types[tableIndex(module, id)]) orelse return false;
     const ty = ir.getType(type_id) orelse return error.InvalidTypeId;
     if (ty != .function) return error.InvalidTypeId;
+    if (ir.getType(ty.function.result).? == .array_view) {
+        try module.diagnostics.append(module.allocator, .{ .tag = .unsupported_borrow, .span = declaration.name_span });
+        return false;
+    }
     if (declaration.is_test and (ty.function.params.len != 0 or ir.getType(ty.function.result).? != .void or declaration.noreturn)) {
         try module.diagnostics.append(module.allocator, .{ .tag = .invalid_test_signature, .span = declaration.name_span });
         return false;
@@ -528,7 +532,7 @@ pub const QueryValidation = struct {
     pub fn printable(self: *QueryValidation, module: *Module, node: Ast.Node.Index, ty: Ir.TypeId) Error!bool {
         const scalar = self.ir.getType(ty).?;
         var context: Context = .{ .module = module, .ir = &self.ir, .types = &.{}, .probing = true };
-        if (scalar != .boolean and scalar != .integer and scalar != .float and scalar != .string and scalar != .rune and scalar != .array and scalar != .range and scalar != .record and scalar != .enumeration) {
+        if (scalar != .boolean and scalar != .integer and scalar != .float and scalar != .string and scalar != .rune and scalar != .array and scalar != .array_view and scalar != .range and scalar != .record and scalar != .enumeration) {
             _ = try context.fail(.unsupported_interpolation_type, node, null);
             return false;
         }
@@ -711,7 +715,7 @@ const Context = struct {
         if (self.ownBinding(name)) |binding| return binding;
         const parent = self.parent orelse return null;
         const outer = (try parent.captureBinding(name, node)) orelse return null;
-        if (outer.borrowed) {
+        if (outer.borrowed or self.ir.getType(outer.known.ty).? == .array_view) {
             _ = try self.fail(.unsupported_borrow, node, outer.name_span);
             return null;
         }
@@ -990,6 +994,7 @@ const Context = struct {
             const template = try self.templateDescriptor(proto_node, body_node);
             break :blk try inferClosureType(self.module, self.ir, self.inferenceReference(.{ .module = self.module, .local = &template.info }), if (expected) |want| want.ty else null, self.span(node));
         } else try self.resolveType(function.proto.ast.proto_node)) orelse return null;
+        if (self.ir.getType(self.ir.getType(ty).?.function.result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.ir.getType(self.ir.getType(ty).?.function.result).? == .reference) return self.fail(.borrow_escape, node, null);
         if (try self.fit(ty, expected, node) == null) return null;
         // Pool growth while checking nested bodies must not invalidate signatures.
@@ -2291,6 +2296,7 @@ const Context = struct {
                 if (!source.live) return source;
                 element.* = if (try q.typeOf(item, depth + 1)) |known| switch (c.ir.getType(known.ty).?) {
                     .array => |array| .{ .ty = array.child },
+                    .array_view => |child| .{ .ty = child },
                     .range => |ty| .{ .ty = ty },
                     .string => .{ .ty = try c.ir.internType(.rune) },
                     else => null,
@@ -3113,6 +3119,7 @@ const Context = struct {
         switch (nominal) {
             .boolean, .integer, .float, .rune, .string => return true,
             .array => |element| return self.registerPrintable(node, element.child, visited, false),
+            .array_view => |child| return self.registerPrintable(node, child, visited, false),
             .range => |element| return self.ir.getType(element).? == .integer,
             .record, .enumeration => {},
             else => {
@@ -3169,7 +3176,7 @@ const Context = struct {
         if (remaining == 0) return false;
         const ast = &self.module.source.ast;
         const tag = ast.nodes.items(.tag)[node];
-        if ((tag == .range and ast.nodes.items(.data)[node].lhs == 0) or tag == .array_type or tag == .fn_proto or tag == .fn_proto_one) return true;
+        if ((tag == .range and ast.nodes.items(.data)[node].lhs == 0) or tag == .array_type or tag == .array_view_type or tag == .fn_proto or tag == .fn_proto_one) return true;
         var root = node;
         while (ast.nodes.items(.tag)[root] == .field_access) root = ast.nodes.items(.data)[root].lhs;
         if (ast.nodes.items(.tag)[root] == .identifier) {
@@ -3212,6 +3219,7 @@ const Context = struct {
             .integer => |integer| try std.fmt.allocPrint(a, "{s}{d}", .{ if (integer.signedness == .signed) "i" else "u", integer.bits }),
             .float => |bits| try std.fmt.allocPrint(a, "f{d}", .{bits}),
             .array => |array| try std.fmt.allocPrint(a, "[]{s}{s}", .{ if (array.mutable) "mut " else "", try self.printedTypeName(array.child, remaining - 1) }),
+            .array_view => |child| try std.fmt.allocPrint(a, "&[{s}]", .{try self.printedTypeName(child, remaining - 1)}),
             .reference => |reference| try std.fmt.allocPrint(a, "&{s}{s}", .{ if (reference.mutable) "mut " else "", try self.printedTypeName(reference.child, remaining - 1) }),
             .range => |element| try std.fmt.allocPrint(a, "..{s}", .{try self.printedTypeName(element, remaining - 1)}),
             .function => |function| blk: {
@@ -3451,7 +3459,14 @@ const Context = struct {
         const hint = (try self.probe(argument, depth + 1)) orelse blk: {
             if (expected) |want| {
                 const target = self.ir.getType(want.ty).?;
-                if (target == .array) break :blk Known{ .ty = try self.ir.internType(.{ .array = .{ .child = target.array.child } }), .annotation = want.annotation };
+                if (target == .array) {
+                    const slicing = self.module.source.ast.nodes.items(.tag)[argument] == .slice;
+                    const ty = if (slicing)
+                        try self.ir.internType(.{ .array_view = target.array.child })
+                    else
+                        try self.ir.internType(.{ .array = .{ .child = target.array.child } });
+                    break :blk Known{ .ty = ty, .annotation = want.annotation };
+                }
             }
             break :blk expected;
         };
@@ -3459,11 +3474,13 @@ const Context = struct {
         const source = (try self.projection(argument, hint, depth + 1)) orelse return null;
         if (self.terminated) return if (expected) |want| want.ty else source;
         if (self.ir.getType(source).? == .reference) return self.fail(.unsupported_borrow, argument, null);
-        var result = source;
+        const source_type = self.ir.getType(source).?;
+        var result = if (source_type == .array_view) try self.ir.internType(.{ .array = .{ .child = source_type.array_view } }) else source;
         if (expected) |want| {
             const from = self.ir.getType(source).?;
             const to = self.ir.getType(want.ty).?;
-            if (from == .array and to == .array and from.array.child == to.array.child) result = want.ty;
+            if (to == .array and ((from == .array and from.array.child == to.array.child) or
+                (from == .array_view and from.array_view == to.array.child))) result = want.ty;
         }
         if (try self.fit(result, expected, node) == null) return null;
         if (self.emitter) |emitter| try emitter.record(node, result, self.irSpan(node), .{ .value_clone = try emitter.value(argument) });
@@ -3497,7 +3514,7 @@ const Context = struct {
         if (args.len == 1) {
             const known = (try self.probe(args[0], depth + 1)) orelse return null;
             const ty = self.ir.getType(known.ty).?;
-            return if (ty == .array) .{ .ty = ty.array.child } else null;
+            return if (ty == .array) .{ .ty = ty.array.child } else if (ty == .array_view) .{ .ty = ty.array_view } else null;
         }
         // Search every exact sibling before allowing any soft numeric defaults.
         const defaulting = self.defaulting;
@@ -3521,7 +3538,11 @@ const Context = struct {
         if (args.len == 0) return self.fail(.argument_count_mismatch, node, null);
         const candidate = (try self.probeExtremum(args, depth)) orelse expected orelse (try self.probeDefault(node, depth)) orelse return self.fail(.literal_needs_type, node, null);
         const array = args.len == 1;
-        const argument: Known = if (array) .{ .ty = try self.ir.internType(.{ .array = .{ .child = candidate.ty } }) } else candidate;
+        const argument: Known = if (array) blk: {
+            const operand = try self.probe(args[0], depth + 1);
+            if (operand) |known| if (self.ir.getType(known.ty).? == .array_view) break :blk known;
+            break :blk .{ .ty = try self.ir.internType(.{ .array = .{ .child = candidate.ty } }) };
+        } else candidate;
         const scalar = self.ir.getType(candidate.ty).?;
         const hook = switch (scalar) {
             .integer, .float => null,
@@ -3707,7 +3728,8 @@ const Context = struct {
                 if (ast.nodes.items(.tag)[data.lhs] == .enum_literal) break :blk null;
                 const base = (try self.probe(data.lhs, depth + 1)) orelse break :blk null;
                 break :blk switch (self.ir.getType(base.ty).?) {
-                    .array, .string => base,
+                    .array => |array| .{ .ty = try self.ir.internType(.{ .array_view = array.child }) },
+                    .array_view, .string => base,
                     else => null,
                 };
             },
@@ -3719,6 +3741,7 @@ const Context = struct {
                 const ty = self.ir.getType(array.ty).?;
                 break :blk switch (ty) {
                     .array => .{ .ty = ty.array.child },
+                    .array_view => |child| .{ .ty = child },
                     .string => .{ .ty = try self.ir.internType(.rune) },
                     else => null,
                 };
@@ -3863,7 +3886,9 @@ const Context = struct {
                 if (self.isClone(call.ast.fn_expr)) {
                     if (call.ast.args.len != 1) break :blk null;
                     const known = (try self.probe(call.ast.args[0], depth + 1)) orelse break :blk null;
-                    if (self.ir.getType(known.ty).? == .reference) break :blk null;
+                    const source = self.ir.getType(known.ty).?;
+                    if (source == .reference) break :blk null;
+                    if (source == .array_view) break :blk .{ .ty = try self.ir.internType(.{ .array = .{ .child = source.array_view } }) };
                     break :blk known;
                 }
                 if (self.isClear(call.ast.fn_expr)) break :blk .{ .ty = try self.ir.internType(.void) };
@@ -3949,22 +3974,6 @@ const Context = struct {
             if (self.ir.getType(want.ty).? != .integer) return self.fail(.operator_not_supported, node, want.annotation);
         }
         return self.fail(.literal_needs_type, lhs, null);
-    }
-
-    // Slice isolation remains separate from ordinary shared-handle transfers.
-    fn snapshotSlice(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId) Error!void {
-        if (!try self.ir.needsArrayCopy(ty)) return;
-        if (self.emitter) |emitter| {
-            var value = try emitter.value(node);
-            while (emitter.instructions.items[@backingInt(value)].op == .array_readonly)
-                value = emitter.instructions.items[@backingInt(value)].op.array_readonly;
-            switch (emitter.instructions.items[@backingInt(value)].op) {
-                .array_clone, .value_clone, .array_literal, .array_slice, .array_set, .array_append, .record_init, .union_init, .call, .branch, .loop => return,
-                else => {},
-            }
-            const copy = try emitter.append(ty, self.irSpan(node), .{ .array_clone = try emitter.value(node) });
-            try emitter.values.put(emitter.allocator, node, copy);
-        }
     }
 
     // Only selected results are readonly; earlier effects retain ordinary checks.
@@ -4072,8 +4081,8 @@ const Context = struct {
                 const start = if (bounds.start != 0) try emitter.value(bounds.start) else null;
                 const end = if (bounds.end != 0) try emitter.value(bounds.end) else null;
                 const inclusive = ast.tokens.items(.tag)[ast.nodes.items(.main_token)[data.rhs]] == .period_period_equal;
-                break :blk if (self.ir.getType(ty).? == .array)
-                    .{ .array_slice = .{ .base = base, .start = start, .end = end, .inclusive = inclusive } }
+                break :blk if (self.ir.getType(ty).? == .array_view)
+                    .{ .array_view_slice = .{ .base = base, .start = start, .end = end, .inclusive = inclusive } }
                 else
                     .{ .string_slice = .{ .base = base, .start = start, .end = end, .inclusive = inclusive } };
             },
@@ -4792,6 +4801,7 @@ const Context = struct {
         }
         if (try self.validateMatchPatterns(node, subjects, depth) == null) return null;
         const result = (try self.matchProngs(node, match.cases, subjects, hint, depth + 1)) orelse return null;
+        if (self.ir.getType(result.ty).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| try emitter.values.put(emitter.allocator, node, result.value.?);
         return self.fit(result.ty, expected, node);
     }
@@ -4868,7 +4878,7 @@ const Context = struct {
                 const ty = (try self.printExpression(embedded, depth + 1)) orelse return null;
                 if (self.terminated) return self.fit(string, expected, node);
                 const scalar = self.ir.getType(ty).?;
-                if (scalar != .boolean and scalar != .integer and scalar != .float and scalar != .string and scalar != .rune and scalar != .array and scalar != .range and scalar != .record and scalar != .enumeration) return self.interpolationError(.unsupported_interpolation_type, .{ .source = location.source, .start = location.start + @as(u32, @intCast(start)), .end = location.start + @as(u32, @intCast(offset)) });
+                if (scalar != .boolean and scalar != .integer and scalar != .float and scalar != .string and scalar != .rune and scalar != .array and scalar != .array_view and scalar != .range and scalar != .record and scalar != .enumeration) return self.interpolationError(.unsupported_interpolation_type, .{ .source = location.source, .start = location.start + @as(u32, @intCast(start)), .end = location.start + @as(u32, @intCast(offset)) });
                 if (!try self.convertPrintable(embedded, ty)) return null;
                 if (self.emitter) |emitter| {
                     const converted = try emitter.append(string, self.irSpan(node), .{ .to_string = try emitter.value(embedded) });
@@ -4939,6 +4949,7 @@ const Context = struct {
             (if (ast.nodes.items(.tag)[node] == .range) try self.probeDefault(node, depth) else null) orelse return null;
         return switch (self.ir.getType(known.ty).?) {
             .array => |array| .{ .ty = array.child },
+            .array_view => |child| .{ .ty = child },
             .range => |ty| .{ .ty = ty },
             .string => .{ .ty = try self.ir.internType(.rune) },
             else => null,
@@ -5049,7 +5060,7 @@ const Context = struct {
             const reservation = try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = source.owner.?.slot.? });
             binding.borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(source.ty).?.array.mutable, .iteration = source.traversal_loan } });
         } else binding.value = switch (self.ir.getType(source.ty).?) {
-            .array => try emitter.append(source.element, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(source.node), .index = index } }),
+            .array, .array_view => try emitter.append(source.element, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(source.node), .index = index } }),
             .string => try emitter.append(source.element, self.irSpan(node), .{ .string_decode = .{ .array = try emitter.value(source.node), .index = index } }),
             .range => index,
             else => unreachable,
@@ -5119,6 +5130,7 @@ const Context = struct {
             const source = self.ir.getType(ty).?;
             const element = switch (source) {
                 .array => |array| array.child,
+                .array_view => |child| child,
                 .range => |element| element,
                 .string => try self.ir.internType(.rune),
                 else => return self.fail(.unsupported_iteration, source_node, null),
@@ -5218,7 +5230,7 @@ const Context = struct {
                     const reservation = if (loop.continuation != 0) try emitter.append(unit, location_span, .{ .borrow_reserve = state.owner.?.slot.? }) else state.loan.?;
                     loan = try emitter.append(unit, location_span, .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = self.ir.getType(state.ty).?.array.mutable, .iteration = state.traversal_loan } });
                 } else value = switch (self.ir.getType(state.ty).?) {
-                    .array => try emitter.append(state.element, location_span, .{ .array_index = .{ .array = try emitter.value(state.node), .index = index } }),
+                    .array, .array_view => try emitter.append(state.element, location_span, .{ .array_index = .{ .array = try emitter.value(state.node), .index = index } }),
                     .string => try emitter.append(state.element, location_span, .{ .string_decode = .{ .array = try emitter.value(state.node), .index = index } }),
                     .range => index,
                     else => unreachable,
@@ -5272,6 +5284,7 @@ const Context = struct {
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
+        if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| {
             try emitter.record(node, result, location_span, .{ .loop = .{
                 .condition_start = condition_start,
@@ -5316,11 +5329,12 @@ const Context = struct {
         };
         if (self.terminated) return if (expected) |want| want.ty else unit;
         const source = self.ir.getType(source_type).?;
-        if (source != .range and source != .array and source != .string) return self.fail(.unsupported_iteration, loop.source, null);
+        if (source != .range and source != .array and source != .array_view and source != .string) return self.fail(.unsupported_iteration, loop.source, null);
         const sequence = source != .range;
         const index_type = if (sequence) try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } }) else source.range;
         const element_type = switch (source) {
             .array => |ty| ty.child,
+            .array_view => |child| child,
             .string => try self.ir.internType(.rune),
             .range => |ty| ty,
             else => unreachable,
@@ -5422,7 +5436,7 @@ const Context = struct {
             if (by_ref) {
                 const reservation = if (loop.continuation != 0) try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = owner.?.slot.? }) else loan.?;
                 element_loan = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = index, .mutable = source.array.mutable, .iteration = traversal_loan } });
-            } else current = if (source == .array)
+            } else current = if (source == .array or source == .array_view)
                 try emitter.append(element_type, self.irSpan(node), .{ .array_index = .{ .array = try emitter.value(loop.source), .index = index } })
             else if (source == .string)
                 try emitter.append(element_type, self.irSpan(node), .{ .string_decode = .{ .array = try emitter.value(loop.source), .index = index } })
@@ -5483,6 +5497,7 @@ const Context = struct {
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
+        if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| {
             try emitter.record(node, result, self.irSpan(node), .{ .loop = .{
                 .condition_start = condition_start,
@@ -5511,6 +5526,7 @@ const Context = struct {
         defer self.region = parent_region;
         var source_expected = expected;
         var readonly_result: ?Ir.TypeId = null;
+        var view_result: ?Ir.TypeId = null;
         if (expected) |want| {
             const target = self.ir.getType(want.ty).?;
             const contextual = switch (self.module.source.ast.nodes.items(.tag)[node]) {
@@ -5522,6 +5538,18 @@ const Context = struct {
                 .call, .call_one => self.isClone(self.module.source.ast.fullCall(node).?.ast.fn_expr),
                 else => false,
             };
+            if (target == .array_view and !contextual) {
+                if (try self.probe(node, depth + 1)) |known| {
+                    const source = self.ir.getType(known.ty).?;
+                    if (source == .array and source.array.child == target.array_view) {
+                        source_expected = .{ .ty = known.ty, .annotation = want.annotation };
+                        view_result = want.ty;
+                    }
+                } else if (fresh) {
+                    source_expected = .{ .ty = try self.ir.internType(.{ .array = .{ .child = target.array_view } }), .annotation = want.annotation };
+                    view_result = want.ty;
+                }
+            }
             if (target == .array and !target.array.mutable and !contextual and !fresh) {
                 if (try self.probe(node, depth + 1)) |known| {
                     const source = self.ir.getType(known.ty).?;
@@ -5541,13 +5569,17 @@ const Context = struct {
                 try emitter.values.put(emitter.allocator, node, self.terminal.?);
             } else {
                 if (!try self.emitNode(node, ty)) return null;
+                if (view_result) |result| {
+                    const value = try emitter.append(result, self.irSpan(node), .{ .array_view_slice = .{ .base = try emitter.value(node), .start = null, .end = null } });
+                    try emitter.values.put(emitter.allocator, node, value);
+                }
                 if (readonly_result) |result| {
                     const value = try emitter.append(result, self.irSpan(node), .{ .array_readonly = try emitter.value(node) });
                     try emitter.values.put(emitter.allocator, node, value);
                 }
             }
         }
-        return if (!self.terminated) readonly_result orelse ty else ty;
+        return if (!self.terminated) view_result orelse readonly_result orelse ty else ty;
     }
 
     fn expressionInner(self: *Context, node: Ast.Node.Index, expected: ?Known, depth: usize) Error!?Ir.TypeId {
@@ -5622,7 +5654,7 @@ const Context = struct {
                     for (self.arrayElements(node, &buffer)) |element| {
                         if (ast.nodes.items(.tag)[element] == .ref_of) return self.fail(.unsupported_borrow, element, null);
                         if (try self.probe(element, depth + 1)) |known| {
-                            if (self.ir.getType(known.ty).? == .reference) return self.fail(.unsupported_borrow, element, null);
+                            if (self.ir.getType(known.ty).? == .reference or self.ir.getType(known.ty).? == .array_view) return self.fail(.unsupported_borrow, element, null);
                         }
                     }
                     return self.fail(.array_literal_needs_type, node, null);
@@ -5658,11 +5690,11 @@ const Context = struct {
                     const index = self.fieldIndex(base, ast.tokenSlice(data.rhs)) orelse return self.fail(.unknown_field, node, null);
                     return self.fit(array.record.fields[index].ty, expected, node);
                 }
-                if (array != .array and array != .string) return self.fail(.unsupported_body_expression, node, null);
+                if (array != .array and array != .array_view and array != .string) return self.fail(.unsupported_body_expression, node, null);
                 if (ast.nodes.items(.tag)[node] == .field_access) return self.fail(.unknown_field, node, null);
                 const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
                 if (try self.expression(data.rhs, .{ .ty = index }, depth + 1) == null) return null;
-                const element = if (array == .string) try self.ir.internType(.rune) else array.array.child;
+                const element = if (array == .string) try self.ir.internType(.rune) else if (array == .array_view) array.array_view else array.array.child;
                 if (self.terminated) return if (expected) |want| want.ty else element;
                 return self.fit(element, expected, node);
             },
@@ -5713,25 +5745,26 @@ const Context = struct {
             },
             .slice => {
                 const bounds = ast.slice(node).ast;
-                const base_hint = if (expected) |want| switch (self.ir.getType(want.ty).?) {
+                const base_hint: ?Known = if (expected) |want| switch (self.ir.getType(want.ty).?) {
                     .array, .string => expected,
+                    .array_view => |child| .{ .ty = try self.ir.internType(.{ .array = .{ .child = child } }), .annotation = want.annotation },
                     else => null,
                 } else null;
                 const base = (try self.expression(bounds.sliced, if (try self.probe(bounds.sliced, depth + 1) == null) base_hint else null, depth + 1)) orelse return null;
                 if (self.terminated) return if (expected) |want| want.ty else base;
                 switch (self.ir.getType(base).?) {
-                    .array, .string => {},
+                    .array, .array_view, .string => {},
                     else => return self.fail(.string_slice_requires_string, bounds.sliced, null),
                 }
-                // Bounds can mutate the original storage, including nested arrays.
-                try self.snapshotSlice(bounds.sliced, base);
                 const index = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
                 for ([_]Ast.Node.Index{ bounds.start, bounds.end }) |bound| {
                     if (bound == 0) continue;
                     if (try self.expression(bound, .{ .ty = index }, depth + 1) == null) return null;
                     if (self.terminated) return if (expected) |want| want.ty else base;
                 }
-                return self.fit(base, expected, node);
+                const source = self.ir.getType(base).?;
+                const result = if (source == .array) try self.ir.internType(.{ .array_view = source.array.child }) else base;
+                return self.fit(result, expected, node);
             },
             .range => return self.rangeValue(node, expected, depth),
             .loop_range => return self.rangeExpression(node, expected, depth),
@@ -5775,6 +5808,7 @@ const Context = struct {
                 }
                 self.terminated = loopTerminates(condition_terminal, loop.condition == 0, loop.else_expr != 0 and else_terminal, context.has_break);
                 const result = if (self.terminated) unit else if (context.result) |known| known.ty else unit;
+                if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
                 if (loop.else_expr == 0 and result != unit and !context.valued_break) return self.fail(.loop_missing_value_break, node, null);
                 if (self.emitter) |emitter| try emitter.record(node, result, self.irSpan(node), .{ .loop = .{
                     .unconditional = loop.condition == 0,
@@ -5911,6 +5945,7 @@ const Context = struct {
                 self.terminated = then_returns and else_returns;
                 const merged = if (self.terminated) try self.ir.internType(.void) else if (then_returns) else_ty.? else then_ty.?;
                 if (!then_returns and !else_returns and then_ty.? != else_ty.?) return self.fail(.expression_type_mismatch, branch.else_expr, self.span(branch.then_expr));
+                if (self.ir.getType(merged).? == .array_view) return self.fail(.unsupported_borrow, node, null);
                 if (try self.fit(merged, expected, node) == null) return null;
                 if (self.emitter) |emitter| {
                     try emitter.record(node, merged, self.irSpan(node), .{ .branch = .{
@@ -6130,7 +6165,7 @@ const Context = struct {
                     };
                     if (self.terminated) return if (expected) |want| want.ty else result;
                     const ty = self.ir.getType(operand).?;
-                    if (ty != .array and ty != .string and ty != .range) return self.fail(.expression_type_mismatch, call.ast.args[0], null);
+                    if (ty != .array and ty != .array_view and ty != .string and ty != .range) return self.fail(.expression_type_mismatch, call.ast.args[0], null);
                     return self.fit(result, expected, node);
                 }
                 if (self.stringBytes(call.ast.fn_expr)) |to_bytes| {
@@ -6751,7 +6786,7 @@ test "shared ordinary arrays focused clone slice clear and concatenation regress
     try testArrayConcatenation(std.testing.allocator);
     try testAutomaticMethodDereference(std.testing.allocator, false);
     try testAutomaticMethodDereference(std.testing.allocator, true);
-    var module = try Module.init(std.testing.allocator, "shared-array-slice.nov", "let slice:(a:[][]int)->[][]int=a[0..1]");
+    var module = try Module.init(std.testing.allocator, "shared-array-slice.nov", "let slice:(a:[][]int)->uint={let view=a[0..1]\n@len(view)}");
     defer module.deinit();
     var result = try Lowering.lower(&module);
     defer result.deinit();
@@ -6761,10 +6796,11 @@ test "shared ordinary arrays focused clone slice clear and concatenation regress
     var slices: usize = 0;
     for (result.ir.functions.items) |function| {
         const body = function.body orelse continue;
-        for (body.instructions) |instruction| if (instruction.op == .array_slice) {
-            slices += 1;
-            try std.testing.expect(body.instructions[@backingInt(instruction.op.array_slice.base)].op == .array_clone);
-        };
+        for (body.instructions) |instruction| {
+            try std.testing.expect(instruction.op != .array_clone);
+            try std.testing.expect(instruction.op != .array_slice);
+            if (instruction.op == .array_view_slice) slices += 1;
+        }
     }
     try std.testing.expectEqual(@as(usize, 1), slices);
 }
@@ -10314,19 +10350,135 @@ test "inline range payloads evaluate bounds once in order before construction un
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testInlineRangeEvaluation, .{});
 }
 
+fn testReadonlyViewFrontend(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "readonly-views.nov",
+        \\let first:(v:&[int])->int=v[0]
+        \\let forward:(v:&[int])->int=first(v)
+        \\let base:(a:[]mut int)->[]mut int=a
+        \\let start:()->int=0
+        \\let end:()->int=1
+        \\let evaluation:(a:[]mut int)->uint={let cut=base(a)[start()..=end()]
+        \\@len(cut)}
+        \\let main:()={let mut a:[]mut int=[1,2]
+        \\let v=a[..]
+        \\let nested=v[..][0..1]
+        \\let annotated:&[int]=a
+        \\let fresh:&[u8]=[1,2]
+        \\let empty:&[u8]=[]
+        \\let inline:&[u8]=[1,2][..]
+        \\@print(@len(fresh),@len(empty),@len(inline))
+        \\let mut rebound:&[int]=nested
+        \\rebound=annotated
+        \\let query:@TypeOf(v)=rebound
+        \\let copy:[]mut int=@clone(query)
+        \\let inferred=@clone(v)
+        \\copy[0]=3
+        \\@print(first(a),forward(v),@len(nested),@len(inferred))
+        \\loop item in v {@print(item)}
+        \\loop x,y in v,annotated {@print(x,y)}
+        \\a=[9]
+        \\@print(v[0],@len(query))
+        \\}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("view diagnostics: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var slices: usize = 0;
+    var clones: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        var bound_calls: usize = 0;
+        for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+            .array_clone, .array_slice => return error.UnexpectedImplicitCopy,
+            .value_clone => {
+                clones += 1;
+                try std.testing.expect(result.ir.getType(instruction.ty).? == .array);
+            },
+            .call => bound_calls += 1,
+            .array_view_slice => |slice| {
+                slices += 1;
+                try std.testing.expect(result.ir.getType(instruction.ty).? == .array_view);
+                if (std.mem.eql(u8, function.name, "evaluation") and slice.start != null and slice.end != null) {
+                    try std.testing.expectEqual(@as(usize, 3), bound_calls);
+                    try std.testing.expect(@backingInt(slice.base) < @backingInt(slice.start.?));
+                    try std.testing.expect(@backingInt(slice.start.?) < @backingInt(slice.end.?));
+                    try std.testing.expect(@backingInt(slice.end.?) < i);
+                }
+            },
+            else => {},
+        };
+    }
+    try std.testing.expect(slices >= 5);
+    try std.testing.expectEqual(@as(usize, 2), clones);
+}
+
+test "readonly view frontend local transport forwarding loops clone and OOM" {
+    try testReadonlyViewFrontend(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyViewFrontend, .{});
+}
+
+fn testReadonlyViewDiagnostics(allocator: std.mem.Allocator) !void {
+    for ([_][]const u8{
+        "let f:(a:[]int)->[]int=a[..]",
+        "let f:(a:[]int)->&[int]=a[..]",
+        "let a:[]int=[1]\nlet v:&[int]=a",
+        "let R=struct{v:&[int],}",
+        "let cut:(a:[]`T)->&[`T]=a[..]\nlet f:(a:[]int)={let v=cut(a)\n}",
+        "let f:(a:[]int)={let v=a[..]\nlet p=&v\n}",
+        "let f:(a:[]u8)={let v=a[..]\nlet copy:[]u16=@clone(v)\n}",
+        "let f:(a:[][]mut int)={let v:&[[]int]=a\n}",
+        "let f:(a:[]int)={let v=a[..]\nlet capture=(){@len(v)}\n}",
+        "let f:(a:[]int)={let v=a[..]\nlet storage=[v]\n}",
+        "let f:(a:[]int)={let mut v=a[..]\nv[0]=2}",
+        "let f:(a:[]int)={let mut v=a[..]\n@clear(v)}",
+        "let f:(a:[]int)={let mut v=a[..]\nv+=[1]}",
+        "let f:(a:[]int)->bool={let v=a[..]\nv==v}",
+        "let f:(a:[]int,b:bool)={let v=if b {a[..]}else{a[..]}\n}",
+        "let f:(a:[]int)={let v=loop {break a[..]}\n}",
+        "let f:(a:[]int,b:bool)={let v=match b {true=>a[..]\nfalse=>a[..]}\n}",
+        "let f:(a:[]u8)={let v:&[u16]=a\n}",
+        "let f:(a:[]mut int)={let v=a[..]\na[0]=2\n@print(v[0])}",
+        "let take:(v:&[int])->int=v[0]\nlet f:(a:[]mut int)->int=take({let v=a[..]\na[0]=2\nv})",
+        "let f:(a:[]int)={let bad:([]int)->int=(v:&[int])->int{v[0]}\n}",
+    }) |source| {
+        var module = try Module.init(allocator, "readonly-view-errors.nov", source);
+        defer module.deinit();
+        var result = try Lowering.lower(&module);
+        defer result.deinit();
+        errdefer std.debug.print("view diagnostic source: {s}\n", .{source});
+        try std.testing.expect(module.hasErrors());
+        try std.testing.expect(!result.lowering_complete);
+        if (std.mem.startsWith(u8, source, "let cut:"))
+            try std.testing.expectEqual(Module.Diagnostic.Tag.unsupported_borrow, module.diagnostics.items[0].tag);
+        for (result.ir.types.items) |ty| {
+            if (ty == .function) try std.testing.expect(result.ir.getType(ty.function.result).? != .array_view);
+        }
+    }
+}
+
+test "readonly view frontend rejects copies escapes writes and live owner mutations under OOM" {
+    try testReadonlyViewDiagnostics(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyViewDiagnostics, .{});
+}
+
 fn testArraySlicingLowering(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "array-slices.nov",
-        \\let reduce:(items:[]`T,combine:(`T,`T)->`T)->`T={let mut result=items[0]
+        \\let reduce:(items:&[`T],combine:(`T,`T)->`T)->`T={let mut result=items[0]
         \\    loop item in items[1..] {result=combine(result,item)}
         \\    result}
         \\let apply:(f:(`T)->`U,x:`T)->`U=f(x)
         \\let bound:()->int=-1
-        \\let snapshot:(items:[][]u8)->[][]u8={let mut a=items
-        \\    a[{a[0]=[9]
-        \\        0}..=bound()]}
+        \\let snapshot:(items:[]mut []u8)->uint={let mut a=items
+        \\    let cut=a[{a[0]=[9]
+        \\        0}..=bound()]
+        \\    @len(cut)}
         \\let sliceUse:(items:[]u8)->u8={let alias=&items
         \\    let cut=alias.*[-2..=-1]
-        \\    let typed:[]u8=@as([]u8,[])[..]
+        \\    let typed:&[u8]=@as([]u8,[])[..]
         \\    let inferred=apply((x){x[1..][0]},items)
         \\    let query:@TypeOf(items[..])=cut
         \\    reduce(query,(a,b){a+b})+inferred}
@@ -10342,20 +10494,23 @@ fn testArraySlicingLowering(allocator: std.mem.Allocator) !void {
     var snapshot_checked = false;
     for (sema.ir.functions.items) |function| {
         for (function.body.?.instructions, 0..) |instruction, at| {
-            if (instruction.op != .array_slice) continue;
+            try std.testing.expect(instruction.op != .array_clone);
+            try std.testing.expect(instruction.op != .array_slice);
+            if (instruction.op != .array_view_slice) continue;
             count += 1;
-            const slice = instruction.op.array_slice;
+            const slice = instruction.op.array_view_slice;
             const instructions = function.body.?.instructions;
-            try std.testing.expect(sema.ir.getType(instruction.ty).? == .array);
-            try std.testing.expectEqual(instruction.ty, instructions[@backingInt(slice.base)].ty);
+            try std.testing.expect(sema.ir.getType(instruction.ty).? == .array_view);
+            const base_type = sema.ir.getType(instructions[@backingInt(slice.base)].ty).?;
+            try std.testing.expectEqual(sema.ir.getType(instruction.ty).?.array_view, if (base_type == .array) base_type.array.child else base_type.array_view);
             try std.testing.expect(@backingInt(slice.base) < at);
             for ([_]?Ir.ValueId{ slice.start, slice.end }) |bound| if (bound) |value| {
                 try std.testing.expect(@backingInt(slice.base) < @backingInt(value));
                 try std.testing.expect(@backingInt(value) < at);
                 try std.testing.expectEqual(Ir.Type.Integer{ .signedness = .signed, .bits = Ir.native_pointer_bits }, sema.ir.getType(instructions[@backingInt(value)].ty).?.integer);
             };
-            if (sema.ir.getType(sema.ir.getType(instruction.ty).?.array.child).? == .array) {
-                try std.testing.expect(instructions[@backingInt(slice.base)].op == .array_clone);
+            if (sema.ir.getType(sema.ir.getType(instruction.ty).?.array_view).? == .array) {
+                try std.testing.expect(instructions[@backingInt(slice.base)].op != .array_clone);
                 var mutated = false;
                 for (instructions[@backingInt(slice.base) + 1 .. @backingInt(slice.start.?)]) |between| {
                     if (between.op == .array_set) mutated = true;
@@ -10369,12 +10524,12 @@ fn testArraySlicingLowering(allocator: std.mem.Allocator) !void {
     try std.testing.expect(snapshot_checked);
 }
 
-test "array slicing lowering snapshots exact types reduce callbacks under OOM" {
+test "array slicing lowering readonly views exact types reduce callbacks under OOM" {
     try testArraySlicingLowering(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArraySlicingLowering, .{});
 }
 
-test "array slicing rejects invalid bounds scalar bases and views" {
+test "array slicing rejects invalid bounds scalar bases and implicit copies" {
     for ([_]struct { source: []const u8, tag: Module.Diagnostic.Tag }{
         .{ .source = "let f:(a:[]u8)->[]u8=a[true..]", .tag = .literal_type_mismatch },
         .{ .source = "let f:(a:[]u8,n:uint)->[]u8=a[..=n]", .tag = .expression_type_mismatch },
@@ -10409,6 +10564,7 @@ test "array slicing terminal operands skip later effects" {
         try sema.ir.verify();
         for (sema.ir.functions.items) |function| for (function.body.?.instructions) |instruction| {
             try std.testing.expect(instruction.op != .array_slice);
+            try std.testing.expect(instruction.op != .array_view_slice);
         };
     }
 }
@@ -11001,7 +11157,7 @@ test "scalar array deferred and ill typed forms fail closed" {
         "let main: () -> void = {let a: []void = []\n}",
         "let main: () -> void = {let a: []int = [1]\n@println(a.cap)}",
         "let main: () -> void = {let a: []int = [1]\n@println(a < a)}",
-        "let main: () -> void = {let a: []int = [1]\n@println(a[0..1])}",
+        "let main: () -> void = {let a: []int = [1]\n@println(a[0..1]==a[0..1])}",
         "let main: () -> void = {let mut a: []int = [1]\na += 2}",
         "let main: () -> void = {let mut a: []int = [1]\na -= [2]}",
         "let main: () -> void = {let mut a: []bool = [true]\na[0] += false}",

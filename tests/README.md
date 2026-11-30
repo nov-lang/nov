@@ -9,6 +9,7 @@ programs, imported modules or C harnesses to the CLI integration tests in
 zig build test-cli
 zig build test-cli-array-count test-cli-array-find-last-index
 zig build test-cli-field-borrows
+zig build test-cli-array-views test-cli-array-slices
 zig build run -- test tests/array-count.nov
 zig build run -- test tests/array-count.nov --filter source_order --release
 ```

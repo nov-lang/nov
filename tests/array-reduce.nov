@@ -127,7 +127,7 @@ let eager_snapshots_aliases_inference_and_pure_queries: () = {
     @assert(query == std.Option(int).none[] and effects == 0 and source == [20, 5, 3])
     @assert(present(reduce(items(), callback())) == 12 and effects == 4)
     @assert(@len(source) == 0)
-    let concrete: ([]u8, (u8, u8) -> u8) -> std.Option(u8) = reduce
+    let concrete: (&[u8], (u8, u8) -> u8) -> std.Option(u8) = reduce
     @assert(present(concrete([9, 2], subtract)) == @as(u8, 7))
     @assert(present(reduce([9, 2], (a, b) { a - b })) == 7)
     let mut constructed = 0

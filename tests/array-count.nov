@@ -101,7 +101,7 @@ let eager_snapshots_aliases_inference_and_pure_queries: () = {
     let query: @TypeOf(count(items(), callback())) = 0
     @assert(query == 0 and effects == 0 and source == [1, 2, 3])
     @assert(count(items(), callback()) == 2 and effects == 5 and @len(source) == 0)
-    let concrete: ([]u8, (u8) -> bool) -> uint = count
+    let concrete: (&[u8], (u8) -> bool) -> uint = count
     @assert(concrete([1, 2], yes) == 2)
     let mut constructed = 0
     let empty = () -> []int {

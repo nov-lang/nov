@@ -108,12 +108,12 @@ pub const Operation = union(enum) {
     /// Explicit clone: recursively detach arrays, sharing strings and closures.
     /// Unlike implicit array_clone, this copy must never be elided.
     value_clone: ValueId,
-    /// Native unsigned count: string scalars, array elements, or finite range values.
+    /// Native unsigned count: string scalars, array/view elements, or finite range values.
     array_len: ValueId,
-    /// Internal nonnegative signed cursor limit: array elements or string bytes.
+    /// Internal nonnegative signed cursor limit: array/view elements or string bytes.
     iteration_len: ValueId,
     /// Compare finite iteration cardinalities (Unicode scalars for strings).
-    /// Operands independently accept arrays, strings, or ranges; result is bool.
+    /// Operands independently accept arrays, views, strings, or ranges; result is bool.
     iteration_equal_length: struct { lhs: ValueId, rhs: ValueId },
     /// Forward UTF8 cursor operations (byte offsets, not language scalar indices).
     string_decode: StringCursor,
@@ -127,6 +127,9 @@ pub const Operation = union(enum) {
     string_slice: struct { base: ValueId, start: ?ValueId, end: ?ValueId, inclusive: bool = false },
     /// Independent recursive element storage; bounds index the snapshotted base.
     array_slice: struct { base: ValueId, start: ?ValueId, end: ?ValueId, inclusive: bool = false },
+    /// Readonly nonescaping slice retaining the array owner. Exact child type.
+    /// Bounds are signed native element indices, relative to the base array/view.
+    array_view_slice: struct { base: ValueId, start: ?ValueId, end: ?ValueId, inclusive: bool = false },
     /// Allocation-free scalar/string equality scan; record equality is unsupported.
     array_contains: struct { value: ValueId, array: ValueId },
     array_set: struct { array: ValueId, index: ValueId, value: ValueId },
@@ -217,7 +220,7 @@ const DefaultPrintability = struct {
             const stack = try ir.allocator.alloc(Frame, ir.types.items.len);
             for (ir.types.items, states) |ty, *state| state.* = switch (ty) {
                 .boolean, .integer, .float, .rune, .string, .enumeration, .range => .printable,
-                .array, .record => .unknown,
+                .array, .array_view, .record => .unknown,
                 else => .unsupported,
             };
             // Hooks terminate structural traversal. verify() validates every
@@ -242,6 +245,7 @@ const DefaultPrintability = struct {
             const ty = ir.getType(frame.id).?;
             const child: ?TypeId = switch (ty) {
                 .array => |array| if (frame.next == 0) array.child else null,
+                .array_view => |child| if (frame.next == 0) child else null,
                 .record => |record| blk: {
                     while (frame.next < record.fields.len) {
                         const field = record.fields[frame.next];
@@ -311,6 +315,8 @@ pub const Type = union(enum) {
     float: u16,
     function: Type.Function,
     array: Array,
+    /// Readonly nonescaping view; not an owning array or a reference descriptor.
+    array_view: TypeId,
     /// Compile-time local capability descriptor, never a runtime value or layout.
     reference: struct { child: TypeId, mutable: bool },
     /// Reusable integer bounds; inclusivity belongs to each value.
@@ -883,7 +889,7 @@ pub const LayoutIssue = struct { span: Span, related: Span, cycle: bool };
 pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{InvalidTypeId})!?LayoutIssue {
     var has_record = false;
     for (self.types.items) |ty| {
-        if (ty == .record or ty == .array or ty == .function) has_record = true;
+        if (ty == .record or ty == .array or ty == .function or ty == .array_view) has_record = true;
     }
     if (!has_record) return null;
     const State = struct { color: enum { white, gray, black } = .white, height: usize = 1 };
@@ -896,7 +902,7 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
     const stack = try self.allocator.alloc(Frame, self.types.items.len);
     defer self.allocator.free(stack);
     for (self.types.items, 0..) |ty, root| {
-        if ((ty != .record and ty != .array and ty != .function and ty != .reference) or states[root].color != .white) continue;
+        if ((ty != .record and ty != .array and ty != .function and ty != .reference and ty != .array_view) or states[root].color != .white) continue;
         stack[0] = .{ .id = @fromBackingInt(@intCast(root)) };
         states[root].color = .gray;
         var len: usize = 1;
@@ -905,7 +911,7 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
             const index = @backingInt(frame.id);
             const current = self.types.items[index];
             const count = switch (current) {
-                .array, .reference => @as(usize, 1),
+                .array, .reference, .array_view => @as(usize, 1),
                 .function => |signature| signature.params.len + 1,
                 .record => |record| record.fields.len,
                 else => unreachable,
@@ -919,6 +925,8 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
                 .{ .name = "", .ty = current.array.child, .span = frame.span }
             else if (current == .reference)
                 .{ .name = "", .ty = current.reference.child, .span = frame.span }
+            else if (current == .array_view)
+                .{ .name = "", .ty = current.array_view, .span = frame.span }
             else if (current == .function)
                 .{ .name = "", .ty = if (frame.next == current.function.params.len) current.function.result else current.function.params[frame.next], .span = frame.span }
             else
@@ -926,7 +934,7 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
             const child_id = field.ty;
             const ft = self.getType(child_id) orelse return error.InvalidTypeId;
             const child = @backingInt(child_id);
-            if (ft != .record and ft != .array and ft != .function and ft != .reference) {
+            if (ft != .record and ft != .array and ft != .function and ft != .reference and ft != .array_view) {
                 frame.next += 1;
                 continue;
             }
@@ -938,7 +946,7 @@ pub fn recordLayoutIssue(self: *const Ir) (std.mem.Allocator.Error || error{Inva
                 len += 1;
                 continue;
             }
-            if (current != .function and current != .reference and ft != .function and ft != .reference)
+            if (current != .function and current != .reference and current != .array_view and ft != .function and ft != .reference and ft != .array_view)
                 states[index].height = @max(states[index].height, states[child].height + 1);
             if (states[index].height > max_record_depth) return .{ .span = field.span, .related = related, .cycle = false };
             frame.next += 1;
@@ -964,7 +972,7 @@ fn validateFunction(self: *const Ir, function: Function) VerifyError!void {
     if (function.is_closure and (function.export_name != null or function.extern_name != null or function.is_test)) return error.InvalidForeignFunction;
     for (function.captures) |capture| {
         const captured = self.getType(capture.ty) orelse return error.InvalidTypeId;
-        if (captured == .reference) return error.InvalidOperation;
+        if (captured == .reference or captured == .array_view) return error.InvalidOperation;
         if (capture.mutable and captured == .void) return error.InvalidOperation;
         if (capture.environment_layout) |layout| {
             const carrier = self.getFunction(layout) orelse return error.InvalidFunctionId;
@@ -1158,7 +1166,7 @@ fn borrowRoot(self: *const Ir, body: Body, borrow: ValueId, before: usize) Verif
             const reservation = body.instructions[@backingInt(start.reservation)].op;
             if (reservation_ty != .void or reservation != .borrow_reserve) return error.InvalidOperation;
             const owner = self.getType(try slotType(body, reservation.borrow_reserve, @backingInt(start.reservation))) orelse return error.InvalidTypeId;
-            if (owner == .void or owner == .reference) return error.InvalidOperation;
+            if (owner == .void or owner == .reference or owner == .array_view) return error.InvalidOperation;
             if (start.index) |index| {
                 if (owner != .array or (start.mutable and !owner.array.mutable)) return error.InvalidOperation;
                 _ = self.getType(owner.array.child) orelse return error.InvalidTypeId;
@@ -1316,6 +1324,13 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
     for (body.instructions, 0..) |instruction, i| {
         const ty = self.getType(instruction.ty) orelse return error.InvalidTypeId;
         if (ty == .reference) return error.InvalidOperation;
+        // View results require an explicit constructor or local transport.
+        // In particular, merges and ordinary cloning cannot fabricate a view.
+        if (ty == .array_view and instruction.boxed) return error.InvalidOperation;
+        if (ty == .array_view) switch (instruction.op) {
+            .parameter, .local_slot, .local_load, .array_view_slice => {},
+            else => return error.InvalidOperation,
+        };
         try self.validateSpan(instruction.span);
         if (terminates(body, @fromBackingInt(@intCast(i)))) {
             var region_end = body.instructions.len;
@@ -1514,7 +1529,9 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const source = try operandType(body, value, i);
                 const source_ty = self.getType(source).?;
                 if (isCapability(body.instructions[@backingInt(value)]) or source_ty == .reference or ty == .reference) return error.InvalidOperation;
-                if (source != instruction.ty and
+                if (source_ty == .array_view) {
+                    if (ty != .array or ty.array.child != source_ty.array_view) return error.OperandTypeMismatch;
+                } else if (source != instruction.ty and
                     !(source_ty == .array and ty == .array and source_ty.array.child == ty.array.child))
                     return error.OperandTypeMismatch;
             },
@@ -1531,19 +1548,19 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
             .array_len => |value| {
                 if (!isNativeInteger(ty, .unsigned)) return error.OperandTypeMismatch;
                 const base = self.getType(try operandType(body, value, i)).?;
-                if (base != .array and base != .string and base != .range) return error.InvalidOperation;
+                if (base != .array and base != .array_view and base != .string and base != .range) return error.InvalidOperation;
             },
             .iteration_equal_length => |values| {
                 if (ty != .boolean) return error.OperandTypeMismatch;
                 for ([_]ValueId{ values.lhs, values.rhs }) |value| {
                     const base = self.getType(try operandType(body, value, i)).?;
-                    if (base != .array and base != .string and base != .range) return error.InvalidOperation;
+                    if (base != .array and base != .array_view and base != .string and base != .range) return error.InvalidOperation;
                 }
             },
             .iteration_len => |value| {
                 if (!isNativeInteger(ty, .signed)) return error.OperandTypeMismatch;
                 const base = self.getType(try operandType(body, value, i)).?;
-                if (base != .array and base != .string) return error.InvalidOperation;
+                if (base != .array and base != .array_view and base != .string) return error.InvalidOperation;
             },
             .string_decode, .string_next => |r| {
                 if (self.getType(try operandType(body, r.array, i)).? != .string) return error.InvalidOperation;
@@ -1571,11 +1588,27 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     }
                 }
             },
+            .array_view_slice => |r| {
+                if (ty != .array_view) return error.OperandTypeMismatch;
+                const base = self.getType(try operandType(body, r.base, i)).?;
+                const child = switch (base) {
+                    .array => |array| array.child,
+                    .array_view => |child| child,
+                    else => return error.InvalidOperation,
+                };
+                if (ty.array_view != child) return error.OperandTypeMismatch;
+                for ([_]?ValueId{ r.start, r.end }) |bound| {
+                    if (bound) |value| {
+                        if (!isNativeInteger(self.getType(try operandType(body, value, i)).?, .signed)) return error.OperandTypeMismatch;
+                    }
+                }
+            },
             .array_index => |r| {
                 const array = self.getType(try operandType(body, r.array, i)).?;
                 const index = self.getType(try operandType(body, r.index, i)).?;
                 switch (array) {
                     .array => |element| if (element.child != instruction.ty) return error.OperandTypeMismatch,
+                    .array_view => |child| if (child != instruction.ty) return error.OperandTypeMismatch,
                     .string => if (ty != .rune) return error.OperandTypeMismatch,
                     else => return error.InvalidOperation,
                 }
@@ -1632,7 +1665,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 if (!isArrayElement(ty)) return error.InvalidOperation;
             },
             .local_slot => |value| {
-                if (ty != .boolean and ty != .integer and ty != .float and ty != .rune and ty != .function and ty != .array and ty != .string and ty != .record and ty != .enumeration and ty != .range) return error.InvalidOperation;
+                if (ty != .boolean and ty != .integer and ty != .float and ty != .rune and ty != .function and ty != .array and ty != .string and ty != .record and ty != .enumeration and ty != .range and ty != .array_view) return error.InvalidOperation;
                 if (try operandType(body, value, i) != instruction.ty) return error.OperandTypeMismatch;
             },
             .local_load => |slot| {
@@ -1744,8 +1777,12 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 if (extremum.array) {
                     if (extremum.args.len != 1) return error.InvalidOperation;
                     const array = self.getType(try operandType(body, extremum.args[0], i)) orelse return error.InvalidTypeId;
-                    if (array != .array) return error.InvalidOperation;
-                    if (array.array.child != instruction.ty) return error.OperandTypeMismatch;
+                    const child = switch (array) {
+                        .array => |a| a.child,
+                        .array_view => |child| child,
+                        else => return error.InvalidOperation,
+                    };
+                    if (child != instruction.ty) return error.OperandTypeMismatch;
                 } else {
                     if (extremum.args.len < 2) return error.InvalidOperation;
                     for (extremum.args) |arg| if (try operandType(body, arg, i) != instruction.ty) return error.OperandTypeMismatch;
@@ -1882,6 +1919,10 @@ fn validateType(self: *const Ir, ty: Type, before: usize) ValidationError!void {
         .integer => |integer| {
             if (integer.bits == 0 or integer.bits > 128) return error.InvalidIntegerWidth;
         },
+        .array_view => |child| {
+            if (@backingInt(child) >= before) return error.InvalidTypeId;
+            if (!isArrayElement(self.getType(child).?)) return error.InvalidArrayElement;
+        },
         .reference => |reference| {
             if (@backingInt(reference.child) >= before) return error.InvalidTypeId;
             if (!isArrayElement(self.getType(reference.child).?)) return error.InvalidTypeId;
@@ -1899,7 +1940,7 @@ fn validateType(self: *const Ir, ty: Type, before: usize) ValidationError!void {
             // Types form a DAG; recursive function values do not require cycles
             // in their signature types. Only refer to previously interned types.
             if (@backingInt(function.result) >= before) return error.InvalidTypeId;
-            if (self.getType(function.result).? == .reference) return error.InvalidTypeId;
+            if (self.getType(function.result).? == .reference or self.getType(function.result).? == .array_view) return error.InvalidTypeId;
             for (function.params) |param| {
                 if (@backingInt(param) >= before) return error.InvalidTypeId;
                 if (self.getType(param).? == .void) return error.VoidParameter;
@@ -1944,7 +1985,7 @@ fn validateConstant(self: *const Ir, constant: Constant, before: usize) Validati
                 if (value.ty != element) return error.ConstantTypeMismatch;
             }
         },
-        .function, .record, .range, .reference => return error.NonConstantType,
+        .function, .record, .range, .reference, .array_view => return error.NonConstantType,
         .integer => |integer| switch (integer.signedness) {
             .signed => {
                 const value = switch (constant.value) {
@@ -1988,7 +2029,7 @@ fn constantEql(a: Constant, b: Constant) bool {
 }
 
 pub fn isManaged(ty: Type) bool {
-    return ty == .array or ty == .string or ty == .record;
+    return ty == .array or ty == .array_view or ty == .string or ty == .record;
 }
 
 /// Direct nested unions retain nominal identity. Layout graph validation
@@ -2034,7 +2075,7 @@ pub fn isRecordField(ty: Type) bool {
 
 pub fn isArrayElement(ty: Type) bool {
     return switch (ty) {
-        .void, .reference => false,
+        .void, .reference, .array_view => false,
         .integer => |integer| integer.bits > 0 and integer.bits <= 128,
         .float => |bits| bits == 32 or bits == 64,
         .boolean, .rune, .string, .enumeration, .record, .function, .array, .range => true,
@@ -2129,6 +2170,7 @@ fn typeEql(a: Type, b: Type) bool {
             }
             break :blk record.source == b.record.source and record.identity == b.record.identity and record.tagged == b.record.tagged and std.mem.eql(TypeId, record.type_args, b.record.type_args);
         },
+        .array_view => |child| child == b.array_view,
         .range => |element| element == b.range,
         .array => |array| array.child == b.array.child and array.mutable == b.array.mutable,
         .reference => |reference| reference.child == b.reference.child and reference.mutable == b.reference.mutable,
@@ -2354,6 +2396,285 @@ test "anonymous record layout publication rejects excessive depth and later nomi
     try std.testing.expectError(error.RecordNestingLimit, ir.internAnonymousRecord(&.{.{ .name = "child", .ty = child, .span = span }}, false));
     try std.testing.expectEqual(count, ir.types.items.len);
     try ir.verify();
+}
+
+fn expectArrayViewStructureError(ir: *const Ir, function: FunctionId, body: Body, expected: VerifyError) !void {
+    if (ir.verifyBodyStructure(function, body)) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
+        try std.testing.expectEqual(expected, err);
+    }
+}
+
+fn testArrayViewOperations(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const span: Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const integer = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .signed } });
+    const unsigned = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .unsigned } });
+    const small = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .signed } });
+    const text = try ir.internType(.string);
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const writable = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const view = try ir.internType(.{ .array_view = integer });
+    const wrong_view = try ir.internType(.{ .array_view = unsigned });
+    const wrong_array = try ir.internType(.{ .array = .{ .child = unsigned } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ array, writable, view, integer, unsigned, boolean, text, small }, .result = unit } });
+    const function = try ir.addFunction("views", signature, span);
+    const ins = TestFunctions.instruction;
+    const id = ReferenceTests.id;
+    var code = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(writable, .{ .parameter = 1 }),
+        ins(view, .{ .parameter = 2 }),
+        ins(integer, .{ .parameter = 3 }),
+        ins(unsigned, .{ .parameter = 4 }),
+        ins(boolean, .{ .parameter = 5 }),
+        ins(text, .{ .parameter = 6 }),
+        ins(small, .{ .parameter = 7 }),
+        ins(view, .{ .array_view_slice = .{ .base = id(0), .start = id(3), .end = id(3) } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(8), .start = null, .end = null } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(1), .start = null, .end = null, .inclusive = true } }),
+        ins(unsigned, .{ .array_len = id(9) }),
+        ins(integer, .{ .iteration_len = id(9) }),
+        ins(boolean, .{ .iteration_equal_length = .{ .lhs = id(9), .rhs = id(0) } }),
+        ins(integer, .{ .array_index = .{ .array = id(9), .index = id(3) } }),
+        ins(array, .{ .value_clone = id(9) }),
+        ins(writable, .{ .value_clone = id(9) }),
+        ins(text, .{ .to_string = id(9) }),
+        ins(view, .{ .local_slot = id(9) }),
+        ins(view, .{ .local_load = id(18) }),
+        ins(unit, .{ .local_store = .{ .slot = id(18), .value = id(19) } }),
+        ins(unit, .{ .print = .{ .args = &.{ id(9), id(19) }, .newline = false } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(19), .start = null, .end = null } }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+    };
+    try ir.setFunctionBody(function, &code, id(23));
+    try ir.verify();
+    const body: Body = .{ .instructions = &code, .result = id(23) };
+    const saved = code[22];
+    for ([_]bool{ false, true }) |inclusive| {
+        for ([_]?ValueId{ null, id(3) }) |start| {
+            for ([_]?ValueId{ null, id(3) }) |end| {
+                for ([_]u32{ 0, 1, 2, 8, 9, 19 }) |base| {
+                    code[22] = ins(view, .{ .array_view_slice = .{ .base = id(base), .start = start, .end = end, .inclusive = inclusive } });
+                    try ir.verifyBodyStructure(function, body);
+                }
+            }
+        }
+    }
+    for ([_]bool{ false, true }) |end| {
+        for ([_]u32{ 0, 2, 4, 5, 6, 7, 18, 22, 999 }) |bad| {
+            code[22] = saved;
+            if (end) code[22].op.array_view_slice.end = id(bad) else code[22].op.array_view_slice.start = id(bad);
+            try expectArrayViewStructureError(&ir, function, body, if (bad >= 22 or bad == 18) error.InvalidValueId else error.OperandTypeMismatch);
+        }
+    }
+    for ([_]struct { instruction: Instruction, err: VerifyError }{
+        .{ .instruction = ins(wrong_view, saved.op), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(array, saved.op), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(view, .{ .array_view_slice = .{ .base = id(6), .start = null, .end = null } }), .err = error.InvalidOperation },
+        .{ .instruction = ins(view, .{ .array_view_slice = .{ .base = id(18), .start = null, .end = null } }), .err = error.InvalidValueId },
+        .{ .instruction = ins(view, .{ .array_view_slice = .{ .base = id(22), .start = null, .end = null } }), .err = error.InvalidValueId },
+        .{ .instruction = ins(view, .{ .value_clone = id(9) }), .err = error.InvalidOperation },
+        .{ .instruction = ins(wrong_array, .{ .value_clone = id(9) }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(integer, .{ .value_clone = id(9) }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(array, .{ .value_clone = id(18) }), .err = error.InvalidValueId },
+        .{ .instruction = ins(array, .{ .array_slice = .{ .base = id(9), .start = null, .end = null } }), .err = error.InvalidOperation },
+        .{ .instruction = ins(view, .{ .array_slice = .{ .base = id(0), .start = null, .end = null } }), .err = error.InvalidOperation },
+        .{ .instruction = ins(integer, .{ .array_index = .{ .array = id(9), .index = id(4) } }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(unsigned, .{ .array_index = .{ .array = id(9), .index = id(3) } }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(integer, .{ .array_len = id(9) }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(unsigned, .{ .iteration_len = id(9) }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(boolean, .{ .binary = .{ .op = .eq, .lhs = id(9), .rhs = id(9) } }), .err = error.InvalidOperation },
+        .{ .instruction = ins(unit, .{ .local_store = .{ .slot = id(18), .value = id(0) } }), .err = error.OperandTypeMismatch },
+        .{ .instruction = ins(view, .{ .local_store = .{ .slot = id(18), .value = id(9) } }), .err = error.InvalidOperation },
+        .{ .instruction = ins(unit, .{ .array_extend = .{ .array = id(9), .rhs = id(0) } }), .err = error.OperandTypeMismatch },
+    }) |case| {
+        code[22] = case.instruction;
+        try expectArrayViewStructureError(&ir, function, body, case.err);
+    }
+    code[22] = saved;
+    try ir.verifyBodyStructure(function, body);
+}
+
+test "array view operations verify readonly access exact clones bounds storage printing and every OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewOperations, .{});
+}
+
+fn testArrayViewIsolation(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const span: Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const integer = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .signed } });
+    const unsigned = try ir.internType(.{ .integer = .{ .bits = native_pointer_bits, .signedness = .unsigned } });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const view = try ir.internType(.{ .array_view = integer });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ array, integer, boolean }, .result = unit } });
+    const function = try ir.addFunction("view_isolation", signature, span);
+    const ins = TestFunctions.instruction;
+    const id = ReferenceTests.id;
+    var code = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(integer, .{ .parameter = 1 }),
+        ins(boolean, .{ .parameter = 2 }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(unit, .{ .borrow_reserve = id(3) }),
+        ins(unit, .{ .borrow_start = .{ .reservation = id(4), .index = null, .mutable = false } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(0), .start = null, .end = null } }),
+        ins(unsigned, .{ .array_len = id(6) }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+        ins(unit, .{ .branch = .{ .condition = id(2), .then_start = 6, .else_start = 9, .then_value = id(8), .else_value = null } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(0), .start = id(1), .end = id(1) } }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+    };
+    const body: Body = .{ .instructions = &code, .result = id(11) };
+    try ir.verifyBodyStructure(function, body);
+    const saved = code[10];
+    for (0..3) |operand| {
+        for ([_]u32{ 3, 4, 5, 6, 7, 8, 10, 999 }) |bad| {
+            code[10] = saved;
+            switch (operand) {
+                0 => code[10].op.array_view_slice.base = id(bad),
+                1 => code[10].op.array_view_slice.start = id(bad),
+                2 => code[10].op.array_view_slice.end = id(bad),
+                else => unreachable,
+            }
+            try expectArrayViewStructureError(&ir, function, body, if (bad >= 6 or bad == 3) error.InvalidValueId else if (operand == 0) error.InvalidOperation else error.OperandTypeMismatch);
+        }
+    }
+    code[10] = ins(array, .{ .value_clone = id(5) });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[10] = ins(unsigned, .{ .array_len = id(5) });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[10] = ins(integer, .{ .iteration_len = id(5) });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[10] = ins(boolean, .{ .iteration_equal_length = .{ .lhs = id(0), .rhs = id(5) } });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[10] = ins(integer, .{ .array_index = .{ .array = id(5), .index = id(1) } });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[10] = saved;
+    code[9].ty = view;
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+}
+
+fn testArrayViewNestedClone(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const text = try ir.internType(.string);
+    const readonly_child = try ir.internType(.{ .array = .{ .child = integer } });
+    const child = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const view = try ir.internType(.{ .array_view = child });
+    const wrong = try ir.internType(.{ .array = .{ .child = readonly_child } });
+    const callback = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const callbacks = try ir.internType(.{ .array_view = callback });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ view, callbacks }, .result = unit } });
+    const function = try ir.addFunction("nested_view_clone", signature, .{ .start = 0, .end = 0 });
+    const ins = TestFunctions.instruction;
+    const id = ReferenceTests.id;
+    var code = [_]Instruction{
+        ins(view, .{ .parameter = 0 }),
+        ins(callbacks, .{ .parameter = 1 }),
+        ins(text, .{ .to_string = id(0) }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+    };
+    const body: Body = .{ .instructions = &code, .result = id(3) };
+    try ir.verifyBodyStructure(function, body);
+    for ([_]bool{ false, true }) |mutable| {
+        const result = try ir.internType(.{ .array = .{ .child = child, .mutable = mutable } });
+        code[2] = ins(result, .{ .value_clone = id(0) });
+        try ir.verifyBodyStructure(function, body);
+    }
+    code[2] = ins(wrong, .{ .value_clone = id(0) });
+    try expectArrayViewStructureError(&ir, function, body, error.OperandTypeMismatch);
+    code[2] = ins(text, .{ .to_string = id(1) });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    code[2] = ins(unit, .{ .print = .{ .args = &.{id(1)}, .newline = false } });
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+}
+
+test "array view verifier rejects capabilities private regions merges and recursive clone conversions under OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewIsolation, .{});
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewNestedClone, .{});
+}
+
+fn testArrayViewMetadata(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = false } });
+    const view = try ir.internType(.{ .array_view = integer });
+    try std.testing.expectEqual(view, try ir.internType(.{ .array_view = integer }));
+    try std.testing.expect(view != array and view != reference);
+    const descriptor = ir.getType(view).?;
+    try std.testing.expectEqual(integer, descriptor.array_view);
+    try std.testing.expect(!isArrayElement(descriptor) and !isRecordField(descriptor) and !isUnionPayload(descriptor));
+    try std.testing.expect(isManaged(descriptor) and !ir.hasValueEquality(view) and !try ir.needsArrayCopy(view));
+    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array_view = unit }));
+    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array_view = reference }));
+    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array_view = view }));
+    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .array_view = @fromBackingInt(9999) }));
+    try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array = .{ .child = view } }));
+    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .reference = .{ .child = view, .mutable = false } }));
+    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .function = .{ .params = &.{}, .result = view } }));
+    try std.testing.expectError(error.NonConstantType, ir.internConstant(.{ .ty = view, .value = .void }));
+    for ([_]bool{ false, true }) |tagged| {
+        const record = try ir.internType(.{ .record = .{ .identity = if (tagged) 1 else 0, .fields = &.{}, .tagged = tagged } });
+        try std.testing.expectError(error.InvalidArrayElement, ir.setRecordFields(record, &.{.{ .name = "view", .ty = view, .span = test_span }}));
+    }
+    const signature = try ir.internType(.{ .function = .{ .params = &.{view}, .result = unit } });
+    const function = try ir.addFunction("view_parameter", signature, test_span);
+    try std.testing.expectError(error.InvalidExportSignature, ir.setExportName(function, "view_parameter"));
+    try std.testing.expectError(error.InvalidExternSignature, ir.setExternName(function, "view_parameter"));
+    try std.testing.expectError(error.InvalidGlobal, ir.addGlobal("view", view, test_span, function));
+    const ins = TestFunctions.instruction;
+    const id = ReferenceTests.id;
+    var code = [_]Instruction{
+        ins(view, .{ .parameter = 0 }),
+        ins(view, .{ .local_slot = id(0) }),
+        ins(view, .{ .local_load = id(1) }),
+        ins(unit, .{ .local_store = .{ .slot = id(1), .value = id(2) } }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+    };
+    try ir.setFunctionBody(function, &code, id(4));
+    {
+        ir.functions.items[@backingInt(function)].export_name = "view_parameter";
+        defer ir.functions.items[@backingInt(function)].export_name = null;
+        try std.testing.expectError(error.InvalidExportSignature, ir.verify());
+    }
+    {
+        // Forged foreign metadata must not bypass the scalar ABI gate.
+        const original = ir.functions.items[@backingInt(function)];
+        defer ir.functions.items[@backingInt(function)] = original;
+        ir.functions.items[@backingInt(function)].body = null;
+        ir.functions.items[@backingInt(function)].extern_name = "view_parameter";
+        try std.testing.expectError(error.InvalidExternSignature, ir.verify());
+    }
+    code[1].boxed = true;
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &code, .result = id(4) }));
+    code[1].boxed = false;
+    code[2].op = .{ .array_slice = .{ .base = id(0), .start = null, .end = null, .inclusive = false } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(function, .{ .instructions = &code, .result = id(4) }));
+    try ir.verify();
+    ir.types.items[@backingInt(view)] = .{ .array_view = view };
+    try std.testing.expectError(error.InvalidTypeId, ir.verify());
+}
+
+test "array view metadata is canonical nonescaping managed and survives every OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewMetadata, .{});
 }
 
 fn testLocalReferenceDescriptors(allocator: std.mem.Allocator) !void {

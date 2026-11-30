@@ -51,7 +51,7 @@ let storable_types_and_shared_closure_cells: () = {
 
 @[test]
 let inferred_callback_and_unevaluated_query: () = {
-    let rows = std.array.map([[1, 2], [3, 4]], std.array.reverse)
+    let rows = std.array.map([[1, 2], [3, 4]], (items) { std.array.reverse(items) })
     @assert(rows[0][0] == 2 and rows[1][0] == 4)
     let mut calls = 0
     let make = () -> []int {

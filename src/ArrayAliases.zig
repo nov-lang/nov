@@ -17,7 +17,7 @@ reservations: []u64,
 
 fn isArray(ir: *const Ir, ty: Ir.TypeId) bool {
     const t = ir.getType(ty) orelse return false;
-    return t == .array;
+    return t == .array or t == .array_view;
 }
 
 fn row(data: []u64, width: usize, index: usize) []u64 {
@@ -92,6 +92,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
             const source = @backingInt(instruction.op.array_loan.array);
             array_reservations[i] = source < n and isArray(ir, body.instructions[source].ty);
         }
+        if (instruction.op == .array_view_slice or (instruction.op == .parameter and ir.getType(instruction.ty).? == .array_view)) array_reservations[i] = true;
     }
     for (body.instructions) |instruction| {
         switch (instruction.op) {
@@ -156,6 +157,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                     .local_slot, .global_slot, .capture_cell => {},
                     .parameter, .capture_value => changed = external(value) or changed,
                     .array_readonly => |v| changed = merge(value, row(values, width, @backingInt(v))) or changed,
+                    .array_view_slice => |slice| changed = merge(value, row(values, width, @backingInt(slice.base))) or changed,
                     .local_load => |s| {
                         const owner = @backingInt(s);
                         if (owner >= n or slot_ids[owner] == n or body.instructions[owner].op != .local_slot)
@@ -176,6 +178,8 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                 const target = row(reservations, width, i);
                 if (instruction.op == .array_loan) {
                     changed = merge(target, row(values, width, @backingInt(instruction.op.array_loan.array))) or changed;
+                } else if (instruction.op == .array_view_slice or instruction.op == .parameter) {
+                    changed = merge(target, value) or changed;
                 } else {
                     const owner = @backingInt(instruction.op.borrow_reserve);
                     if (slot_ids[owner] == n or body.instructions[owner].op != .local_slot)
@@ -247,8 +251,9 @@ pub fn isArrayReservation(self: *const ArrayAliases, reservation: usize) bool {
 pub fn reservationArrayType(self: *const ArrayAliases, reservation: usize) ?Ir.TypeId {
     if (!self.isArrayReservation(reservation)) return null;
     const op = self.body.instructions[reservation].op;
-    const source = switch (op) {
+    const source: Ir.ValueId = switch (op) {
         .array_loan => |loan| loan.array,
+        .array_view_slice, .parameter => @fromBackingInt(@intCast(reservation)),
         .borrow_reserve => |owner| owner,
         else => return null,
     };
@@ -259,8 +264,17 @@ fn compatible(self: *const ArrayAliases, reservation: usize, access: Ir.TypeId) 
     const reserved = self.reservationArrayType(reservation) orelse return true;
     const a = self.ir.getType(reserved) orelse return true;
     const b = self.ir.getType(access) orelse return true;
-    if (a != .array or b != .array) return false;
-    return a.array.child == b.array.child;
+    const child_a = switch (a) {
+        .array => |array| array.child,
+        .array_view => |child| child,
+        else => return false,
+    };
+    const child_b = switch (b) {
+        .array => |array| array.child,
+        .array_view => |child| child,
+        else => return false,
+    };
+    return child_a == child_b;
 }
 
 pub fn slotsMayAlias(self: *const ArrayAliases, reservation: usize, access_instruction: usize, slot: Ir.ValueId) bool {

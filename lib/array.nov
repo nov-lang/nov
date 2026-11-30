@@ -2,7 +2,7 @@ let std = @import("std.nov")
 let Option = std.Option
 
 @[public]
-let map: (items: []`T, convert: (`T) -> `U) -> []`U = {
+let map: (items: &[`T], convert: (`T) -> `U) -> []`U = {
     let mut result: []mut `U = []
     loop item in items {
         result += [convert(item)]
@@ -11,7 +11,7 @@ let map: (items: []`T, convert: (`T) -> `U) -> []`U = {
 }
 
 @[public]
-let flatMap: (items: []`T, convert: (`T) -> []`U) -> []`U = {
+let flatMap: (items: &[`T], convert: (`T) -> []`U) -> []`U = {
     let mut result: []mut `U = []
     loop item in items {
         result += convert(item)
@@ -20,7 +20,7 @@ let flatMap: (items: []`T, convert: (`T) -> []`U) -> []`U = {
 }
 
 @[public]
-let reverse: (items: []`T) -> []`T = {
+let reverse: (items: &[`T]) -> []`T = {
     let mut result: []mut `T = []
     let mut index: int = -1
     loop _ in items {
@@ -31,7 +31,7 @@ let reverse: (items: []`T) -> []`T = {
 }
 
 @[public]
-let filter: (items: []`T, predicate: (`T) -> bool) -> []`T = {
+let filter: (items: &[`T], predicate: (`T) -> bool) -> []`T = {
     let mut result: []mut `T = []
     loop item in items {
         if predicate(item) {
@@ -44,7 +44,7 @@ let filter: (items: []`T, predicate: (`T) -> bool) -> []`T = {
 ; Stable insertion sort: O(n^2) comparisons/shifts in the worst case.
 ; Clone the readonly input explicitly before shifting elements.
 @[public]
-let sort: (items: []`T, lessThan: (`T, `T) -> bool) -> []`T = {
+let sort: (items: &[`T], lessThan: (`T, `T) -> bool) -> []`T = {
     let mut result: []mut `T = @clone(items)
     let mut index: int = 0
     loop item in items : index += 1 {
@@ -58,7 +58,7 @@ let sort: (items: []`T, lessThan: (`T, `T) -> bool) -> []`T = {
 }
 
 @[public]
-let fold: (items: []`T, initial: `U, combine: (`U, `T) -> `U) -> `U = {
+let fold: (items: &[`T], initial: `U, combine: (`U, `T) -> `U) -> `U = {
     let mut result: `U = initial
     loop item in items {
         result = combine(result, item)
@@ -67,7 +67,7 @@ let fold: (items: []`T, initial: `U, combine: (`U, `T) -> `U) -> `U = {
 }
 
 @[public]
-let reduce: (items: []`T, combine: (`T, `T) -> `T) -> Option(`T) = {
+let reduce: (items: &[`T], combine: (`T, `T) -> `T) -> Option(`T) = {
     if @len(items) == 0 {
         return .none[]
     }
@@ -79,7 +79,7 @@ let reduce: (items: []`T, combine: (`T, `T) -> `T) -> Option(`T) = {
 }
 
 @[public]
-let count: (items: []`T, predicate: (`T) -> bool) -> uint = {
+let count: (items: &[`T], predicate: (`T) -> bool) -> uint = {
     let mut result: uint = 0
     loop item in items {
         if predicate(item) {
@@ -90,7 +90,7 @@ let count: (items: []`T, predicate: (`T) -> bool) -> uint = {
 }
 
 @[public]
-let any: (items: []`T, predicate: (`T) -> bool) -> bool = {
+let any: (items: &[`T], predicate: (`T) -> bool) -> bool = {
     loop item in items {
         if predicate(item) {
             return true
@@ -100,7 +100,7 @@ let any: (items: []`T, predicate: (`T) -> bool) -> bool = {
 }
 
 @[public]
-let all: (items: []`T, predicate: (`T) -> bool) -> bool = {
+let all: (items: &[`T], predicate: (`T) -> bool) -> bool = {
     loop item in items {
         if predicate(item) == false {
             return false
@@ -110,7 +110,7 @@ let all: (items: []`T, predicate: (`T) -> bool) -> bool = {
 }
 
 @[public]
-let find: (items: []`T, predicate: (`T) -> bool) -> Option(`T) = {
+let find: (items: &[`T], predicate: (`T) -> bool) -> Option(`T) = {
     loop item in items {
         if predicate(item) {
             return .some[item]
@@ -120,7 +120,7 @@ let find: (items: []`T, predicate: (`T) -> bool) -> Option(`T) = {
 }
 
 @[public]
-let findLast: (items: []`T, predicate: (`T) -> bool) -> Option(`T) = {
+let findLast: (items: &[`T], predicate: (`T) -> bool) -> Option(`T) = {
     let mut index: int = -1
     loop _ in items {
         let item = items[index]
@@ -133,13 +133,13 @@ let findLast: (items: []`T, predicate: (`T) -> bool) -> Option(`T) = {
 }
 
 @[public]
-let min: (items: []`T) -> Option(`T) = if @len(items) == 0 { .none[] } else { .some[@min(items)] }
+let min: (items: &[`T]) -> Option(`T) = if @len(items) == 0 { .none[] } else { .some[@min(items)] }
 
 @[public]
-let max: (items: []`T) -> Option(`T) = if @len(items) == 0 { .none[] } else { .some[@max(items)] }
+let max: (items: &[`T]) -> Option(`T) = if @len(items) == 0 { .none[] } else { .some[@max(items)] }
 
 @[public]
-let take: (items: []`T, count: uint) -> []`T = {
+let take: (items: &[`T], count: uint) -> []`T = {
     let mut result: []mut `T = []
     loop item, index in items, 0.. {
         if index >= count {
@@ -151,7 +151,7 @@ let take: (items: []`T, count: uint) -> []`T = {
 }
 
 @[public]
-let drop: (items: []`T, count: uint) -> []`T = {
+let drop: (items: &[`T], count: uint) -> []`T = {
     let mut result: []mut `T = []
     loop item, index in items, 0.. {
         if index >= count {
@@ -162,7 +162,7 @@ let drop: (items: []`T, count: uint) -> []`T = {
 }
 
 @[public]
-let findIndex: (items: []`T, predicate: (`T) -> bool) -> Option(uint) = {
+let findIndex: (items: &[`T], predicate: (`T) -> bool) -> Option(uint) = {
     loop item, index in items, 0.. {
         if predicate(item) {
             return .some[index]
@@ -172,7 +172,7 @@ let findIndex: (items: []`T, predicate: (`T) -> bool) -> Option(uint) = {
 }
 
 @[public]
-let findLastIndex: (items: []`T, predicate: (`T) -> bool) -> Option(uint) = {
+let findLastIndex: (items: &[`T], predicate: (`T) -> bool) -> Option(uint) = {
     let mut index: int = -1
     let mut position: uint = @len(items)
     loop _ in items {
@@ -187,7 +187,7 @@ let findLastIndex: (items: []`T, predicate: (`T) -> bool) -> Option(uint) = {
 }
 
 @[public]
-let each: (items: []`T, action: (`T)) = {
+let each: (items: &[`T], action: (`T)) = {
     loop item in items {
         action(item)
     }

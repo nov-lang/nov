@@ -143,7 +143,7 @@ let function_elements_and_other_index_types: () = {
 let eager_arguments_and_mutation_snapshots: () = {
     let mut events: int = 0
     let mut source: []mut int = [1, 2]
-    let getIndex = () -> ([]int, (int) -> bool) -> std.Option(uint) {
+    let getIndex = () -> (&[int], (int) -> bool) -> std.Option(uint) {
         events = events * 10 + 1
         std.array.findIndex
     }

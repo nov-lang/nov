@@ -69,6 +69,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
             if (has.*) continue;
             const found = switch (ty) {
                 .array => |a| callable_types[@backingInt(a.child)],
+                .array_view => |child| callable_types[@backingInt(child)],
                 .reference => |r| callable_types[@backingInt(r.child)],
                 .record => |r| blk: {
                     for (r.fields) |field| if (callable_types[@backingInt(field.ty)]) break :blk true;
@@ -247,6 +248,13 @@ fn forwardHooks(self: *CallableFlow, flow: Function, body: Ir.Body, value: Ir.Va
                         changed = true;
                     }
                 },
+                .array_view => |element| {
+                    const child = @backingInt(element);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
                 .record => |r| for (r.fields) |field| {
                     const child = @backingInt(field.ty);
                     if (!self.hook_reachable[child]) {
@@ -345,6 +353,7 @@ fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void 
             .field_read, .union_payload => |read| self.forward(dst, flow, body, read.base),
             .array_index => |read| self.forward(dst, flow, body, read.array),
             .array_slice => |slice| self.forward(dst, flow, body, slice.base),
+            .array_view_slice => |slice| self.forward(dst, flow, body, slice.base),
             .array_append => |append| {
                 self.forward(dst, flow, body, append.lhs);
                 self.forward(dst, flow, body, append.rhs);

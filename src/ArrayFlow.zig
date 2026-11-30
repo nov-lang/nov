@@ -43,12 +43,12 @@ fn freshArraySite(types: []const TypeFlags, instruction: Ir.Instruction) bool {
     };
 }
 
-pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const CallableFlow, hazards: []const bool) !ArrayFlow {
+pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const CallableFlow, hazards: []const bool, external: []const bool, offsets: []const usize) !ArrayFlow {
     const types = try allocator.alloc(TypeFlags, ir.types.items.len);
     errdefer allocator.free(types);
     for (ir.types.items, types) |ty, *flags| {
         const incomplete = ty == .record and ty.record.instance_state != .complete;
-        flags.* = .{ .arrays = ty == .array or incomplete, .callable = ty == .function or incomplete };
+        flags.* = .{ .arrays = ty == .array or ty == .array_view or incomplete, .callable = ty == .function or incomplete };
     }
     // Solve the finite type graph once, without expanding shared record DAGs.
     var types_changed = true;
@@ -58,6 +58,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
             const before = flags.*;
             switch (ty) {
                 .array => |a| flags.callable = flags.callable or typeFlags(types, a.child).callable,
+                .array_view => |child| flags.callable = flags.callable or typeFlags(types, child).callable,
                 .reference => |r| {
                     const child = typeFlags(types, r.child);
                     flags.arrays = flags.arrays or child.arrays;
@@ -147,6 +148,8 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
     }
     // Summaries are solved only after the origin graph closes. In particular an
     // initially empty formal must not permanently poison a reachable writer.
+    // Private per-activation builders cannot alias an incoming object, even when
+    // its origins include the same allocation site returned by an earlier call.
     self.changed = true;
     while (self.changed) {
         self.changed = false;
@@ -154,7 +157,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
             const body = function.body orelse continue;
             for (body.instructions) |instruction| switch (instruction.op) {
                 .array_extend => |extend| {
-                    self.write(index, node(f, body, extend.array));
+                    if (external[offsets[index] + @backingInt(extend.array)]) self.write(index, node(f, body, extend.array));
                     self.read(index, node(f, body, extend.rhs));
                 },
                 .array_index => |read_| self.read(index, node(f, body, read_.array)),
@@ -162,6 +165,11 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
                     if (self.hasArrays(body.instructions[@backingInt(value)].ty)) self.read(index, node(f, body, value));
                 },
                 .array_slice => |slice| self.read(index, node(f, body, slice.base)),
+                .array_view_slice => |slice| self.read(index, node(f, body, slice.base)),
+                .iteration_equal_length => |pair| {
+                    if (self.hasArrays(body.instructions[@backingInt(pair.lhs)].ty)) self.read(index, node(f, body, pair.lhs));
+                    if (self.hasArrays(body.instructions[@backingInt(pair.rhs)].ty)) self.read(index, node(f, body, pair.rhs));
+                },
                 .array_append => |append| {
                     self.read(index, node(f, body, append.lhs));
                     self.read(index, node(f, body, append.rhs));
@@ -174,20 +182,33 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
                 .print => |print| for (print.args) |arg| {
                     if (self.hasArrays(body.instructions[@backingInt(arg)].ty)) self.read(index, node(f, body, arg));
                 },
-                .extremum => |extremum| for (extremum.args) |arg| {
-                    if (self.hasArrays(body.instructions[@backingInt(arg)].ty)) self.read(index, node(f, body, arg));
+                .extremum => |extremum| {
+                    for (extremum.args) |arg| {
+                        if (self.hasArrays(body.instructions[@backingInt(arg)].ty)) self.read(index, node(f, body, arg));
+                    }
+                    if (extremum.comparator) |hook| {
+                        const target = @backingInt(hook);
+                        if (self.unsafe_functions[target]) self.markUnsafe(index);
+                        self.unionBits(self.writeSet(index), self.writeSet(target));
+                        self.unionBits(self.readSet(index), self.readSet(target));
+                    }
                 },
                 .borrow_read => |borrow| {
                     if (node(f, body, borrow)) |n| {
                         if (self.unknown[n] or nonempty(self.set(n))) self.read(index, n);
                     }
                 },
-                .array_set => |s| self.write(index, node(f, body, s.array)),
+                .array_set => |s| if (external[offsets[index] + @backingInt(s.array)]) {
+                    self.write(index, node(f, body, s.array));
+                },
                 .array_clear => |clear| {
                     // An indexed reference can designate a nested array, not
                     // its owner object. Do not substitute the owner's origins
                     // for the cleared child without a field-sensitive graph.
-                    if (clear.path.len != 0 or clear.target == .borrow) self.markUnsafe(index) else self.write(index, node(f, body, clear.target.slot));
+                    if (clear.path.len != 0 or clear.target == .borrow)
+                        self.markUnsafe(index)
+                    else if (external[offsets[index] + @backingInt(clear.target.slot)])
+                        self.write(index, node(f, body, clear.target.slot));
                 },
                 // Capability nodes carry the array owner even for scalar
                 // element references. Whole-handle rebinds are overapproximated
@@ -350,6 +371,7 @@ fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Funct
                 } else self.mark(dst);
             },
             .array_readonly, .local_slot, .local_load => |src| self.forward(dst, f, body, src),
+            .array_view_slice => |slice| self.forward(dst, f, body, slice.base),
             .borrow_reserve, .reference_slot, .reference_load => |src| self.link(dst, node(f, body, src)),
             .borrow_start => |b| self.link(dst, node(f, body, b.reservation)),
             .reference_argument => |a| self.link(dst, node(f, body, a.borrow)),
@@ -515,8 +537,17 @@ fn sourceNode(self: *const ArrayFlow, body: Ir.Body, source: Ir.ValueId) ?usize 
     };
     const n = node(owner orelse return null, body, source) orelse return null;
     const ty = self.ir.getType(body.instructions[@backingInt(source)].ty) orelse return null;
-    if (ty != .array or self.unknown[n] or !nonempty(self.set(n))) return null;
+    if ((ty != .array and ty != .array_view) or self.unknown[n] or !nonempty(self.set(n))) return null;
     return n;
+}
+
+/// Supplemental proof for values obscured by captured-cell alias analysis.
+/// Unknown or empty origin sets never establish disjointness.
+pub fn valuesDisjoint(self: *const ArrayFlow, body: Ir.Body, left: Ir.ValueId, right: Ir.ValueId) bool {
+    const lhs = self.sourceNode(body, left) orelse return false;
+    const rhs = self.sourceNode(body, right) orelse return false;
+    for (self.set(lhs), self.set(rhs)) |a, b| if (a and b) return false;
+    return true;
 }
 
 fn read(self: *ArrayFlow, f: usize, source: ?usize) void {

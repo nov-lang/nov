@@ -71,7 +71,8 @@ share these handles. `array.h` routes updates to the shared object: element stor
 append and clear mutate it; `=` only rebinds the source handle. Structs/unions are
 inline shallow values with shared array fields. Scalars/enums/ranges copy by value;
 strings copy shared immutable descriptors. Array defaults materialize fresh objects
-per constructor. Only explicit `@clone` and retained copied slices detach arrays.
+per constructor. Only explicit `@clone` detaches arrays; source slicing borrows
+readonly views without copying elements.
 
 Whole-program alias/borrow proof runs after all bodies and emits source-qualified
 diagnostics. Readonly value traversals protect source objects; reference iteration
@@ -80,6 +81,43 @@ original variable without redirecting borrowed elements. Cloned/unrelated writer
 callbacks are permitted; true source writes reject. Implicit formatting, equality
 and extrema hooks participate in traversal protection; nested unknown hooks remain
 conservative. No runtime borrow checks or COW are introduced.
+
+## Readonly array views
+
+`array_view.h` supplies `nov_array_view { void *object; uintptr_t start, len; }`.
+The owner is the original stable shared-array header, including for subslices;
+`start` is an element offset, not a pointer into backing. Only the actual
+`void *object` slot is registered as a GC root. Generated functions root view
+parameters and temporaries across allocations, and formatting helpers retain
+that root while nested converters run. Reads reacquire the owner's backing.
+
+Views are readonly, nonescaping and nonstorable language values; the frontend
+and whole-program proof exclude owner mutation while a view is live. Runtime
+helpers do not implement dynamic borrow tracking. There is no view mutation,
+reference-to-view, view equality, or new Nov builtin. Creation, subslicing,
+indexing and length queries allocate nothing. Streaming formatting reuses array
+formatting and allocates nothing unless an element's converter allocates;
+`to_string` uses the existing allocating formatting sink.
+
+Slice bounds match copied array slices: signed native indices, negative bounds
+relative to the current window, omitted end at its length, and inclusive end
+checked before incrementing. Empty end windows are valid. Helpers check owner
+extent and offset arithmetic without signed overflow, including `INTPTR_MIN`.
+
+Explicit `@clone(view)` materializes a shallow owned window and then invokes the
+existing memoized graph clone. The outer array capability is chosen by the IR
+result type; the element type must match exactly. This detaches recursive array
+children while preserving repeated aliases within the cloned graph. The extra
+outer allocation/copy is intentionally accepted for now; direct window-aware
+memoized cloning is deferred. The internal copying `array_slice` operation and
+its runtime helper remain unchanged until frontend migration.
+
+`GcRuntime.zig` owns standalone C helper tests for owner retention, blocked
+allocation during view operations, negative/inclusive bounds, overflow and
+materialization OOM. `CEmitter.zig` owns source-free IR tests for all element
+representations, view parameter roots, formatting, subslices, both clone outer
+capabilities, recursive independence and alias topology. Both run generated C
+at `-O0` and `-O3` with UBSan.
 
 ## Explicit clone memo
 
@@ -397,7 +435,7 @@ The earlier last-use transfer proof is not the production array ownership contra
 ordinary boundaries share handles regardless of last use. Runtime payload validity
 checks and precise rooted destinations remain required. Dead temporary roots can
 retain objects until slot reuse/function exit; early root clearing is not implied.
-Explicit graph clones and retained copied slices can still allocate recursively.
+Explicit graph clones can still allocate recursively.
 Append still allocates fresh backing in the same header and repeated builders can
 be quadratic; capacity reuse and amortized growth are not promised.
 
@@ -479,7 +517,7 @@ replacement and append explicitly, with exact element/index/result types and reg
 Ordinary array boundaries share handles; returns transfer rooted handles without
 an intervening safepoint after popping the callee frame. Helpers rely on rooted
 input headers and root replacement backing across allocation. Explicit graph
-clones and retained copied slices may allocate recursively.
+clones may allocate recursively.
 
 The emitter predeclares every managed instruction result at **function scope**,
 initializes all managed pointer fields to NULL, and pushes one frame containing
@@ -499,16 +537,11 @@ across frames remain requirements. Tests run generated programs with collection
 on **every** allocation, injected allocation failures/retries, strict C11/UBSan,
 -O0 and -O3 bounds checks, argument-order effects, nested loops and early returns.
 
-Array slicing returns the base's exact `[]T` type for every ordinary storable
-element type. It creates fresh recursively independent array backing, not an
-interior pointer, borrowed view or alias. This retained slice-specific copy path
-recursively copies selected arrays in records and active union payloads, unlike
-ordinary shallow value transfers; immutable strings and closure environments
-retain their shared semantics. The base is evaluated and snapshotted before start
-and end, each once left-to-right,
-so bound effects cannot alter the captured input. Both the base snapshot and
-selected contents may require recursive copies and allocations; this is not an
-optimized or allocation-free view operation.
+Source slicing now lowers to readonly `array_view_slice`, retaining the owner
+header without allocating element storage. The legacy copying `array_slice` IR
+operation remains for internal/source-free regression fixtures; ordinary syntax
+never selects it, regardless of expected type. Explicit `@clone(view)` is the
+owned-copy boundary; see [Readonly array views](#readonly-array-views).
 
 Bounds have exact native signed `int` type, with negative values relative to
 length and omitted start/end defaulting to 0/length. `..` is exclusive. For `..=`,
@@ -521,20 +554,14 @@ every runtime mode. Known-data global slices are supported; reached invalid
 bounds reject at compile time. `@TypeOf` validates types without effects or
 out-of-bounds evaluation.
 
-Slice expressions are not writable lvalues and cannot be borrowed as array
-views. References require explicit `r.*` slicing; no implicit autodereference
-is added. Direct array-literal suffixes such as `[1, 2][..]` remain unsupported;
-use a named array or `@as` expression instead, without a grammar expansion.
-User `std.array.reduce` can traverse `items[1..]`, retaining the recursive-copy
-costs above. See `tests/array-slices.nov` (five tests),
-`zig build test-cli-array-slices` and the existing `tests/array-reduce.nov`
-regression with the sliced implementation. Immutable string slicing remains an
-allocation-free shared-owner view, not an array-style recursive copy.
+Slice expressions are readonly views, not writable lvalues. References use
+explicit `r.*` slicing; direct literal suffixes such as `[1, 2][..]` work.
+`std.array.reduce` traverses its borrowed tail without copying it. See
+`tests/array-views.nov`, `tests/array-slices.nov` and their CLI gates.
+String slicing remains an immutable shared-owner byte window indexed by scalars.
 
-Final array view/invalidation redesign remains deferred and unapproved; shared
-array object handles and production alias-aware proof are active. Array truncation
-APIs, length growth initialization, general pointer elements and managed FFI remain
-deferred. Local references and
+Mutable/escaping array views, array truncation APIs, length growth initialization,
+general pointer elements and managed FFI remain deferred. Local references and
 call-scoped reference parameters are delivered; returning and storing references
 remain accepted but unimplemented, as described above. These are not general
 storable aliases.

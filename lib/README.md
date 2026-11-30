@@ -528,12 +528,12 @@ for a runnable regression and six tests, including chaining and void outputs.
 ## Array helpers
 
 `array.nov` implements public generic collection helpers.
-Array slicing, including `items[1..]` in `std.array.reduce`, is approved to produce
-a borrowed view; `@clone(items[1..])` opts into an owned copy. The compiler still
-emits copied slices as a temporary implementation gap. Distinct view types,
-lifetimes/escape rules and mutable-view construction remain unresolved; do not
-rely on copied slicing as the final contract. String slices are immutable
-shared-owner views, unchanged. See [MEMORY.md](../MEMORY.md#borrowed-array-views).
+Array slicing, including `items[1..]` in `std.array.reduce`, produces a readonly
+borrowed view `&[T]`; `@clone(items[1..])` opts into an owned array. Views support
+indexing, iteration, subslicing, `@len`, printing and cloning. They cannot escape
+through returns, captures, aggregate storage, globals or C ABI signatures.
+Mutable views remain deferred. String slices remain immutable shared-owner views.
+See [MEMORY.md](../MEMORY.md#borrowed-array-views).
 
 Slice bounds must be exact native signed `int`. Negatives are relative to length;
 omitted start/end mean 0/length. `..` excludes the end; `..=` normalizes an
@@ -544,28 +544,38 @@ inclusive bounds can be empty; empty `[..]` / `[..=]` work, but empty `[..=0]`
 panics. Failures use `array slice out of bounds` in all runtime modes.
 The base snapshot precedes once-only start/end evaluation, left-to-right.
 `@TypeOf` validates without effects or out-of-bounds evaluation. Known-data
-globals support slicing and reject reached bad bounds at compile time.
+globals may consume temporary slices via `@len`/`@clone`, but cannot store views;
+reached bad bounds reject at compile time.
 Currently slice expressions are not writable lvalues; reference slicing uses
 explicit `r.*`. Direct array-literal suffixes such as `[1, 2][..]` are supported.
-Copied slices can be expensive; borrowed-view lowering is not implemented yet. See `tests/array-slices.nov` (five tests),
-`zig build test-cli-array-slices` and the main README's Slice section.
+Slicing allocates nothing and retains the source object; whole-owner readonly
+loans prevent mutation/resizing through aliases until last use. Bounds normalize
+after once-only bound effects, against the snapshotted object's current length.
+See `tests/array-slices.nov`, `tests/array-views.nov` and
+`zig build test-cli-array-slices test-cli-array-views`.
 
 Run `zig build test-cli-collection-helpers` for join/selection examples, imported
 aliases, invalid arguments and relocated-install checks.
-Signatures here use `T`/`U` for inferred backtick type variables:
+Readonly array-helper inputs are `&[T]`. Owned arrays implicitly borrow their full
+contents at those call sites, while slice/view arguments pass their existing
+window; neither conversion copies elements. Returned arrays remain owned.
+Typed function aliases must name the view parameter explicitly, and callback
+signatures remain exact. For example, map an owned nested-array element with
+`(items) { array.min(items) }` rather than substituting a view-taking function for
+an owned-array callback. Signatures use `T`/`U` for inferred backtick variables:
 
-- `array.map(items: []T, convert: (T) -> U) -> []U` converts every element.
-- `array.flatMap(items: []T, convert: (T) -> []U) -> []U` concatenates callback
+- `array.map(items: &[T], convert: (T) -> U) -> []U` converts every element.
+- `array.flatMap(items: &[T], convert: (T) -> []U) -> []U` concatenates callback
   arrays in source order, flattening exactly one layer. Each input invokes the
   callback once; empty input invokes none, and empty callback arrays add nothing.
   Arguments remain eager. The output has a fresh outer object but shares nested
   array handles and closure environments. Existing repeated-append costs apply. See
   `tests/array-flat-map.nov` and `zig build test-cli-array-flat-map`.
-- `array.reverse(items: []T) -> []T` creates a fresh reversed outer array,
+- `array.reverse(items: &[T]) -> []T` creates a fresh reversed outer array,
   sharing nested array handles and closure environments. Empty input stays empty.
   It uses ordinary Nov indexing/append without in-place capacity reuse. See `tests/array-reverse.nov` and
   `zig build test-cli-array-reverse`.
-- `array.min(items: []T) -> Option(T)` and `array.max(items: []T) -> Option(T)`
+- `array.min(items: &[T]) -> Option(T)` and `array.max(items: &[T]) -> Option(T)`
   return `.none[]` for empty input, otherwise `.some[@min(items)]` or
   `.some[@max(items)]`. These are ordinary Nov functions, not new builtins.
   `T` must support builtin integer/float ordering or an accessible exact
@@ -582,12 +592,12 @@ Signatures here use `T`/`U` for inferred backtick type variables:
   evaluate arguments or invoke hooks. See `tests/array-extrema.nov` and
   `zig build test-cli-array-extrema` for executable coverage, including inferred
   callbacks, concrete function aliases and negative semantic/emit-C fixtures.
-- `array.filter(items: []T, predicate: (T) -> bool) -> []T` keeps matching elements
+- `array.filter(items: &[T], predicate: (T) -> bool) -> []T` keeps matching elements
   in stable source order.
-- `array.fold(items: []T, initial: U, combine: (U, T) -> U) -> U` is a left fold
+- `array.fold(items: &[T], initial: U, combine: (U, T) -> U) -> U` is a left fold
   starting with `initial`, passing the accumulator before the element.
 
-- `array.reduce(items: []T, combine: (T, T) -> T) -> Option(T)` is an unseeded
+- `array.reduce(items: &[T], combine: (T, T) -> T) -> Option(T)` is an unseeded
   stable left fold. Empty input returns `.none[]`; otherwise the first element
   seeds the accumulator and each later element invokes `combine(accumulator, item)`
   left-to-right, exactly `n - 1` times. A singleton returns `.some[first]` without
@@ -601,34 +611,33 @@ Signatures here use `T`/`U` for inferred backtick type variables:
   when the callback explicitly constructs or clones independent storage. Panics propagate normally; `@TypeOf` validates the
   call without evaluating arguments or invoking callbacks. This is ordinary Nov,
   not a compiler builtin. The implementation can traverse `items[1..]` after
-  seeding from the first element. That tail slice still copies as an implementation
-  gap pending borrowed views, and can add substantial overhead. The existing
+  seeding from the first element, without copying the tail. The existing
   `tests/array-reduce.nov` regression covers the sliced implementation; see also
   `zig build test-cli-array-reduce`.
 
-- `array.count(items: []T, predicate: (T) -> bool) -> uint` counts matching elements,
+- `array.count(items: &[T], predicate: (T) -> bool) -> uint` counts matching elements,
   invoking the predicate exactly once per element in source order; empty input
   returns zero without invoking it. See `tests/array-count.nov` (four tests).
-- `array.any(items: []T, predicate: (T) -> bool) -> bool` stops at the first true
+- `array.any(items: &[T], predicate: (T) -> bool) -> bool` stops at the first true
   predicate; `array.all` has the same signature and stops at the first false one.
-- `array.find(items: []T, predicate: (T) -> bool) -> Option(T)` returns the first
+- `array.find(items: &[T], predicate: (T) -> bool) -> Option(T)` returns the first
   matching element by value.
-- `array.findLast(items: []T, predicate: (T) -> bool) -> Option(T)` visits elements
+- `array.findLast(items: &[T], predicate: (T) -> bool) -> Option(T)` visits elements
   from the end and stops at the first match, returning the last matching value.
-- `array.take(items: []T, count: uint) -> []T` returns the first `min(count, @len(items))`
+- `array.take(items: &[T], count: uint) -> []T` returns the first `min(count, @len(items))`
   elements in source order.
-- `array.drop(items: []T, count: uint) -> []T` discards the first `min(count, @len(items))`
+- `array.drop(items: &[T], count: uint) -> []T` discards the first `min(count, @len(items))`
   elements and returns the remainder in source order.
-- `array.findIndex(items: []T, predicate: (T) -> bool) -> Option(uint)` returns its
+- `array.findIndex(items: &[T], predicate: (T) -> bool) -> Option(uint)` returns its
   zero-based, pointer-sized unsigned index.
-- `array.findLastIndex(items: []T, predicate: (T) -> bool) -> Option(uint)` visits
+- `array.findLastIndex(items: &[T], predicate: (T) -> bool) -> Option(uint)` visits
   elements last-to-first and stops at the first match. It returns the original
   zero-based, pointer-sized unsigned index, not a reverse offset; empty input or
   no match returns `.none[]`. See `tests/array-find-last-index.nov` (four tests).
-- `array.each(items: []T, action: (T) -> void) -> void` visits all elements without
+- `array.each(items: &[T], action: (T) -> void) -> void` visits all elements without
   constructing an output array. Callbacks must return void.
 
-`array.sort(items: []T, less: (T, T) -> bool) -> []T` creates a fresh,
+`array.sort(items: &[T], less: (T, T) -> bool) -> []T` creates a fresh,
 stably sorted outer array without mutating the source. Nested array handles in
 sorted elements remain shared; use `@clone` to detach them. `less(a, b)` means that `a`
 belongs before `b`: use `a < b` for ascending numeric order or `a > b` for
@@ -747,7 +756,8 @@ for detached arrays. Callback failures and panics
 propagate normally; these helpers do not catch errors or panics.
 
 Map/filter/take/drop use repeated append and can be quadratic; explicit recursive
-clones and currently copied slices can add substantial overhead. Further optimization remains **PAUSED**. See
+clones can add substantial overhead. Borrowed slices avoid element copies;
+further optimization remains **PAUSED**. See
 `tests/array-helpers.nov` for the runnable regression and six tests covering typed
 and generic callbacks, stable order, empty inputs, left folds, explicit clones,
 shared closure environments and eager argument order.

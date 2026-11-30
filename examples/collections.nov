@@ -33,9 +33,10 @@ let main: () = {
         .none => { @println("Empty batch has no minimum") }
     }
 
-    ; Editing a copied ranking does not change the published results.
-    let mut preview = @clone(ranked)
+    ; Borrow without copying; clone explicitly before editing.
+    let published: &[int] = ranked[..]
+    let mut preview = @clone(published)
     preview[0] = 0
     @println("Preview: {preview}")
-    @println("Published ranking: {ranked}")
+    @println("Published ranking: {published}")
 }

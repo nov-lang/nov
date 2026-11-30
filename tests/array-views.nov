@@ -1,0 +1,128 @@
+let std = @import("std")
+
+let total: (items: &[int]) -> int = std.array.fold(items, 0, (sum, item) { sum + item })
+let forward: (items: &[int]) -> int = total(items)
+let Label = struct {
+    value: int,
+
+    @[stringify]
+    let render: (self: Label) -> str = "item:{self.value}"
+}
+
+let main: () = {
+    let mut items = [1, 2, 3, 4]
+    let middle: &[int] = items[1..3]
+    @println("View:", middle)
+    let mut independent = @clone(middle)
+    independent[0] = 9
+    @println("Clone:", independent)
+    @println("Source:", items)
+}
+
+@[test]
+let readonly_inputs_and_collection_helpers: () = {
+    let items = [1, 2, 3, 4]
+    let middle = items[1..3]
+    @assert(total(items) == 10 and forward(middle) == 5)
+    @assert(std.array.map(middle, (x) { x * 2 }) == [4, 6])
+    @assert(std.array.filter(middle, (x) { x > 2 }) == [3])
+    @assert(std.array.reverse(middle) == [3, 2])
+    @assert(std.array.sort(middle, (a, b) { a > b }) == [3, 2])
+    @assert(std.array.reduce(middle, (a, b) { a + b }).unwrapOr(0) == 5)
+    @assert(std.array.count(middle, (x) { x > 0 }) == 2)
+    @assert(std.array.findIndex(middle, (x) { x == 3 }).unwrapOr(99) == 1)
+    @assert(std.array.min(middle).unwrapOr(0) == 2 and @max(middle) == 3)
+}
+
+@[test]
+let subviews_and_rebinding_keep_original_owner: () = {
+    let mut items = [1, 2, 3, 4]
+    let original = items
+    let view = items[1..]
+    let subview = view[..=1]
+    items = [9]
+    items[0] = 10
+    @assert(subview[0] == 2 and subview[-1] == 3 and @len(view) == 3)
+    @assert(original == [1, 2, 3, 4] and items == [10])
+}
+
+@[test]
+let clones_detach_nested_arrays_and_keep_internal_aliases: () = {
+    let row: []mut int = [1, 2]
+    let rows: []mut []mut int = [row, row]
+    let view = rows[..]
+    let mut copy = @clone(view)
+    let child: []mut int = copy[0]
+    child[0] = 9
+    @assert(copy[1][0] == 9 and view[0][0] == 1 and row[0] == 1)
+    copy += [[3]]
+    @assert(@len(copy) == 3 and @len(view) == 2)
+}
+
+@[test]
+let mutable_binding_cfg_and_last_use: () = {
+    let mut first = [1, 2]
+    let mut second = [3, 4]
+    let mut view = first[..]
+    if @len(second) == 2 {
+        view = second[..]
+    }
+    @assert(view[0] == 3)
+    loop _ in 0..2 {
+        view = first[1..]
+        @assert(view[0] == 2)
+    }
+    @assert(view[-1] == 2)
+    first[0] = 8
+    second += [5]
+    @assert(first == [8, 2] and second == [3, 4, 5])
+}
+
+@[test]
+let queries_callbacks_and_formatting: () = {
+    let mut calls = 0
+    let tick = () -> int {
+        calls += 1
+        calls
+    }
+    let callbacks = [tick, tick]
+    let view = callbacks[..]
+    @assert(view[0]() == 1 and view[-1]() == 2)
+    let produce = () -> []int {
+        calls += 100
+        [1, 2, 3]
+    }
+    let query: @TypeOf(produce()[1..]) = [7, 8]
+    @assert(calls == 2 and query[0] == 7)
+    let numbers = [1, 2, 3]
+    @assert("{numbers[1..]}" == "[2, 3]")
+    let labels = [Label.[ value = 1 ], Label.[ value = 2 ]]
+    @assert("{labels[..]}" == "[item:1, item:2]")
+}
+
+@[test]
+let repeated_helpers_keep_private_builders_disjoint: () = {
+    let original = [1, 2]
+    let mut unrelated = [0]
+    let first = std.array.filter(original, (x) { x > 0 })
+    let select: (&[int], (int) -> bool) -> []int = std.array.filter
+    let second = select(first, (x) { x > 1 })
+    let detached = select(@clone(original), (x) {
+        unrelated[0] = 9
+        true
+    })
+    @assert(second == [2] and detached == [1, 2] and original == [1, 2] and unrelated == [9])
+}
+
+@[test]
+let clone_is_disjoint_from_captured_source: () = {
+    let mut source = [3, 1, 2]
+    let copied = @clone(source)
+    let view = copied[..]
+    let result = std.array.map(view, (x) {
+        source[0] = 99
+        x * 2
+    })
+    @assert(result == [6, 2, 4] and source == [99, 1, 2])
+    @assert(view[0] == 3)
+}

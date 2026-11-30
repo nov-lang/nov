@@ -4,8 +4,26 @@ const std = @import("std");
 const Ir = @import("Ir.zig");
 const ArrayAliases = @import("ArrayAliases.zig");
 const CallEffects = @import("CallEffects.zig");
+const ViewFlow = @import("ViewFlow.zig");
 
 pub fn check(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize, ir: *const Ir, aliases: *const ArrayAliases, effects: *const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+    var has_views = false;
+    for (body.instructions) |instruction| if (ir.getType(instruction.ty).? == .array_view) {
+        has_views = true;
+        break;
+    };
+    if (has_views) {
+        var views = try ViewFlow.init(allocator, ir, body, edges);
+        defer views.deinit();
+        for (views.roots, 0..) |root, origin| {
+            if (!root) continue;
+            for (body.instructions, 0..) |instruction, i| {
+                if (!views.liveAt(origin, i)) continue;
+                if (try conflicts(body, origin, i, ir, aliases, effects))
+                    return .{ .access = instruction.span, .origin = body.instructions[origin].span };
+            }
+        }
+    }
     var has_loans = false;
     for (body.instructions) |instruction| if (instruction.op == .array_loan) {
         has_loans = true;
@@ -98,6 +116,26 @@ fn raw(body: Ir.Body, borrow: Ir.ValueId) ?Ir.ValueId {
 }
 
 fn borrowTouches(body: Ir.Body, origin: usize, borrow: Ir.ValueId, ir: *const Ir, aliases: *const ArrayAliases, effects: *const CallEffects) bool {
+    const view = body.instructions[origin].op != .array_loan;
+    if (view) {
+        // A rebound reference slot is not its initializer. Without reference
+        // target snapshots here, do not use that initializer to prove disjointness.
+        var value = forwarded(body, borrow);
+        var remaining = body.instructions.len;
+        while (remaining > 0) : (remaining -= 1) {
+            switch (body.instructions[@backingInt(value)].op) {
+                .reference_load => |slot| value = slot,
+                .reference_slot => |initial| {
+                    for (body.instructions) |instruction| {
+                        if (instruction.op == .reference_rebind and instruction.op.reference_rebind.slot == value) return true;
+                    }
+                    value = initial;
+                },
+                .reference_parameter => return true, // May designate an element, even of scalar type.
+                else => break,
+            }
+        }
+    }
     if (raw(body, borrow)) |start| {
         const reservation = body.instructions[@backingInt(start)].op.borrow_start.reservation;
         const owner = body.instructions[@backingInt(reservation)].op.borrow_reserve;
@@ -112,7 +150,12 @@ fn borrowTouches(body: Ir.Body, origin: usize, borrow: Ir.ValueId, ir: *const Ir
 fn arrayValue(body: Ir.Body, origin: usize, value: Ir.ValueId, ir: *const Ir, aliases: *const ArrayAliases, effects: *const CallEffects) bool {
     const ty = body.instructions[@backingInt(value)].ty;
     const t = ir.getType(ty) orelse return true;
-    if (t == .array) return aliases.valueMayAlias(origin, value);
+    if (t == .array or t == .array_view) {
+        if (!aliases.valueMayAlias(origin, value)) return false;
+        const definition = body.instructions[origin].op;
+        const source = if (definition == .array_loan) definition.array_loan.array else @as(Ir.ValueId, @fromBackingInt(@intCast(origin)));
+        return !effects.arrays.valuesDisjoint(body, source, value);
+    }
     // Aggregate identity is not modeled by the outer-array analysis.
     return effects.containsArray(ty);
 }
@@ -157,10 +200,12 @@ pub fn reservationSetup(body: Ir.Body, reservation: usize, access: usize, value:
 }
 
 fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases: *const ArrayAliases, effects: *const CallEffects) Ir.VerifyError!bool {
-    const exclusive = body.instructions[origin].op.array_loan.mutable;
+    const definition = body.instructions[origin].op;
+    const exclusive = definition == .array_loan and definition.array_loan.mutable;
+    const source: Ir.ValueId = if (definition == .array_loan) definition.array_loan.array else @fromBackingInt(@intCast(origin));
     const op = body.instructions[access].op;
     if (effects.mayInvokeUserCode(body, access))
-        return !(if (exclusive) effects.arrayLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array) else effects.arrayReadLoanSafeFor(body, access, body.instructions[origin].op.array_loan.array));
+        return !(if (exclusive) effects.arrayLoanSafeFor(body, access, source) else effects.arrayReadLoanSafeFor(body, access, source));
     switch (op) {
         .loan_use => return false,
         .array_loan => |loan| return (exclusive or loan.mutable) and aliases.valueMayAlias(origin, loan.array),
@@ -209,7 +254,17 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
         },
         .array_clear => |clear| return switch (clear.target) {
             .slot => |slot| clearSlot(body, origin, access, slot, clear.path, ir, aliases, effects),
-            .borrow => |borrow| if (try authorized(body, borrow, access, origin)) false else borrowTouches(body, origin, borrow, ir, aliases, effects),
+            .borrow => |borrow| blk: {
+                if (try authorized(body, borrow, access, origin)) break :blk false;
+                // Clearing a projected array mutates the child object, not its
+                // containing array. Outer-owner identity cannot prove it disjoint.
+                if (definition != .array_loan) {
+                    if (raw(body, borrow)) |start| {
+                        if (clear.path.len != 0 or body.instructions[@backingInt(start)].op.borrow_start.index != null) break :blk true;
+                    }
+                }
+                break :blk borrowTouches(body, origin, borrow, ir, aliases, effects);
+            },
         },
         .array_set => |set| return arrayValue(body, origin, set.array, ir, aliases, effects),
         .array_extend => |extend| return arrayValue(body, origin, extend.array, ir, aliases, effects) or
@@ -223,13 +278,14 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
     if (op == .local_load) {
         const slot = op.local_load;
         const ty = body.instructions[@backingInt(slot)].ty;
-        if (ir.getType(ty).? == .array) return aliases.slotsMayAlias(origin, access, slot);
+        if (ir.getType(ty).? == .array or ir.getType(ty).? == .array_view) return aliases.slotsMayAlias(origin, access, slot);
         return effects.containsArray(ty);
     }
     const operands: []const Ir.ValueId = switch (op) {
         .field_read, .union_payload => |*v| &.{v.base},
         .array_index => |*v| &.{v.array},
         .array_slice => |*v| &.{v.base},
+        .array_view_slice => |*v| &.{v.base},
         .array_len, .iteration_len, .array_clone, .value_clone, .array_readonly, .to_string, .bytes_to_string => |*v| v[0..1],
         .array_append => |*v| &.{ v.lhs, v.rhs },
         .array_contains => |*v| &.{ v.array, v.value },
@@ -241,7 +297,7 @@ fn conflicts(body: Ir.Body, origin: usize, access: usize, ir: *const Ir, aliases
         else => &.{},
     };
     for (operands) |value| {
-        if (value == body.instructions[origin].op.array_loan.array and metadataSource(op, value)) continue;
+        if (definition == .array_loan and value == source and metadataSource(op, value)) continue;
         if (arrayValue(body, origin, value, ir, aliases, effects)) return true;
     }
     return false;

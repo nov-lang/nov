@@ -39,7 +39,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
     for (types, ir.types.items, 0..) |*effects, ty, i| {
         const type_id: Ir.TypeId = @fromBackingInt(@intCast(i));
         effects.* = .{
-            .array = ty == .array or (ty == .record and ty.record.instance_state != .complete),
+            .array = ty == .array or ty == .array_view or (ty == .record and ty.record.instance_state != .complete),
             .equality = if (ir.getTypeEquality(type_id)) |entry| entry.comparator != null else false,
             .formatting = if (ir.getTypeFormatting(type_id)) |entry| entry.formatter != null else false,
         };
@@ -67,6 +67,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
                 .record => |record| for (record.fields) |field| merge(effects, self.typeEffects(field.ty)),
                 .reference => |reference| merge(effects, self.typeEffects(reference.child)),
                 .array => |array| merge(effects, self.typeEffects(array.child)),
+                .array_view => |child| merge(effects, self.typeEffects(child)),
                 .range => |child| merge(effects, self.typeEffects(child)),
                 // A function handle does not execute its signature or environment.
                 else => {},
@@ -133,10 +134,12 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallEffects {
     @memset(hazards, false);
     for (ir.functions.items, 0..) |function, f| {
         if (function.body) |body| for (body.instructions, 0..) |instruction, i| {
-            if (instruction.op != .call and self.mayInvokeUserCode(body, i)) hazards[f] = true;
+            // Extrema identify their comparator explicitly; ArrayFlow propagates
+            // that function's reads/writes just like a direct call.
+            if (instruction.op != .call and instruction.op != .extremum and self.mayInvokeUserCode(body, i)) hazards[f] = true;
         };
     }
-    self.arrays = ArrayFlow.init(allocator, ir, &self.flow, hazards) catch return error.OutOfMemory;
+    self.arrays = ArrayFlow.init(allocator, ir, &self.flow, hazards, external, offsets) catch return error.OutOfMemory;
     return self;
 }
 
@@ -181,6 +184,11 @@ fn solveTraversals(self: *CallEffects) void {
             switch (ty) {
                 .array => |array| {
                     next = self.traversalEffects(array.child);
+                    next.formatting_unsafe = next.formatting_unsafe or next.formatting_writer;
+                    next.equality_unsafe = next.equality_unsafe or next.equality_writer;
+                },
+                .array_view => |child| {
+                    next = self.traversalEffects(child);
                     next.formatting_unsafe = next.formatting_unsafe or next.formatting_writer;
                     next.equality_unsafe = next.equality_unsafe or next.equality_writer;
                 },
@@ -243,11 +251,16 @@ fn flatElementHookSafe(self: *const CallEffects, body: Ir.Body, source: Ir.Value
     const s = @backingInt(source);
     if (s >= body.instructions.len) return false;
     const ty = self.ir.getType(body.instructions[s].ty) orelse return false;
-    if (ty != .array or self.containsArray(ty.array.child)) return false;
+    const child = switch (ty) {
+        .array => |array| array.child,
+        .array_view => |child| child,
+        else => return false,
+    };
+    if (self.containsArray(child)) return false;
     const hook: Ir.FunctionId = if (formatting)
-        (if (self.ir.getTypeFormatting(ty.array.child)) |entry| entry.formatter orelse return false else return false)
+        (if (self.ir.getTypeFormatting(child)) |entry| entry.formatter orelse return false else return false)
     else
-        (if (self.ir.getTypeEquality(ty.array.child)) |entry| entry.comparator orelse return false else return false);
+        (if (self.ir.getTypeEquality(child)) |entry| entry.comparator orelse return false else return false);
     return !self.hookWrites(hook) or self.arrays.functionReadSafeFor(body, source, hook);
 }
 
@@ -381,6 +394,11 @@ pub fn arrayReadLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: u
 /// Precise overrides require published bodies and known, nonempty source flow.
 pub fn arrayReadLoanSafeFor(self: *const CallEffects, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
     if (self.arrayReadLoanSafe(body, instruction)) return true;
+    if (instruction < body.instructions.len) {
+        const op = body.instructions[instruction].op;
+        if (op == .extremum) if (op.extremum.comparator) |hook|
+            return self.arrays.functionReadSafeFor(body, source, hook);
+    }
     return self.arrays.readSafeFor(&self.flow, body, instruction, source);
 }
 
@@ -428,6 +446,7 @@ fn findExternalOrigins(self: *const CallEffects, body: Ir.Body, external: []bool
                 // Nested projections are still unknown, including from literals.
                 .array_literal, .value_clone, .array_clone, .array_append, .array_slice, .string_to_bytes => {},
                 .array_readonly, .local_slot, .local_load => |src| aliasOrigin(external, dst, src, &changed),
+                .array_view_slice => |slice| aliasOrigin(external, dst, slice.base, &changed),
                 .array_set => |set| aliasOrigin(external, dst, set.array, &changed),
                 .local_store => |store| aliasOrigin(external, store.slot, store.value, &changed),
                 .branch => |branch| {
@@ -502,9 +521,9 @@ fn readInstructionSafe(self: *const CallEffects, body: Ir.Body, index: usize, ex
             .borrow => false,
         },
         .borrow_store => |store| store.path.len == 0 and borrowRebindSafe(body, store.borrow),
-        // Hooks may invoke arbitrary callbacks not represented by an explicit
-        // call operand. Reject rather than silently ignoring their effects.
-        else => !self.mayInvokeUserCode(body, index),
+        // Implicit hooks need the same transitive readonly proof as explicit
+        // calls; pure comparisons must not become writes merely by using a hook.
+        else => !self.mayInvokeUserCode(body, index) or self.arrayReadLoanSafe(body, index),
     };
 }
 
@@ -515,7 +534,7 @@ fn instructionSafe(self: *const CallEffects, body: Ir.Body, index: usize) bool {
         .call => self.arrayLoanSafe(body, index),
         .reference_parameter => |parameter| !self.typeEffects(parameter.ty).array,
         .reference_argument => |argument| !self.typeEffects(argument.ty).array,
-        .array_literal, .array_clone, .array_readonly, .array_slice, .array_contains, .array_set, .array_append, .array_extend, .array_clear, .string_to_bytes, .bytes_to_string => false,
+        .array_literal, .array_clone, .array_readonly, .array_slice, .array_view_slice, .array_contains, .array_set, .array_append, .array_extend, .array_clear, .string_to_bytes, .bytes_to_string => false,
         .binary => |binary| binary.enum_tag or (binary.op != .eq and binary.op != .ne) or
             !self.operandEffects(body, binary.lhs).equality,
         .to_string => |value| !self.operandEffects(body, value).formatting,
