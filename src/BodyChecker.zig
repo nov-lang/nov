@@ -7270,7 +7270,7 @@ test "field autoderef callable fields select before argument effects without rec
 
 test "field autoderef TypeOf agrees without emitting effects" {
     var module = try Module.init(std.testing.allocator, "field-autoderef-query.nov",
-        \\let R=struct{n:int,items:[]int,}
+        \\let R=struct{n:int,items:[]mut int,}
         \\let f:(p:&mut R)={let n:@TypeOf(p.n)=1
         \\let items:@TypeOf(p.items)=[2]
         \\let explicit:@TypeOf(p.*.n)=n
@@ -13226,7 +13226,7 @@ fn testExplicitLocalReferences(allocator: std.mem.Allocator) !void {
         \\let r=&record
         \\r.*.n=4
         \\@println(r.*.get())
-        \\let mut items:[]u8=[1]
+        \\let mut items:[]mut u8=[1]
         \\let array=&items
         \\array.*[0]=2
         \\loop item in array.* {@println(item)}
@@ -13461,6 +13461,7 @@ test "explicit local references reject implicit reads and lifetime escapes" {
 fn testReferenceParameters(allocator: std.mem.Allocator) !void {
     const source =
         \\let read:(p:&int)->int=p.*
+        \\let pair:(p:&int,q:&int)->int=p.*+q.*
         \\let set:(p:&mut int,v:int)={p.* =v}
         \\let forward:(p:&mut int)={let n=read(p)
         \\set(p,n)}
@@ -13483,10 +13484,10 @@ fn testReferenceParameters(allocator: std.mem.Allocator) !void {
         \\let closure=(q:&mut int){set(q,5)}
         \\closure(p)
         \\let f:(&int)->int=read
-        \\@println(f(p),query(p))
+        \\@println(f(p),query(p),pair(p,p))
         \\let result=snapshot(p,{p=&b
         \\0})
-        \\let mut values:[]int=[1,2]
+        \\let mut values:[]mut int=[1,2]
         \\set(&values[0],result)
         \\@println(values[0],&b |> read)
         \\}
@@ -13558,11 +13559,14 @@ fn testMutableMethodReceivers(allocator: std.mem.Allocator) !void {
         \\}
         \\let U=union{none,some:int,let set:(self:&mut U,n:int)={self.* =.some[n]}
         \\}
+        \\let Holder=struct{c:Counter,}
         \\let Callable=struct{call:(int)->int,}
         \\let identity:(n:int)->int=n
         \\let forward:(p:&mut Counter)={p.*.add(3)}
         \\let main:()={let mut c=Counter.[value=0]
         \\c.add(2)
+        \\let mut h=Holder.[c=Counter.[value=0]]
+        \\h.c.add(1)
         \\Counter.add(&c,4)
         \\forward(&c)
         \\let exact:u8=c.echo(@as(u8,7))
@@ -13613,7 +13617,7 @@ fn testMutableMethodReceivers(allocator: std.mem.Allocator) !void {
         }
     }
     // The type-only echo call must not emit an argument or call.
-    try std.testing.expectEqual(@as(usize, 10), arguments);
+    try std.testing.expectEqual(@as(usize, 11), arguments);
 }
 
 fn testAutomaticMethodDereference(allocator: std.mem.Allocator, explicit: bool) !void {
@@ -13848,7 +13852,7 @@ test "mutable method receivers reject unsafe places and argument effects under O
         .{ .source = prelude ++ "let f:()={let c=C.[value=0]\nlet q:@TypeOf(c.add(1))={}\n}", .tag = .immutable_assignment },
         .{ .source = prelude ++ "let f:()={let q:@TypeOf(C.[value=0].add(1))={}\n}", .tag = .unsupported_borrow },
         .{ .source = "let C=struct{value:int,let add:(self:&mut C,n:`T)={}\n}\nlet f:()={let c=C.[value=0]\nlet q:@TypeOf(c.add(1))={}\n}", .tag = .immutable_assignment },
-        .{ .source = prelude ++ "let Holder=struct{c:C,}\nlet f:()={let mut h=Holder.[c=C.[value=0]]\nh.c.add(1)}", .tag = .unsupported_borrow },
+        .{ .source = prelude ++ "let Holder=struct{c:C,}\nlet f:()={let h=Holder.[c=C.[value=0]]\nh.c.add(1)}", .tag = .immutable_assignment },
         .{ .source = prelude ++ "let mut c=C.[value=0]\nlet f:()={c.add(1)}", .tag = .unsupported_borrow },
         .{ .source = "let C=struct{value:int,let add:(self:&mut int)={}\n}\nlet f:()={let mut c=C.[value=0]\nc.add()}", .tag = .invalid_method_receiver },
     }) |case| {
@@ -13865,6 +13869,7 @@ fn testReferenceParameterError(allocator: std.mem.Allocator, source: []const u8,
     try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
     var analysis = try Lowering.lower(&module);
     defer analysis.deinit();
+    if (!module.hasErrors()) std.debug.print("reference parameter unexpectedly accepted: {s}\n", .{source});
     try std.testing.expect(module.hasErrors());
     try std.testing.expectEqual(tag, module.diagnostics.items[0].tag);
 }
@@ -13881,9 +13886,10 @@ test "reference parameters reject aliasing replacement qualifiers and escapes un
         .{ .source = "let f:(p:&int)={let xs=[p]\n}\n", .tag = .unsupported_borrow },
         .{ .source = "let set:(p:&mut int)={}\nlet f:(p:&int)={set(p)}", .tag = .expression_type_mismatch },
         .{ .source = "let set:(p:&mut int)={}\nlet f:()={let n:int=0\nset(&n)}", .tag = .expression_type_mismatch },
-        .{ .source = "let use:(p:&int,q:&int)={}\nlet f:()={let mut n:int=0\nlet p=&n\nuse(p,p)}", .tag = .borrow_conflict },
+        .{ .source = "let set:(p:&mut int)={}\nlet f:()={let mut ns:[]int=[0]\nset(&ns[0])}", .tag = .expression_type_mismatch },
+        .{ .source = "let use:(p:&mut int,q:&int)={p.* =q.*}\nlet f:()={let mut n:int=0\nlet p=&n\nuse(p,p)}", .tag = .borrow_conflict },
         .{ .source = "let use:(p:&int,n:int)={}\nlet f:()={let mut n:int=0\nlet p=&n\nuse(p,{n=2\n0})}", .tag = .borrow_conflict },
-        .{ .source = "let use:(p:&int,n:int)={}\nlet f:()={let mut ns:[]int=[0]\nuse(&ns[0],{ns=[2]\n0})}", .tag = .borrow_conflict },
+        .{ .source = "let use:(p:&int,n:int)={@println(p.*)}\nlet f:()={let ns:[]mut int=[0]\nuse(&ns[0],{ns[0]=2\n0})}", .tag = .borrow_conflict },
     }) |case| {
         try testReferenceParameterError(std.testing.allocator, case.source, case.tag);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceParameterError, .{ case.source, case.tag });

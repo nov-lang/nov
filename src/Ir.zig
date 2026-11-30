@@ -6859,7 +6859,7 @@ test "array_clear reference parameters require mutable array or struct field tar
     const span: Span = .{ .start = 0, .end = 0 };
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
     for ([_]bool{ false, true }) |mutable| {
         const reference = try ir.internType(.{ .reference = .{ .child = array, .mutable = mutable } });
         const signature = try ir.internType(.{ .function = .{ .params = &.{reference}, .result = unit } });
@@ -7425,7 +7425,7 @@ test "reference rebinding array element children snapshots and index reservation
     defer t.ir.deinit();
     const ins = ReferenceTests.ins;
     const id = ReferenceTests.id;
-    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer, .mutable = true } });
     var instructions = t.prefix() ++ [_]Instruction{
         ins(array, .{ .array_literal = &.{id(0)} }), // 8
         ins(array, .{ .local_slot = id(8) }),

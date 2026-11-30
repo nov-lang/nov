@@ -10685,7 +10685,7 @@ const reference_parameter_scalars =
     \\recurse(p,2)
     \\callback(add,p)
     \\@println(a,b,immutable(9))
-    \\let mut values:[]int=[20,30]
+    \\let mut values:[]mut int=[20,30]
     \\add(&values[-1],5)
     \\@println(values[0],values[1])
     \\}
@@ -10718,7 +10718,7 @@ const reference_parameter_managed =
     \\update(&record)
     \\let mut rows:[][]int=[[2]]
     \\arrays(&rows)
-    \\let mut strings:[]str=["c"+"!","d"+"!"]
+    \\let mut strings:[]mut str=["c"+"!","d"+"!"]
     \\text(&strings[-1])
     \\@println(strings[0],strings[1])
     \\let captured:int=7
@@ -10757,7 +10757,7 @@ test "reference parameters generated internal C pointer prototypes are not sourc
     for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(library, harness, 0, "", "", mode);
 }
 
-test "reference parameters generic nested forwarding and function value deep copies C11 O0 O3" {
+test "reference parameters generic nested forwarding and explicit snapshots C11 O0 O3" {
     const source =
         \\let read:(p:&`T)->`T=p.*
         \\let forward:(p:&`T)->`T=read(p)
@@ -10771,17 +10771,20 @@ test "reference parameters generic nested forwarding and function value deep cop
         \\let copy=fs
         \\apply(copy,&n)
         \\@println(forward(&n))
-        \\let rows:[][]int=[[3]]
-        \\let mut snapshot=forward(&rows)
+        \\let rows:[]mut []int=[[3]]
+        \\let snapshot:[]mut []int=@clone(forward(&rows))
         \\snapshot[0]=[9]
         \\@println(rows[0][0],snapshot[0][0])
+        \\let shared:[]mut []int=forward(&rows)
+        \\shared[0]=[7]
+        \\@println(rows[0][0],shared[0][0],snapshot[0][0])
         \\}
     ;
     const library = try emitReferenceRebinding(test_gpa, source);
     defer test_gpa.free(library);
     const program = try collectingTestProgram(library);
     defer test_gpa.free(program);
-    for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(program, "typedef int nonempty;", 0, "8\n3 9\n", "", mode);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(program, "typedef int nonempty;", 0, "8\n3 9\n7 7 9\n", "", mode);
 }
 
 test "reference parameters snapshot raw element pointer before later argument allocation and readonly wrap" {
@@ -10793,7 +10796,7 @@ test "reference parameters snapshot raw element pointer before later argument al
         \\let forward:(p:&mut str)->str=read(p)
         \\let fromValue:(s:str)->str=read(&s)
         \\let main:()={
-        \\let mut strings:[]str=["a"+"!","b"+"!"]
+        \\let mut strings:[]mut str=["a"+"!","b"+"!"]
         \\append(&strings[-1],effect())
         \\@println(forward(&strings[-1]),strings[0])
         \\@println(fromValue("c"+"!"))
@@ -10881,8 +10884,8 @@ test "reference rebinding CFG runtime flags zero one multiple loops and RHS old 
 
 const reference_rebinding_elements =
     \\let exercise:(flag:bool,index:int)={
-    \\let mut a:[]int=[1,2,3]
-    \\let mut b:[]int=[10,20,30]
+    \\let mut a:[]mut int=[1,2,3]
+    \\let mut b:[]mut int=[10,20,30]
     \\let mut p=&a[index]
     \\p.* +={p=&b[0]
     \\4}
@@ -10925,8 +10928,8 @@ const reference_rebinding_managed =
     \\let frozen=array.*
     \\array.* =[[5]]
     \\@println(array.*[0][0],frozen[0][0])
-    \\let mut strings:[]str=["c"+"!","d"+"!"]
-    \\let mut other_strings:[]str=["other"+"!"]
+    \\let mut strings:[]mut str=["c"+"!","d"+"!"]
+    \\let mut other_strings:[]mut str=["other"+"!"]
     \\let mut text=&strings[-1]
     \\text.* +={text=&other_strings[0]
     \\"e"+"!"}

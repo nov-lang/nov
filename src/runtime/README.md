@@ -163,8 +163,8 @@ readonly annotation). Rebinding works across `if`, `match`, short-circuit
 expressions, nested blocks and loops, including conditions, continuation and
 exhaustion paths. The static proof merges possible targets per CFG, with slot
 kills and NLL snapshot liveness. Conflicting owner reads, writes or storage
-invalidation are blocked if any possible live alias targets that owner; readonly
-loans remain exclusive. Conservative frontend owner sets may overreject
+invalidation are blocked if any possible live alias targets that owner. Readonly
+loans may overlap other reads; mutable loans require exclusive access. Conservative frontend owner sets may overreject
 target-sensitive iteration.
 
 Newly borrowed owner storage must be in the same or an outer lexical scope
@@ -225,9 +225,9 @@ snapshot's loan and stable owner roots throughout remaining argument evaluation
 and the entire call, including nested forwarding. Managed backing is retained by
 caller owner roots, not by tracing the interior argument pointer; reference
 parameters are not themselves managed roots. Callee mutation updates rooted owner
-storage under the existing root discipline. Multiple reference arguments must not
-possibly alias, even when readonly: `f(p, p)` / `f(&a, &a)` reject. Whole-array
-loans do not infer element disjointness. Unsafe owner changes in later arguments
+storage under the existing root discipline. Multiple readonly reference arguments
+may alias, including `f(p, p)` / `f(&a, &a)`; overlapping arguments reject if any
+requires mutable access. Whole-array loans do not infer element disjointness. Unsafe owner changes in later arguments
 reject. Whole-program alias/call-effect proof permits cloned/unrelated writers
 and rejects true source writes. Nested unknown hooks and unresolved effects remain
 conservative; acceptance of every safe call is not promised.

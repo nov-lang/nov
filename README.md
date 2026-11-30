@@ -2450,9 +2450,10 @@ the `add` call above updates the old target, not `b`. The caller keeps the
 captured target's loan and managed-owner roots live throughout the remaining
 argument evaluation and the call, including nested forwarding. Unsafe owner
 replacement, resizing or other conflicting access in later arguments rejects.
-Multiple reference arguments must not possibly alias, **even when readonly**:
-`f(p, p)` and `f(&a, &a)` reject. Array-element loans protect the whole array;
-different indices do not establish disjointness. Whole-program alias/call-effect
+Multiple readonly reference arguments may alias: `f(p, p)` and `f(&a, &a)`
+are allowed when both parameters are readonly. Any overlapping mutable argument
+rejects. Array-element loans protect the whole array; different indices do not
+establish disjointness. Whole-program alias/call-effect
 proof checks bodies after lowering; cloned/unrelated writers are allowed and true
 source writes reject. Nested unknown hooks and unresolved effects remain conservative;
 acceptance of every safe call is not promised.
@@ -2466,7 +2467,8 @@ expressions, nested blocks and loops, including loop conditions, continuation an
 exhaustion paths. At CFG joins the static proof merges possible targets; slot
 kills and non-lexical (NLL) snapshot liveness track which loans remain live.
 Conflicting owner reads, writes or storage invalidation are blocked if any
-possible live alias targets that owner. Readonly loans remain exclusive.
+possible live alias targets that owner. Readonly loans may overlap other reads;
+mutable loans require exclusive access.
 
 Every newly borrowed owner's storage must be in the same or an outer lexical
 scope relative to the reference binding. Assigning `pOuter = &inner` from an

@@ -3,7 +3,7 @@
 ; References are contextual call arguments, not ordinary copyable values.
 ; Parameter bindings are immutable; &mut T permits writes through p.*.
 ; Calls may weaken &mut T to &T, but function signatures remain invariant.
-; Even readonly simultaneous arguments require distinct possible owners.
+; Readonly arguments may share an owner; mutable arguments require exclusivity.
 ; No returning, storing, capturing, copying or reborrowing references.
 
 let add: (p: &mut int, amount: int) = { p.* += amount }
@@ -69,6 +69,18 @@ let mutation_readonly_and_direct_borrows: () = {
         add(item, 1)
     }
     @assert(total(&values) == 14)
+}
+
+@[test]
+let overlapping_readonly_arguments: () = {
+    let mut value: int = 3
+    let p = &value
+    @assert(sum(p, p) == 6)
+    @assert(sum(&value, &value) == 6)
+    let items: []mut int = [4, 7]
+    let alias = items
+    @assert(sum(&items[0], &alias[0]) == 8)
+    @assert(sum(&items[0], &alias[-1]) == 11)
 }
 
 @[test]

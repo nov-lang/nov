@@ -8015,7 +8015,7 @@ fn addReferenceParameterCliTests(b: *std.Build, exe: *std.Build.Step.Compile, te
             run.expectStdOutEqual(if (format or semantic) "" else if (std.mem.eql(u8, command, "run"))
                 "Swapped: 7 5 Sum: 12\nWords: [hello!, world]\n"
             else
-                "PASS mutation_readonly_and_direct_borrows\nPASS generic_swap_and_methods\nPASS callbacks_closures_forwarding_recursion_and_pipes\nPASS managed_arrays_records_and_strings\nPASS argument_order_snapshots_actual_target\n5 passed; 0 failed; 5 total\n");
+                "PASS mutation_readonly_and_direct_borrows\nPASS overlapping_readonly_arguments\nPASS generic_swap_and_methods\nPASS callbacks_closures_forwarding_recursion_and_pipes\nPASS managed_arrays_records_and_strings\nPASS argument_order_snapshots_actual_target\n6 passed; 0 failed; 6 total\n");
             run.expectStdErrEqual("");
             test_step.dependOn(&run.step);
         }

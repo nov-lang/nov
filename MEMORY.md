@@ -105,6 +105,14 @@ struct/union reference-callsite audit remain pending.
   mutation rejection and generated equality/extrema-hook safety. The full CLI
   suite passed with a fresh cache; focused effect/callable/traversal and GC/backend
   tests pass. Full unfiltered unit validation remains incomplete.
+- Reference fixtures now use writable array capabilities for element mutation and
+  explicit `@clone` for independent snapshots. Generated-C forwarding tests cover
+  both shared results and detached clones under forced GC at O0/O3. CLI coverage
+  includes overlapping readonly arguments through the same reference, direct
+  borrows and aliased array handles; mixed mutable/readonly overlap still rejects.
+  Focused reference-parameter (14), rebinding (11), explicit-reference (5) and
+  field-autoderef (5) tests pass, as does the full CLI suite. The broader automatic
+  method-dereference unit filter exceeded 120 seconds; no pass is claimed for it.
 
 ## Approved value semantics
 
