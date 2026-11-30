@@ -188,6 +188,18 @@ the pending store: it updates the old pointee. Explicit reads still yield child
 values with normal shallow semantics, including shared array handles; borrow creation
 itself does not clone/allocate its target.
 
+`borrow_start.path` projects ordinary struct fields after selecting a local owner
+or normalizing an array-element index. IR validates the entire path and its final
+reference child type; tagged payloads and non-record intermediate values reject.
+The backend indexes array storage with the outer element's stride before applying
+field offsets. Root ownership and NLL protection still cover the whole record or
+array object, not disjoint fields. Field pointers are never independent GC roots:
+the enclosing rooted stack value, captured cell or array backing retains managed
+children. Rebinding snapshots and reference parameters use the projected type.
+Indexed borrows carry `borrow_start.array_snapshot`, a rooted array load taken
+immediately before the reservation. Index-side effects cannot redirect the target;
+the reservation still names the lexical owner for scope and lifetime checking.
+
 Static NLL/CFG checks keep the captured target loan live through compound RHS
 evaluation and the final store. Rebinding to a different owner can work, but a
 new borrow of another element of the same array still conflicts with the live

@@ -2512,8 +2512,9 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
         .array_loan => |loan| value_used[@backingInt(loan.array)] = true,
         .loan_use => {},
         .borrow_reserve => |slot| value_used[@backingInt(slot)] = true,
-        .borrow_start => |start| if (start.index) |index| {
-            value_used[@backingInt(index)] = true;
+        .borrow_start => |start| {
+            if (start.index) |index| value_used[@backingInt(index)] = true;
+            if (start.array_snapshot) |snapshot| value_used[@backingInt(snapshot)] = true;
         },
         .string_decode, .string_next => |r| {
             value_used[@backingInt(r.array)] = true;
@@ -2828,7 +2829,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
         }
         if (instruction.op == .borrow_start) {
             const start = instruction.op.borrow_start;
-            const slot = body.instructions[@backingInt(start.reservation)].op.borrow_reserve;
+            const slot = start.array_snapshot orelse body.instructions[@backingInt(start.reservation)].op.borrow_reserve;
             if (start.index) |index| try w.print("    const uintptr_t b{d} = nov_array_index(v{d}, v{d});\n    (void)b{d};\n", .{ i, @backingInt(slot), @backingInt(index), i });
             continue;
         }
@@ -3506,12 +3507,126 @@ fn writeElementLayout(_: *const Ir, w: *std.Io.Writer, element: Ir.TypeId) Write
     try w.print("&nov_element_{d}", .{@backingInt(element)});
 }
 
+fn emitStructFieldBorrowTest(allocator: std.mem.Allocator) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const ins = struct {
+        fn make(ty: Ir.TypeId, op: Ir.Operation) Ir.Instruction {
+            return .{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = op };
+        }
+    }.make;
+    const id = struct {
+        fn make(i: u32) Ir.ValueId {
+            return @fromBackingInt(i);
+        }
+    }.make;
+    const unit = try ir.internType(.void);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const string = try ir.internType(.string);
+    const inner = try ir.internAnonymousRecord(&.{ .{ .name = "pad", .ty = integer, .span = span }, .{ .name = "text", .ty = string, .span = span } }, false);
+    const outer = try ir.internAnonymousRecord(&.{ .{ .name = "pad", .ty = integer, .span = span }, .{ .name = "inner", .ty = inner, .span = span } }, false);
+    const array = try ir.internType(.{ .array = .{ .child = outer, .mutable = true } });
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    for ([_]Ir.TypeId{ inner, outer, array }, 0..) |owner, kind| {
+        const path: []const u32 = if (kind == 0) &.{1} else &.{ 1, 1 };
+        const signature = try ir.internType(.{ .function = .{ .params = &.{ owner, owner, string }, .result = string } });
+        for ([_]bool{ false, true }) |mutable| {
+            var name: [32]u8 = undefined;
+            const function = try ir.addFunction(try std.fmt.bufPrint(&name, "field{d}{s}", .{ kind, if (mutable) "write" else "read" }), signature, span);
+            const reference = try ir.internType(.{ .reference = .{ .child = string, .mutable = mutable } });
+            var code = [_]Ir.Instruction{
+                ins(owner, .{ .parameter = 0 }),
+                ins(owner, .{ .parameter = 1 }),
+                ins(string, .{ .parameter = 2 }),
+                ins(owner, .{ .local_slot = id(0) }),
+                ins(owner, .{ .local_slot = id(1) }),
+                ins(integer, .{ .constant = zero }),
+                ins(unit, .{ .borrow_reserve = id(3) }),
+                ins(unit, .{ .borrow_start = .{ .reservation = id(6), .index = if (kind == 2) id(5) else null, .path = path, .mutable = mutable } }),
+                ins(unit, .{ .reference_slot = id(7) }),
+                ins(unit, .{ .reference_load = id(8) }),
+                ins(unit, .{ .borrow_reserve = id(4) }),
+                ins(unit, .{ .borrow_start = .{ .reservation = id(10), .index = if (kind == 2) id(5) else null, .path = path, .mutable = mutable } }),
+                ins(unit, .{ .reference_rebind = .{ .slot = id(8), .borrow = id(11) } }),
+                ins(unit, if (mutable) .{ .borrow_store = .{ .borrow = id(9), .path = &.{}, .value = id(2) } } else .{ .constant = empty }),
+                ins(unit, .{ .reference_load = id(8) }),
+                ins(unit, .{ .reference_argument = .{ .borrow = id(14), .ty = reference } }),
+                ins(string, .{ .borrow_read = id(9) }),
+            };
+            if (kind == 2 and mutable) {
+                // Incoming writable handles may alias. Finish the first element
+                // access before acquiring a mutable borrow of the second source.
+                code[9] = ins(unit, .{ .borrow_store = .{ .borrow = id(7), .path = &.{}, .value = id(2) } });
+                code[13] = ins(unit, .{ .constant = empty });
+                code[16] = ins(string, .{ .borrow_read = id(14) });
+            }
+            try ir.setFunctionBody(function, &code, id(16));
+        }
+        var name: [32]u8 = undefined;
+        const raw = try ir.addFunction(try std.fmt.bufPrint(&name, "rawfield{d}", .{kind}), signature, span);
+        try ir.setFunctionBody(raw, &.{
+            ins(owner, .{ .parameter = 0 }),
+            ins(owner, .{ .local_slot = id(0) }),
+            ins(integer, .{ .constant = zero }),
+            ins(unit, .{ .borrow_reserve = id(1) }),
+            ins(unit, .{ .borrow_start = .{ .reservation = id(3), .index = if (kind == 2) id(2) else null, .path = path, .mutable = false } }),
+            ins(string, .{ .borrow_read = id(4) }),
+        }, id(5));
+    }
+    const library = try emit(allocator, &ir, null);
+    defer allocator.free(library);
+    const driver = try std.fmt.allocPrint(allocator,
+        \\int main(void) {{
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array a={{0}},b={{0}};nov_string text={{0}},replacement={{0}};
+        \\ void **roots[]={{&a.object,&b.object,&text.owner,&replacement.owner}};
+        \\ nov_gc_roots frame={{0}};nov_gc_push(&nov_rt_heap,&frame,roots,4);
+        \\ const size_t offsets[]={{offsetof(nov_record_{d},f1)+offsetof(nov_record_{d},f1)+offsetof(nov_string,owner)}};
+        \\ const nov_gc_descriptor elements={{sizeof(nov_record_{d}),_Alignof(nov_record_{d}),1,offsets}};
+        \\ const nov_gc_descriptor bytes={{3,1,0,NULL}};
+        \\ a=nov_array_new(2,2,&elements);b=nov_array_new(2,2,&elements);
+        \\ text.owner=nov_gc_alloc(&nov_rt_heap,&bytes);text.data=text.owner;text.len=3;memcpy(text.owner,"old",3);
+        \\ replacement.owner=nov_gc_alloc(&nov_rt_heap,&bytes);replacement.data=replacement.owner;replacement.len=3;memcpy(replacement.owner,"new",3);
+        \\ nov_record_{d} x={{17,text}};nov_record_{d} y={{29,x}};
+        \\ ((nov_record_{d} *)nov_array_data(a))[1]=y;((nov_record_{d} *)nov_array_data(b))[1]=y;
+        \\ size_t before=field_allocations;field_blocked=1;
+        \\ if(nov_rawfield0(x,x,text).owner!=text.owner || nov_rawfield1(y,y,text).owner!=text.owner || nov_rawfield2(a,b,text).owner!=text.owner)return 1;
+        \\ if(nov_field0read(x,x,replacement).owner!=text.owner || nov_field1read(y,y,replacement).owner!=text.owner || nov_field2read(a,b,replacement).owner!=text.owner)return 2;
+        \\ if(nov_field0write(x,x,replacement).owner!=replacement.owner || nov_field1write(y,y,replacement).owner!=replacement.owner || nov_field2write(a,b,replacement).owner!=text.owner)return 3;
+        \\ if(field_allocations!=before)return 4;
+        \\ if(((nov_record_{d} *)nov_array_data(a))[1].f1.f1.owner!=replacement.owner || ((nov_record_{d} *)nov_array_data(b))[1].f1.f1.owner!=text.owner)return 5;
+        \\ text=(nov_string){{0}};replacement=(nov_string){{0}};nov_gc_collect(&nov_rt_heap);
+        \\ if(((nov_record_{d} *)nov_array_data(a))[1].f1.f1.data[0]!='n' || ((nov_record_{d} *)nov_array_data(b))[1].f1.f1.data[0]!='o')return 6;
+        \\ a=(nov_array){{0}};b=(nov_array){{0}};nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects)return 7;
+        \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_shutdown(&nov_rt_heap);return 0;
+        \\}}
+    , .{ @backingInt(outer), @backingInt(inner), @backingInt(outer), @backingInt(outer), @backingInt(inner), @backingInt(outer), @backingInt(outer), @backingInt(outer), @backingInt(outer), @backingInt(outer), @backingInt(outer), @backingInt(outer) });
+    defer allocator.free(driver);
+    return std.mem.concat(allocator, u8, &.{
+        "#include <stdlib.h>\nstatic size_t field_allocations;static int field_blocked;\nstatic void *field_malloc(size_t n){++field_allocations;return field_blocked?NULL:malloc(n);}\n#define NOV_GC_MALLOC field_malloc\n#define NOV_GC_FREE free\n",
+        library,
+        driver,
+    });
+}
+
+fn testStructFieldBorrowEmission(allocator: std.mem.Allocator) !void {
+    const c = try emitStructFieldBorrowTest(allocator);
+    defer allocator.free(c);
+}
+
+test "ordinary struct field borrows source free local nested array rebind stores GC O0 O3 OOM" {
+    const c = try emitStructFieldBorrowTest(test_gpa);
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
+    try TestAllocations.checkAllAllocationFailures(test_gpa, testStructFieldBorrowEmission, .{});
+}
+
 // Only raw starts have a single static owner. A loaded capability instead
 // snapshots the slot's pointer, including across an RHS that rebinds the slot.
 fn rawBorrowChild(ir: *const Ir, body: Ir.Body, borrow: Ir.ValueId) Ir.TypeId {
-    const slot = Ir.borrowOwner(body, borrow);
-    const owner = body.instructions[@backingInt(slot)].ty;
-    return if (body.instructions[@backingInt(borrow)].op.borrow_start.index == null) owner else ir.getType(owner).?.array.child;
+    return ir.borrowElement(body, borrow, @backingInt(borrow) + 1) catch unreachable;
 }
 
 fn writeBorrowAddress(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, borrow: Ir.ValueId) WriteError!void {
@@ -3537,9 +3652,13 @@ fn writeBorrowRead(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, borrow: Ir.V
         try w.print("v{d}", .{@backingInt(slot)});
     } else {
         try w.writeAll("((");
-        try writeType(ir, w, rawBorrowChild(ir, body, borrow));
-        try w.print(" *)nov_array_data(v{d}))[b{d}]", .{ @backingInt(slot), @backingInt(borrow) });
+        // Index storage using the outer element's stride, not the projected child.
+        const owner = body.instructions[@backingInt(slot)].ty;
+        try writeType(ir, w, ir.getType(owner).?.array.child);
+        const target = body.instructions[@backingInt(borrow)].op.borrow_start.array_snapshot orelse slot;
+        try w.print(" *)nov_array_data(v{d}))[b{d}]", .{ @backingInt(target), @backingInt(borrow) });
     }
+    for (body.instructions[@backingInt(borrow)].op.borrow_start.path) |field| try w.print(".f{d}", .{field});
 }
 
 // This is a backend proof, not a consuming convention imposed on arbitrary IR.

@@ -1262,7 +1262,8 @@ The delivered subset is deliberately bounded:
   temporary values and general pointer-based targets remain unsupported or
   diagnose immutable assignment. Bounded local element borrows support field updates
   as described under arrays. Reference-receiver methods use the bounded borrowing
-  rules below; this does not permit borrowing individual nested fields.
+  rules below, including ordinary struct field paths rooted in local storage.
+  These borrows protect the whole owner rather than splitting it into field loans.
   See [tests/struct-mutation.nov](tests/struct-mutation.nov) and
   [tests/nested-structs.nov](tests/nested-structs.nov). Nested record copies
   have independent inline value storage but share array handles at every level;
@@ -1405,9 +1406,12 @@ are selected before RHS/argument effects. `@TypeOf` checks these accesses withou
 executing them. This does not extend autodereferencing to bare reference operands
 of indexing, iteration, `@len` or `@clear`; use `p.*` for those.
 `&mut SelfType` requires mutable storage; `&SelfType` also permits immutable local
-owners. Nested field receivers such as `outer.counter.add(2)`, globals,
-temporaries and mutation through readonly references remain rejected. This does
-not introduce field-specific loans, general reborrowing or escaping references.
+owners. Nested field receivers such as `outer.counter.add(2)` and
+`items[index].counter.add(2)` borrow the selected field without copying the
+aggregate. Root binding mutability or array capability controls writability.
+Globals, temporaries and reborrows through references remain unsupported. The
+whole root stays borrowed: unrelated sibling stores may also conflict. This does
+not introduce field splitting, general reborrowing or escaping references.
 Static `Counter.add(&c, 2)` and forwarding compatible references remain supported.
 
 The receiver target is selected once **before** explicit arguments, left to right.
@@ -1456,7 +1460,9 @@ Nested selectors such as `value.0.1`, callable fields such as `value.0(args)`,
 and explicit reference access `reference.*.0` use existing field/call rules.
 Writes require a mutable owner and exactly matching field type; nested paths and
 array-valued fields retain the current mutation, copy and borrowing contracts.
-This adds no field borrowing (`&value.0`), implicit dereference or destructuring.
+Ordinary field borrowing includes positional selectors (`&value.0`), using the
+same whole-owner lifetime and permission rules as named fields. This adds no
+new implicit dereference or destructuring.
 `@TypeOf(value.0)` is unevaluated and reports that field's exact type. See
 [tests/positional-fields.nov](tests/positional-fields.nov).
 
@@ -2402,8 +2408,9 @@ or `&mut u8`; `@TypeOf(p.*)` reports the pointee type without dereferencing it
 
 Functions, callbacks, closures, inferred generic functions and methods may accept
 `&T` / `&mut T` parameters; function pipes support reference arguments too. Pass an
-existing reference as `f(p)`, or borrow directly with `f(&local)` or
-`f(&array[index])`. No explicit dereference is needed to pass the reference;
+existing reference as `f(p)`, or borrow directly with `f(&local)`,
+`f(&array[index])`, `f(&local.inner.field)` or `f(&array[index].field)`.
+No explicit dereference is needed to pass the reference;
 `f(p.*)` instead passes a child value under the ordinary copy rules.
 
 ```nov
@@ -2525,10 +2532,13 @@ changed.*.score += 1
   call-scoped forwarding do not enable reference escape. Ordinary
   copied pointee values may be returned, passed or stored. Void has no borrowable
   storage. Nonlocal sources, reborrows, temporary owners and general pointer APIs
-  remain unsupported. Array-valued struct fields
-  add no new borrowing forms: `&record.field`, `&record.field[index]` and indexed
-  array-field updates through a whole-record/record-element loan remain unsupported.
-  Those existing loans still support array-field replacement/append and ordinary
+  remain unsupported. Ordinary struct field paths may be borrowed as
+  `&record.field`, `&record.inner.field` or `&array[index].field`, including
+  positional fields and fields whose value is an array handle. The whole owner
+  remains protected; no disjoint-field proof is inferred. Union payload paths,
+  indexing through a struct field (`&record.field[index]`), and indexed array-field
+  updates through a whole-record/record-element loan remain unsupported.
+  Existing loans still support array-field replacement/append and ordinary
   shallow value reads. Nested-array elements can use existing scoped element
   loans for replacement/append and supported indexed updates. Stable owner slots
   preserve scoped nested-array replacement; this adds no chained borrow syntax,

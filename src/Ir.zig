@@ -67,8 +67,9 @@ pub const Operation = union(enum) {
     reference_argument: struct { borrow: ValueId, ty: TypeId },
     // Capabilities are unit-typed, never ordinary runtime values.
     borrow_reserve: ValueId,
-    // Null index denotes the whole owner; a nonnull index selects an array element.
-    borrow_start: struct { reservation: ValueId, index: ?ValueId, mutable: bool = true, iteration: ?ValueId = null },
+    // Select the owner or an array element, then project ordinary record fields.
+    // The reservation still protects the entire owner; paths do not split loans.
+    borrow_start: struct { reservation: ValueId, index: ?ValueId, array_snapshot: ?ValueId = null, path: []const u32 = &.{}, mutable: bool = true, iteration: ?ValueId = null },
     /// Logical traversal permission; neither operation has a runtime value.
     array_loan: struct { array: ValueId, mutable: bool },
     loan_use: ValueId,
@@ -643,6 +644,7 @@ pub fn publishFunctionBody(self: *Ir, id: FunctionId, instructions: []const Inst
             .assertion => |*assertion| assertion.location = try self.allocator.dupe(u8, assertion.location),
             .array_literal, .record_init => |*elements| elements.* = try self.allocator.dupe(ValueId, elements.*),
             .field_store => |*store| store.path = try self.allocator.dupe(u32, store.path),
+            .borrow_start => |*start| start.path = try self.allocator.dupe(u32, start.path),
             .borrow_store => |*store| store.path = try self.allocator.dupe(u32, store.path),
             .array_clear => |*clear| clear.path = try self.allocator.dupe(u32, clear.path),
             else => {},
@@ -661,6 +663,7 @@ fn freeOperands(self: *Ir, op: Operation) void {
         .assertion => |assertion| self.allocator.free(assertion.location),
         .array_literal, .record_init => |elements| self.allocator.free(elements),
         .field_store => |store| self.allocator.free(store.path),
+        .borrow_start => |start| self.allocator.free(start.path),
         .borrow_store => |store| self.allocator.free(store.path),
         .array_clear => |clear| self.allocator.free(clear.path),
         else => {},
@@ -1157,11 +1160,19 @@ fn borrowRoot(self: *const Ir, body: Body, borrow: ValueId, before: usize) Verif
             const owner = self.getType(try slotType(body, reservation.borrow_reserve, @backingInt(start.reservation))) orelse return error.InvalidTypeId;
             if (owner == .void or owner == .reference) return error.InvalidOperation;
             if (start.index) |index| {
-                if (owner != .array) return error.InvalidOperation;
+                if (owner != .array or (start.mutable and !owner.array.mutable)) return error.InvalidOperation;
                 _ = self.getType(owner.array.child) orelse return error.InvalidTypeId;
                 const index_ty = self.getType(try operandType(body, index, @backingInt(raw))) orelse return error.InvalidTypeId;
                 if (!isNativeInteger(index_ty, .signed)) return error.OperandTypeMismatch;
             }
+            if (start.array_snapshot) |snapshot| {
+                if (start.index == null or try operandType(body, snapshot, @backingInt(start.reservation)) != body.instructions[@backingInt(reservation.borrow_reserve)].ty) return error.InvalidOperation;
+                // Capture exactly the reserved handle, immediately before its
+                // reservation. Keep the original owner for lexical lifetimes.
+                const captured = body.instructions[@backingInt(snapshot)].op;
+                if (@backingInt(snapshot) + 1 != @backingInt(start.reservation) or captured != .local_load or captured.local_load != reservation.borrow_reserve) return error.InvalidOperation;
+            }
+            _ = try self.borrowProjectedChild(body, raw);
         },
         else => return error.InvalidOperation,
     }
@@ -1218,8 +1229,22 @@ pub fn borrowElement(self: *const Ir, body: Body, borrow: ValueId, before: usize
     const raw = try self.borrowRoot(body, borrow, before);
     const op = body.instructions[@backingInt(raw)].op;
     if (op == .reference_parameter) return self.getType(op.reference_parameter.ty).?.reference.child;
+    return self.borrowProjectedChild(body, raw);
+}
+
+// Called only after validating the raw start's reservation and optional index.
+fn borrowProjectedChild(self: *const Ir, body: Body, raw: ValueId) VerifyError!TypeId {
+    const start = body.instructions[@backingInt(raw)].op.borrow_start;
+    if (start.path.len > max_record_depth) return error.InvalidOperation;
     const owner_ty = body.instructions[@backingInt(borrowOwner(body, raw))].ty;
-    return if (op.borrow_start.index == null) owner_ty else self.getType(owner_ty).?.array.child;
+    var child = if (start.index == null) owner_ty else self.getType(owner_ty).?.array.child;
+    for (start.path) |index| {
+        const record = self.getType(child) orelse return error.InvalidTypeId;
+        if (record != .record or record.record.tagged or index >= record.record.fields.len) return error.InvalidOperation;
+        child = record.record.fields[index].ty;
+    }
+    _ = self.getType(child) orelse return error.InvalidTypeId;
+    return child;
 }
 
 /// Permission of a raw loan, external reference, or reference-slot snapshot.
@@ -1388,7 +1413,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     if (owner != .array or (start.mutable and !owner.array.mutable)) return error.InvalidOperation;
                     if (!isNativeInteger(self.getType(try operandType(body, index, i)).?, .signed)) return error.OperandTypeMismatch;
                 }
-                _ = try iterationLoan(body, @fromBackingInt(@intCast(i)), i + 1);
+                _ = try self.borrowRoot(body, @fromBackingInt(@intCast(i)), i + 1);
                 // One normalized index per reservation; capabilities cannot be forked.
                 for (body.instructions[0..i]) |previous| {
                     if (previous.op == .borrow_start and previous.op.borrow_start.reservation == start.reservation) return error.InvalidOperation;
@@ -6845,6 +6870,139 @@ test "array_clear reference parameters require mutable array or struct field tar
         };
         if (mutable) try ir.setFunctionBody(function, &instructions, id(1)) else try std.testing.expectError(error.InvalidOperation, ir.setFunctionBody(function, &instructions, id(1)));
     }
+}
+
+fn testArrayBorrowSnapshot(allocator: std.mem.Allocator) !void {
+    var t = try ReferenceTests.init(allocator);
+    defer t.ir.deinit();
+    const ins = ReferenceTests.ins;
+    const id = ReferenceTests.id;
+    try t.ir.setFunctionBody(t.function, &.{ins(t.unit, .{ .constant = t.empty })}, id(0));
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer, .mutable = true } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ array, array }, .result = t.integer } });
+    const function = try t.ir.addFunction("snapshot", signature, .{ .start = 0, .end = 0 });
+    const code = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(array, .{ .parameter = 1 }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(array, .{ .local_slot = id(1) }),
+        ins(t.integer, .{ .constant = t.zero }),
+        ins(array, .{ .local_load = id(2) }),
+        ins(t.unit, .{ .borrow_reserve = id(2) }),
+        ins(t.unit, .{ .borrow_start = .{ .reservation = id(6), .index = id(4), .array_snapshot = id(5) } }),
+        ins(t.integer, .{ .borrow_read = id(7) }),
+    };
+    try t.ir.setFunctionBody(function, &code, id(8));
+    try t.ir.verify();
+    var invalid = code;
+    invalid[5].op.local_load = id(3);
+    try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = id(8) }));
+    invalid = code;
+    invalid[5].op = .{ .array_clone = id(0) };
+    try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = id(8) }));
+    invalid = code;
+    invalid[7].op.borrow_start.index = null;
+    try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = id(8) }));
+    invalid = code;
+    invalid[7].op.borrow_start.array_snapshot = id(0);
+    try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = id(8) }));
+    invalid[7].op.borrow_start.array_snapshot = id(8);
+    try std.testing.expectError(error.InvalidValueId, t.ir.verifyBodyStructure(function, .{ .instructions = &invalid, .result = id(8) }));
+}
+
+test "array borrow snapshots validate exact reserved owner visibility and OOM" {
+    try testArrayBorrowSnapshot(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayBorrowSnapshot, .{});
+}
+
+fn testStructFieldBorrows(allocator: std.mem.Allocator) !void {
+    var t = try ReferenceTests.init(allocator);
+    defer t.ir.deinit();
+    const ins = ReferenceTests.ins;
+    const id = ReferenceTests.id;
+    try t.ir.setFunctionBody(t.function, &.{ins(t.unit, .{ .constant = t.empty })}, id(0));
+    const span: Span = .{ .start = 0, .end = 0 };
+    const inner = try t.ir.internAnonymousRecord(&.{.{ .name = "n", .ty = t.integer, .span = span }}, false);
+    const outer = try t.ir.internAnonymousRecord(&.{.{ .name = "inner", .ty = inner, .span = span }}, false);
+    const array = try t.ir.internType(.{ .array = .{ .child = outer, .mutable = true } });
+    const readonly_array = try t.ir.internType(.{ .array = .{ .child = outer } });
+    const tagged = try t.ir.internType(.{ .record = .{ .identity = 0, .fields = &.{}, .tagged = true } });
+    try t.ir.setRecordFields(tagged, &.{.{ .name = "some", .ty = inner, .span = span }});
+    for ([_]TypeId{ inner, outer, array, readonly_array, tagged }, 0..) |owner, kind| {
+        const signature = try t.ir.internType(.{ .function = .{ .params = &.{ owner, owner }, .result = t.unit } });
+        var name: [32]u8 = undefined;
+        const function = try t.ir.addFunction(try std.fmt.bufPrint(&name, "field{d}", .{kind}), signature, span);
+        var path = [_]u32{ 0, 0 };
+        const selected = path[0..if (kind == 0) @as(usize, 1) else 2];
+        var code = [_]Instruction{
+            ins(owner, .{ .parameter = 0 }),
+            ins(owner, .{ .parameter = 1 }),
+            ins(owner, .{ .local_slot = id(0) }),
+            ins(owner, .{ .local_slot = id(1) }),
+            ins(t.integer, .{ .constant = t.zero }),
+            ins(t.unit, .{ .borrow_reserve = id(2) }),
+            ins(t.unit, .{ .borrow_start = .{ .reservation = id(5), .index = if (kind == 2 or kind == 3) id(4) else null, .path = selected } }),
+            ins(t.unit, .{ .reference_slot = id(6) }),
+            ins(t.unit, .{ .reference_load = id(7) }),
+            ins(t.unit, .{ .borrow_reserve = id(3) }),
+            ins(t.unit, .{ .borrow_start = .{ .reservation = id(9), .index = if (kind == 2 or kind == 3) id(4) else null, .path = selected } }),
+            ins(t.unit, .{ .reference_rebind = .{ .slot = id(7), .borrow = id(10) } }),
+            ins(t.unit, .{ .borrow_store = .{ .borrow = id(8), .value = id(4), .path = &.{} } }),
+            ins(t.unit, .{ .reference_load = id(7) }),
+            ins(t.integer, .{ .borrow_read = id(13) }),
+            ins(t.unit, .{ .constant = t.empty }),
+        };
+        const body: Body = .{ .instructions = &code, .result = id(15) };
+        if (kind == 4) {
+            try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, body));
+            continue;
+        }
+        for ([_]bool{ false, true }) |mutable| {
+            code[6].op.borrow_start.mutable = mutable;
+            code[10].op.borrow_start.mutable = mutable;
+            if (mutable and kind == 3) {
+                try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, body));
+                continue;
+            }
+            try std.testing.expectEqual(t.integer, try t.ir.borrowElement(body, id(8), 15));
+            try std.testing.expectEqual(id(2), borrowOwner(body, id(6)));
+            try std.testing.expectEqual(mutable, try t.ir.borrowMutable(body, id(13), 15));
+            if (!mutable) try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, body));
+            const saved = code[12];
+            if (!mutable) code[12] = ins(t.unit, .{ .constant = t.empty });
+            try t.ir.verifyBodyStructure(function, body);
+            const reference = try t.ir.internType(.{ .reference = .{ .child = t.integer, .mutable = mutable } });
+            code[12] = ins(t.unit, .{ .reference_argument = .{ .borrow = id(8), .ty = reference } });
+            try t.ir.verifyBodyStructure(function, body);
+            const wrong = try t.ir.internType(.{ .reference = .{ .child = inner, .mutable = mutable } });
+            code[12].op.reference_argument.ty = wrong;
+            try std.testing.expectError(error.OperandTypeMismatch, t.ir.verifyBodyStructure(function, body));
+            code[12] = saved;
+        }
+        code[6].op.borrow_start.mutable = false;
+        code[10].op.borrow_start.mutable = false;
+        code[12] = ins(t.unit, .{ .constant = t.empty });
+        for ([_][]const u32{ &.{99}, &.{ 0, 0, 0 }, &@as([max_record_depth + 1]u32, @splat(0)) }) |bad| {
+            code[6].op.borrow_start.path = bad;
+            try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, body));
+            try std.testing.expectError(error.InvalidOperation, t.ir.borrowElement(body, id(6), 7));
+        }
+        code[6].op.borrow_start.path = selected;
+        // The second start has a different projected child, despite the same root type.
+        code[10].op.borrow_start.path = &.{};
+        try std.testing.expectError(error.OperandTypeMismatch, t.ir.verifyBodyStructure(function, body));
+        code[10].op.borrow_start.path = selected;
+        try t.ir.publishFunctionBody(function, &code, body.result);
+        const published = t.ir.getFunction(function).?.body.?;
+        try std.testing.expect(published.instructions[6].op.borrow_start.path.ptr != selected.ptr);
+        path[0] = 99;
+        try t.ir.verify();
+    }
+}
+
+test "ordinary struct field borrows source free projected typing paths publication and OOM" {
+    try testStructFieldBorrows(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testStructFieldBorrows, .{});
 }
 
 const ReferenceTests = struct {

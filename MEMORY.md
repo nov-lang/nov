@@ -284,6 +284,29 @@ mutable-view construction still require a design decision before implementation.
 Keep structs and unions passed by value by default, but encourage explicit
 references when copying their inline representation would be inefficient.
 
+Audit checkpoint:
+- `Parcel.status` in `examples/types.nov` reads the larger parcel through
+  `&Parcel`; mutation already uses `&mut Parcel`.
+- `Processor.apply` in `tests/storable-fields.nov` now takes `&Processor`, and
+  inspection of `Result(Processor, str)` uses an explicit readonly union reference.
+  Echo/value-copy tests remain intentional. A captured shared owner is explicitly
+  snapshotted before a callback-bearing readonly call where the current checker
+  cannot prove hidden cell access safe.
+- The current stdlib primarily passes scalars, string descriptors and array
+  handles, which should stay by value. Generic value/ownership helpers and
+  Result/Option methods retain their existing contracts, including calls on
+  temporary results. Migrating readonly generic receivers must not break those
+  calls; borrowed-temporary receivers remain unsupported.
+- Ordinary struct field borrowing now supports local/nested fields and fields of
+  local array elements, including reference receivers and effect-free method type
+  queries. Field capabilities retain whole-owner loans rather than field splitting.
+  Tagged payloads, reborrows, temporaries, globals and escaping references remain
+  unsupported. `tests/field-borrows.nov` and `test-cli-field-borrows` cover these
+  boundaries, along with source-free path typing, C layout/GC and OOM tests.
+- Indexed borrows retain the evaluated array handle before index evaluation, so
+  rebinding the source inside the index cannot redirect the target. The rooted
+  SSA snapshot retains storage; the original owner still sets lexical lifetime.
+
 **Audit and update `lib/`, `examples/`, and `tests/` to pass large structs and
 unions explicitly by reference**: use `&T` for readonly access and `&mut T` for
 mutation. Update declarations, methods, callbacks, and their call sites together.

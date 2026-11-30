@@ -1159,6 +1159,7 @@ const Context = struct {
             }
             if (tag != .ref_of) continue;
             var owner = data.rhs;
+            while (ast.nodes.items(.tag)[owner] == .field_access) owner = ast.nodes.items(.data)[owner].lhs;
             if (ast.nodes.items(.tag)[owner] == .array_access) owner = ast.nodes.items(.data)[owner].lhs;
             if (ast.nodes.items(.tag)[owner] == .identifier and std.mem.eql(u8, name, ast.tokenSlice(ast.nodes.items(.main_token)[owner]))) return true;
         }
@@ -1546,14 +1547,22 @@ const Context = struct {
     fn probeReference(self: *Context, node: Ast.Node.Index, depth: usize) Error!?Known {
         const ast = &self.module.source.ast;
         const operand = ast.nodes.items(.data)[node].rhs;
-        const root = if (ast.nodes.items(.tag)[operand] == .array_access) ast.nodes.items(.data)[operand].lhs else operand;
+        var place = operand;
+        var remaining: usize = Ir.max_record_depth;
+        while (ast.nodes.items(.tag)[place] == .field_access) {
+            if (remaining == 0) return null;
+            remaining -= 1;
+            place = ast.nodes.items(.data)[place].lhs;
+        }
+        const indexed = ast.nodes.items(.tag)[place] == .array_access;
+        const root = if (indexed) ast.nodes.items(.data)[place].lhs else place;
         if (ast.nodes.items(.tag)[root] != .identifier) return null;
         const owner = self.lookupBinding(ast.tokenSlice(ast.firstToken(root))) orelse return null;
         if (owner.borrowed or owner.template != null) return null;
         const child = (try self.probe(operand, depth + 1)) orelse return null;
         if (!Ir.isArrayElement(self.ir.getType(child.ty).?)) return null;
         const owner_type = self.ir.getType(owner.known.ty).?;
-        const mutable = if (ast.nodes.items(.tag)[operand] == .array_access and owner_type == .array) owner_type.array.mutable else owner.mutable;
+        const mutable = if (indexed and owner_type == .array) owner_type.array.mutable else owner.mutable;
         return .{ .ty = try self.ir.internType(.{ .reference = .{ .child = child.ty, .mutable = mutable } }) };
     }
 
@@ -1637,17 +1646,29 @@ const Context = struct {
     fn createBorrowPlace(self: *Context, operand: Ast.Node.Index, init_node: Ast.Node.Index, annotation: ?Ir.TypeId, mutable: bool, name: ?[]const u8, name_span: Module.Span, depth: usize) Error!?Binding {
         const ast = &self.module.source.ast;
         const decl = .{ .init_node = init_node, .is_mutable = mutable };
-        const scalar = ast.nodes.items(.tag)[operand] == .identifier;
-        if (!scalar and ast.nodes.items(.tag)[operand] != .array_access) {
+        var path_nodes: [Ir.max_record_depth]Ast.Node.Index = undefined;
+        var path_len: usize = 0;
+        var place = operand;
+        while (ast.nodes.items(.tag)[place] == .field_access) {
+            if (path_len == path_nodes.len) {
+                _ = try self.fail(.record_layout_limit, operand, null);
+                return null;
+            }
+            path_nodes[path_len] = place;
+            path_len += 1;
+            place = ast.nodes.items(.data)[place].lhs;
+        }
+        const scalar = ast.nodes.items(.tag)[place] == .identifier;
+        if (!scalar and ast.nodes.items(.tag)[place] != .array_access) {
             _ = try self.fail(.unsupported_borrow, decl.init_node, null);
             return null;
         }
-        if (!scalar and ast.hasTrailingComma(operand)) {
-            _ = try self.fail(.unsupported_body_expression, operand, null);
+        if (!scalar and ast.hasTrailingComma(place)) {
+            _ = try self.fail(.unsupported_body_expression, place, null);
             return null;
         }
-        const access = ast.nodes.items(.data)[operand];
-        const owner_node = if (scalar) operand else access.lhs;
+        const access = ast.nodes.items(.data)[place];
+        const owner_node = if (scalar) place else access.lhs;
         if (ast.nodes.items(.tag)[owner_node] != .identifier) {
             _ = try self.fail(.unsupported_borrow, operand, null);
             return null;
@@ -1674,7 +1695,22 @@ const Context = struct {
             _ = try self.fail(.unsupported_borrow, operand, owner.name_span);
             return null;
         }
-        const child = if (scalar) owner.known.ty else owner_type.array.child;
+        var child = if (scalar) owner.known.ty else owner_type.array.child;
+        var path: [Ir.max_record_depth]u32 = undefined;
+        for (0..path_len) |p| {
+            const field_node = path_nodes[path_len - p - 1];
+            const record = self.ir.getType(child).?;
+            if (record != .record or record.record.tagged) {
+                _ = try self.fail(.unsupported_borrow, field_node, owner.name_span);
+                return null;
+            }
+            const field = self.fieldIndex(child, ast.tokenSlice(ast.nodes.items(.data)[field_node].rhs)) orelse {
+                _ = try self.fail(.unknown_field, field_node, null);
+                return null;
+            };
+            path[p] = field;
+            child = record.record.fields[field].ty;
+        }
         const writable = if (scalar) owner.mutable else owner_type.array.mutable;
         var reference = try self.ir.internType(.{ .reference = .{ .child = child, .mutable = writable } });
         if (annotation) |type_id| {
@@ -1686,12 +1722,16 @@ const Context = struct {
             reference = type_id;
         }
         const unit = try self.ir.internType(.void);
+        var array_snapshot: ?Ir.ValueId = null;
         const reservation = if (self.emitter) |emitter| blk: {
             const slot = owner.slot orelse try emitter.append(owner.known.ty, owner.name_span, .{ .local_slot = owner.value orelse try emitter.value(owner.initializer.?) });
+            // Retain the evaluated array object, but keep its original owner's
+            // scope when a reference is rebound from a branch or loop.
+            if (!scalar) array_snapshot = try emitter.append(owner.known.ty, self.irSpan(operand), .{ .local_load = slot });
             break :blk try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_reserve = slot });
         } else null;
         if (scalar) {
-            const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = null, .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
+            const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = null, .path = try emitter.allocator.dupe(u32, path[0..path_len]), .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
             return .{ .known = .{ .ty = reference }, .name_span = name_span, .mutable = decl.is_mutable, .borrowed = true, .borrow = borrow, .loan_owner = .{ .owner = owner.name_span, .origin = self.irSpan(decl.init_node) } };
         }
         const index_ty = try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } });
@@ -1704,7 +1744,7 @@ const Context = struct {
         defer self.reservation = parent_reservation;
         if (try self.expression(access.rhs, .{ .ty = index_ty }, depth + 1) == null) return null;
         if (self.terminated) return null;
-        const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = try emitter.value(access.rhs), .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
+        const borrow = if (self.emitter) |emitter| try emitter.append(unit, self.irSpan(decl.init_node), .{ .borrow_start = .{ .reservation = reservation.?, .index = try emitter.value(access.rhs), .array_snapshot = array_snapshot, .path = try emitter.allocator.dupe(u32, path[0..path_len]), .mutable = self.ir.getType(reference).?.reference.mutable } }) else null;
         return .{ .known = .{ .ty = reference }, .name_span = name_span, .mutable = decl.is_mutable, .borrowed = true, .borrow = borrow, .loan_owner = .{ .owner = owner.name_span, .origin = self.irSpan(decl.init_node) } };
     }
 
@@ -2897,11 +2937,13 @@ const Context = struct {
         } else blk: {
             // Check writability before constructing the ordinary owner loan.
             var owner_node = node;
-            if (ast.nodes.items(.tag)[node] == .array_access) owner_node = ast.nodes.items(.data)[node].lhs;
+            while (ast.nodes.items(.tag)[owner_node] == .field_access) owner_node = ast.nodes.items(.data)[owner_node].lhs;
+            const indexed = ast.nodes.items(.tag)[owner_node] == .array_access;
+            if (indexed) owner_node = ast.nodes.items(.data)[owner_node].lhs;
             if (ast.nodes.items(.tag)[owner_node] == .identifier) {
                 if (self.lookupBinding(ast.tokenSlice(ast.firstToken(owner_node)))) |owner| {
                     const owner_type = self.ir.getType(owner.known.ty).?;
-                    const writable = if (ast.nodes.items(.tag)[node] == .array_access and owner_type == .array) owner_type.array.mutable else owner.mutable;
+                    const writable = if (indexed and owner_type == .array) owner_type.array.mutable else owner.mutable;
                     if (reference.mutable and !writable) {
                         _ = try self.fail(.immutable_assignment, node, owner.name_span);
                         return .failed;

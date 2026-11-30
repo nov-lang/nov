@@ -1594,6 +1594,111 @@ test "reference field inference matches TypeOf and executable access under OOM" 
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceFieldInference, .{});
 }
 
+fn testOrdinaryFieldBorrowQueries(allocator: std.mem.Allocator) !void {
+    const cases = [_]struct { expression: []const u8, integer: bool = true, diagnostic: ?Module.Diagnostic.Tag = null }{
+        .{ .expression = "{let box=make()\nbox.inner.read()}" },
+        .{ .expression = "{let mut box=make()\nbox.inner.add(99)}", .integer = false },
+        .{ .expression = "{let boxes:[]mut Outer=[make()]\nboxes[0].inner.add(99)}", .integer = false },
+        .{ .expression = "{let mut boxes:[]Outer=[make()]\nboxes[0].inner.read()}" },
+        .{ .expression = "{let box=make()\nlet p=&box.inner.n\np.*}" },
+        .{ .expression = "{let mut box=make()\nlet p:&int=&box.inner.n\np.*}" },
+        .{ .expression = "{let mut box=make()\nlet p:&mut int=&box.inner.n\np.*+=1}", .integer = false },
+        .{ .expression = "{let boxes:[]mut Outer=[make()]\nlet p:&mut int=&boxes[0].inner.n\np.*+=1}", .integer = false },
+        .{ .expression = "{let boxes:[]Outer=[make()]\nlet p:&int=&boxes[0].inner.n\np.*}" },
+        .{ .expression = "{let box=make()\nbox.inner.add(99)}", .diagnostic = .immutable_assignment },
+        .{ .expression = "{let mut boxes:[]Outer=[make()]\nboxes[0].inner.add(99)}", .diagnostic = .immutable_assignment },
+        .{ .expression = "{let mut box=make()\nlet p=&box\np.inner.read()}", .diagnostic = .unsupported_borrow },
+        .{ .expression = "{let mut box=make()\nlet p=&box\nlet q=&p.inner.n\n}", .diagnostic = .unsupported_borrow },
+        .{ .expression = "make().inner.read()", .diagnostic = .unsupported_borrow },
+        .{ .expression = "{let p=&global.inner.n\n}", .diagnostic = .unsupported_borrow },
+        .{ .expression = "{let u=U.some[make()]\nlet p=&u.some.inner.n\n}", .diagnostic = .unsupported_borrow },
+        .{ .expression = "{let box=make()\nlet p=&box.missing\n}", .diagnostic = .unknown_field },
+    };
+    for (cases) |case| {
+        const source = try std.fmt.allocPrint(allocator, "let Inner=struct{{n:int,let read:(self:&Inner)->int=unknown\nlet add:(self:&mut Inner,n:int)=unknown\n}}\n" ++
+            "let Outer=struct{{inner:Inner,}}\nlet U=union{{some:Outer,none,}}\n" ++
+            "let make:()->Outer=unknown\nlet global:Outer=unknown\nlet query=@TypeOf({s})", .{case.expression});
+        defer allocator.free(source);
+        var module = try Module.init(allocator, "ordinary-field-borrow-query.nov", source);
+        defer module.deinit();
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var ir = Ir.init(allocator);
+        defer ir.deinit();
+        ir.source_len = @intCast(source.len);
+        const count = module.declarations.items.len;
+        const declaration = module.source.ast.decl(module.getDeclaration(module.lookup("query").?).?.node).ast;
+        const call = module.source.ast.fullCall(declaration.init_node).?;
+        const ty = try queryExpression(&module, &ir, call.ast.args[0], &.{}, &.{}, &.{});
+        errdefer std.debug.print("ordinary field borrow {s}: {any}\n", .{ case.expression, module.diagnostics.items });
+        if (case.diagnostic) |diagnostic| {
+            try std.testing.expectEqual(@as(?Ir.TypeId, null), ty);
+            try std.testing.expectEqual(diagnostic, module.diagnostics.items[0].tag);
+        } else {
+            try std.testing.expect(!module.hasErrors());
+            try std.testing.expectEqual(if (case.integer) try BodyChecker.defaultIntegerType(&ir) else try ir.internType(.void), ty.?);
+        }
+        try std.testing.expectEqual(count, module.declarations.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+    }
+}
+
+test "ordinary field borrow readonly mutable nested receivers and local named references under OOM" {
+    try testOrdinaryFieldBorrowQueries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOrdinaryFieldBorrowQueries, .{});
+}
+
+fn testOrdinaryFieldBorrowInference(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "ordinary-field-borrow-inference.nov",
+        \\let Inner=struct{n:int,
+        \\let read:(self:&Inner)->int=self.n
+        \\let add:(self:&mut Inner,n:int)={self.n+=n}
+        \\let cold:(self:&mut Inner,n:int)={self.n+=n}
+        \\}
+        \\let Outer=struct{inner:Inner,}
+        \\let make:()->Outer=Outer.[inner=Inner.[n=1]]
+        \\let read:(box:`T)->int=box.inner.read()
+        \\let named:(box:`T)->int={let p:&int=&box.inner.n
+        \\p.*}
+        \\let indexed:(boxes:[]mut `T)->int={let p:&mut int=&boxes[0].inner.n
+        \\p.*+=1
+        \\boxes[0].inner.read()}
+        \\let main:()={let mut box=make()
+        \\let n:int=read(box)+named(box)
+        \\let boxes:[]mut Outer=[make()]
+        \\let m:int=indexed(boxes)
+        \\let query=()->int{let ignored:@TypeOf(box.inner.cold(99))={}
+        \\let ignored2:@TypeOf(boxes[0].inner.add(99))={}
+        \\let ignored3:@TypeOf({let p:&int=&box.inner.n
+        \\p.*})=1
+        \\ignored3}
+        \\@println(n,m,query())}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("ordinary field inference: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var closures: usize = 0;
+    for (result.ir.functions.items) |function| {
+        if (!function.is_closure) continue;
+        closures += 1;
+        try std.testing.expectEqual(@as(usize, 0), function.captures.len);
+        for (function.body.?.instructions) |instruction| switch (instruction.op) {
+            .borrow_reserve, .borrow_start, .reference_argument, .call, .field_store, .borrow_store => return error.UnexpectedQueryEffect,
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 1), closures);
+}
+
+test "ordinary field borrow generic inference and capture free queries under OOM" {
+    try testOrdinaryFieldBorrowInference(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOrdinaryFieldBorrowInference, .{});
+}
+
 fn testStructuralEqualityQuery(allocator: std.mem.Allocator, source: [:0]const u8, valid: bool) !void {
     var module = try Module.init(allocator, "structural-equality-query.nov", source);
     defer module.deinit();
@@ -3043,13 +3148,13 @@ const Solver = struct {
     slices: std.ArrayList(struct { base: *Term, span: Module.Span }) = .empty,
     clones: std.ArrayList(struct { operand: *Term, result: *Term, span: Module.Span }) = .empty,
     query_statements: std.ArrayList(struct { operand: *Term, span: Module.Span }) = .empty,
-    query_places: std.ArrayList(struct { operand: *Term, kind: enum { array, record, mutable_reference, borrow_array, clear_array, writable_array }, span: Module.Span }) = .empty,
+    query_places: std.ArrayList(struct { operand: *Term, kind: enum { array, record, mutable_reference, borrow_array, borrow_owner, borrow_record, clear_array, writable_array }, span: Module.Span }) = .empty,
     array_bindings: std.ArrayList(struct { source: *Term, result: *Term, mutable: bool, fresh: bool, span: Module.Span }) = .empty,
     analysis: ?*const Sema = null,
     types: []const ?Ir.TypeId = &.{},
     unsupported: ?Module.Span = null,
     pending_bodies: std.ArrayList(struct { frame: Frame, depth: usize, querying: bool }) = .empty,
-    projections: std.ArrayList(struct { base: *Term, result: *Term, name: ?[]const u8, span: Module.Span, iteration: bool = false, indexing: bool = false, reference: bool = false }) = .empty,
+    projections: std.ArrayList(struct { base: *Term, result: *Term, name: ?[]const u8, span: Module.Span, iteration: bool = false, indexing: bool = false, reference: bool = false, borrow_field: bool = false }) = .empty,
     parameters: []const *Term = &.{},
     defaults: std.ArrayList(struct { term: *Term, ty: Ir.TypeId }) = .empty,
     float_defaults_only: bool = false,
@@ -3184,7 +3289,9 @@ const Solver = struct {
                     i += 1;
                     continue;
                 }
-                const value = if (projection.reference) blk: {
+                const value = if (projection.borrow_field)
+                    try self.borrowField(projection.base, projection.name.?, projection.span, 0)
+                else if (projection.reference) blk: {
                     const base = root(projection.base).value;
                     if (base != .array) {
                         try self.fail(.unsupported_borrow, projection.span, null);
@@ -3548,12 +3655,13 @@ const Solver = struct {
             const operand = root(place.operand);
             const valid = switch (place.kind) {
                 .array, .borrow_array, .clear_array => operand.value == .array,
-                .record => operand.value == .structural or (operand.value == .nominal and !self.tagged(operand)) or (operand.value == .known and self.ir.getType(operand.value.known).? == .record and !self.ir.getType(operand.value.known).?.record.tagged),
+                .borrow_owner => operand.value != .reference and operand.value != .unknown and (operand.value != .known or Ir.isArrayElement(self.ir.getType(operand.value.known).?)),
+                .record, .borrow_record => operand.value == .structural or (operand.value == .nominal and !self.tagged(operand)) or (operand.value == .known and self.ir.getType(operand.value.known).? == .record and !self.ir.getType(operand.value.known).?.record.tagged),
                 .mutable_reference => operand.value == .reference and operand.value.reference.mutable,
                 .writable_array => operand.value == .array and operand.value.array.mutable,
             };
             if (!valid) try self.fail(switch (place.kind) {
-                .borrow_array => .unsupported_borrow,
+                .borrow_array, .borrow_owner, .borrow_record => .unsupported_borrow,
                 .clear_array => .expression_type_mismatch,
                 .mutable_reference, .writable_array => .immutable_assignment,
                 .array => .unsupported_assignment_target,
@@ -4659,6 +4767,86 @@ const Solver = struct {
         return ty;
     }
 
+    fn borrowField(self: *Solver, source: *Term, name: []const u8, span: Module.Span, depth: usize) Ir.BuildError!*Term {
+        const reference = root(source);
+        if (reference.value == .unknown) {
+            const result = try self.term(.unknown, span);
+            try self.projections.append(self.allocator, .{ .base = source, .result = result, .name = name, .span = span, .borrow_field = true });
+            return result;
+        }
+        if (reference.value != .reference) {
+            try self.fail(.unsupported_borrow, span, null);
+            return self.term(.unknown, span);
+        }
+        const child = root(reference.value.reference.child);
+        // Unlike value projection, a borrow path never autodereferences or
+        // selects a tagged payload. Its capability belongs to the whole owner.
+        try self.query_places.append(self.allocator, .{ .operand = child, .kind = .borrow_record, .span = span });
+        if (child.value == .reference or self.tagged(child)) {
+            try self.fail(.unsupported_borrow, span, null);
+            return self.term(.unknown, span);
+        }
+        return self.term(.{ .reference = .{ .child = try self.fieldType(child, name, span, depth + 1), .mutable = reference.value.reference.mutable } }, span);
+    }
+
+    fn borrowPlace(self: *Solver, frame: *Frame, node: Ast.Node.Index, depth: usize) Ir.BuildError!*Term {
+        const module = frame.ref.module;
+        const ast = &module.source.ast;
+        const span = module.tokenSpan(ast.firstToken(node));
+        var fields: [Ir.max_record_depth]Ast.Node.Index = undefined;
+        var len: usize = 0;
+        var place = node;
+        while (ast.nodes.items(.tag)[place] == .field_access) {
+            if (len == fields.len) {
+                try self.fail(.record_layout_limit, span, null);
+                return self.term(.unknown, span);
+            }
+            fields[len] = place;
+            len += 1;
+            place = ast.nodes.items(.data)[place].lhs;
+        }
+        const indexed = ast.nodes.items(.tag)[place] == .array_access;
+        const owner = if (indexed) ast.nodes.items(.data)[place].lhs else place;
+        if (ast.nodes.items(.tag)[owner] != .identifier) {
+            try self.fail(.unsupported_borrow, span, null);
+            return self.term(.unknown, span);
+        }
+        const name = ast.tokenSlice(ast.firstToken(owner));
+        var binding: ?Local = null;
+        var i = frame.locals.items.len;
+        while (i != 0) {
+            i -= 1;
+            if (std.mem.eql(u8, frame.locals.items[i].name, name)) {
+                binding = frame.locals.items[i];
+                break;
+            }
+        }
+        if (binding == null or binding.?.global != null or binding.?.template != null) {
+            try self.fail(.unsupported_borrow, span, null);
+            return self.term(.unknown, span);
+        }
+        const source = binding.?.term;
+        try self.query_places.append(self.allocator, .{ .operand = source, .kind = if (indexed) .borrow_array else .borrow_owner, .span = span });
+        if (root(source).value == .reference) {
+            try self.fail(.unsupported_borrow, span, null);
+            return self.term(.unknown, span);
+        }
+        var reference = if (indexed) blk: {
+            if (ast.hasTrailingComma(place)) {
+                try self.fail(.unsupported_body_expression, span, null);
+                return self.term(.unknown, span);
+            }
+            const value = try self.expression(frame, place, depth + 1);
+            if (root(value).value == .never) return value;
+            break :blk try self.arrayReference(source, span);
+        } else try self.term(.{ .reference = .{ .child = source, .mutable = binding.?.mutable } }, span);
+        while (len != 0) {
+            len -= 1;
+            reference = try self.borrowField(reference, ast.tokenSlice(ast.nodes.items(.data)[fields[len]].rhs), span, depth + 1);
+        }
+        return reference;
+    }
+
     fn clearPlace(self: *Solver, frame: *Frame, node: Ast.Node.Index, depth: usize) Ir.BuildError!void {
         const module = frame.ref.module;
         const ast = &module.source.ast;
@@ -4959,34 +5147,7 @@ const Solver = struct {
                 return value;
             },
             .ref_of => {
-                const operand = data.rhs;
-                if (self.querying and ast.nodes.items(.tag)[operand] != .identifier and ast.nodes.items(.tag)[operand] != .array_access) {
-                    try self.fail(.unsupported_borrow, span, null);
-                    return self.term(.unknown, span);
-                }
-                const owner = if (ast.nodes.items(.tag)[operand] == .array_access) ast.nodes.items(.data)[operand].lhs else operand;
-                var mutable = false;
-                var lexical = false;
-                if (ast.nodes.items(.tag)[owner] == .identifier) {
-                    const name = ast.tokenSlice(ast.firstToken(owner));
-                    for (frame.locals.items) |local| {
-                        if (!std.mem.eql(u8, local.name, name)) continue;
-                        mutable = local.mutable;
-                        lexical = local.global == null and local.template == null;
-                    }
-                }
-                if (self.querying) {
-                    if (!lexical) {
-                        try self.fail(.unsupported_borrow, span, null);
-                        return self.term(.unknown, span);
-                    }
-                    if (ast.nodes.items(.tag)[operand] == .array_access) try self.query_places.append(self.allocator, .{ .operand = try self.expression(frame, owner, depth + 1), .kind = .borrow_array, .span = span });
-                }
-                if (ast.nodes.items(.tag)[operand] == .array_access) {
-                    _ = try self.expression(frame, operand, depth + 1);
-                    return self.arrayReference(try self.expression(frame, owner, depth + 1), span);
-                }
-                return self.term(.{ .reference = .{ .child = try self.expression(frame, operand, depth + 1), .mutable = mutable } }, span);
+                return self.borrowPlace(frame, data.rhs, depth + 1);
             },
             .deref => {
                 const operand = root(try self.expression(frame, data.lhs, depth + 1));
@@ -5615,19 +5776,21 @@ const Solver = struct {
                                     const place = ast.nodes.items(.data)[call.ast.fn_expr].lhs;
                                     const tag = ast.nodes.items(.tag)[place];
                                     const place_data = ast.nodes.items(.data)[place];
-                                    const owner = if (tag == .array_access) place_data.lhs else place;
-                                    if ((tag != .identifier and tag != .array_access and tag != .deref) or
-                                        (tag == .array_access and ast.nodes.items(.tag)[owner] != .identifier) or
-                                        (tag == .deref and ast.nodes.items(.tag)[place_data.lhs] != .identifier) or
-                                        globalReference(frame, owner) != null)
-                                        try self.fail(.unsupported_borrow, span, null);
                                     if (callee_target.receiver_reference) |reference| {
                                         if (tag != .identifier) try self.fail(.unsupported_borrow, span, null);
                                         if (formal.value.reference.mutable) {
                                             if (!reference.value.reference.mutable) try self.fail(.immutable_assignment, span, null);
                                             if (self.querying) try self.query_places.append(self.allocator, .{ .operand = reference, .kind = .mutable_reference, .span = span });
                                         }
-                                    } else if (formal.value.reference.mutable) try self.writablePlace(frame, place, false, depth + 1);
+                                    } else if (tag == .deref) {
+                                        if (ast.nodes.items(.tag)[place_data.lhs] != .identifier or globalReference(frame, place_data.lhs) != null) try self.fail(.unsupported_borrow, span, null);
+                                        if (formal.value.reference.mutable) try self.writablePlace(frame, place, false, depth + 1);
+                                    } else {
+                                        const reference = root(try self.borrowPlace(frame, place, depth + 1));
+                                        if (formal.value.reference.mutable and reference.value == .reference and !reference.value.reference.mutable)
+                                            try self.fail(.immutable_assignment, span, null);
+                                        if (formal.value.reference.mutable) try self.query_places.append(self.allocator, .{ .operand = reference, .kind = .mutable_reference, .span = span });
+                                    }
                                     try self.unify(formal.value.reference.child, receiver, span, 0);
                                 } else try self.unifyArgument(f.params[0], receiver, span);
                             }

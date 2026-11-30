@@ -27,6 +27,11 @@ let Parcel = struct {
 
     let pack: (self: &mut Parcel, packaging: Weight) = { self.weight = self.weight + packaging }
 
+    let status: (self: &Parcel) -> str = match self.delivery {
+        .queued => "waiting for dispatch"
+        .sent[route] => "sent to {route}"
+    }
+
     @[stringify]
     let format: (self: Parcel) -> str = "{self.label}: {self.weight} ({self.service})"
 }
@@ -45,10 +50,7 @@ let main: () = {
     let address = .[ city = "Lyon", desk = "B2" ]
     let scan = .[ address.desk, parcel.weight ]
     parcel.delivery = .sent["{address.city}/{scan.0}"]
-    let status = match parcel.delivery {
-        .queued => "waiting for dispatch"
-        .sent[route] => "sent to {route}"
-    }
+    let status = parcel.status()
     @println("Before packing:", unpacked)
     @println("Ready:", parcel)
     @println("Scan: {scan.0}, {scan.1}")

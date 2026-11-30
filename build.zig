@@ -255,6 +255,9 @@ fn addCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Buil
     const shared_array_tests = b.step("test-cli-shared-arrays", "Run shared array handles and traversal borrowing CLI tests");
     addSharedArrayCliTests(b, exe, shared_array_tests);
     test_step.dependOn(shared_array_tests);
+    const field_borrow_tests = b.step("test-cli-field-borrows", "Run ordinary struct field borrowing CLI tests");
+    addFieldBorrowCliTests(b, exe, field_borrow_tests);
+    test_step.dependOn(field_borrow_tests);
     const clone_tests = b.step("test-cli-clone", "Run recursive clone builtin CLI tests");
     addCloneCliTests(b, exe, clone_tests);
     test_step.dependOn(clone_tests);
@@ -1613,6 +1616,39 @@ fn addSharedArrayCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step
     }
 }
 
+fn addFieldBorrowCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
+    addArrayValueHelperCliTests(b, exe, test_step, "field-borrows.nov", @embedFile("tests/field-borrows.nov"), "Field borrows: 8\n", "PASS local_nested_fields_and_type_queries\nPASS field_reference_rebinding_snapshots_the_old_target\nPASS readonly_and_mutable_field_receivers\nPASS array_element_fields_evaluate_the_index_once\nPASS managed_field_stores_keep_the_owner_rooted\n5 passed; 0 failed; 5 total\n");
+    const fixtures = b.addWriteFiles();
+    const prefix = "let I=struct{value:int,other:int,let bump:(self:&mut I)={self.value+=1}\n}\nlet O=struct{inner:I,tail:int,}\nlet U=union{item:I,none,}\nlet make:(n:int)->O=O.[inner=I.[value=n,other=0],tail=0]\n";
+    const conflict = "owner access or aliased reference arguments conflict with a live borrow";
+    for ([_]struct { name: []const u8, body: []const u8, diagnostic: []const u8 }{
+        .{ .name = "owner-replacement", .body = "let mut a=make(1)\nlet p=&a.inner.value\na=make(2)\n@println(p.*)", .diagnostic = conflict },
+        .{ .name = "sibling-store", .body = "let mut a=make(1)\nlet p=&a.inner.value\na.tail=2\n@println(p.*)", .diagnostic = conflict },
+        .{ .name = "overlapping-fields", .body = "let mut a=make(1)\nlet p=&a.inner.value\nlet q=&a.inner.other\np.*+=1\nq.*+=2", .diagnostic = conflict },
+        .{ .name = "alias-resize", .body = "let items:[]mut O=[make(1)]\nlet alias:[]mut O=items\nlet p=&items[0].inner.value\nalias += [make(2)]\n@println(p.*)", .diagnostic = conflict },
+        .{ .name = "captured-owner", .body = "let mut a=make(1)\nlet change=(){a=make(2)}\nlet p=&a.inner.value\nchange()\n@println(p.*)", .diagnostic = conflict },
+        .{ .name = "snapshotted-alias-resize", .body = "let mut a:[]mut O=[make(1)]\nlet old:[]mut O=a\nlet replacement:[]mut O=[make(2)]\nlet choose=()->int{a=replacement\n0}\nlet p=&a[choose()].inner.value\nold += [make(3)]\n@println(p.*)", .diagnostic = conflict },
+        .{ .name = "readonly-upgrade", .body = "let a=make(1)\nlet p:&mut int=&a.inner.value\n", .diagnostic = "expression does not match the expected type" },
+        .{ .name = "readonly-receiver", .body = "let a=make(1)\na.inner.bump()", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "readonly-element", .body = "let items:[]O=[make(1)]\nitems[0].inner.bump()", .diagnostic = "assignment requires a mutable local" },
+        .{ .name = "temporary", .body = "let p=&make(1).inner\n", .diagnostic = "local references require" },
+        .{ .name = "union-payload", .body = "let a=U.item[I.[value=1,other=0]]\nlet p=&a.item.value\n", .diagnostic = "local references require" },
+        .{ .name = "shorter-owner", .body = "let mut a=make(1)\nlet mut p=&a.inner.value\n{let mut b=make(2)\np=&b.inner.value}\np.*+=1", .diagnostic = "local references require" },
+    }) |case| {
+        const source = fixtures.add(b.fmt("bad-field-borrow-{s}.nov", .{case.name}), b.fmt("{s}let main:()={{\n{s}\n}}\n", .{ prefix, case.body }));
+        for ([_]bool{ false, true }) |emit_c| {
+            const reject = b.addRunArtifact(exe);
+            reject.step.name = b.fmt("CLI field borrows: reject {s} ({s})", .{ case.name, if (emit_c) "emit-c" else "semantic" });
+            reject.addArgs(if (emit_c) &.{"emit-c"} else &.{ "check", "--semantic" });
+            reject.addFileArg(source);
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch(case.diagnostic);
+            test_step.dependOn(&reject.step);
+        }
+    }
+}
+
 fn addCloneCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
     addArrayValueHelperCliTests(b, exe, test_step, "clone.nov", @embedFile("tests/clone.nov"), "Source: [1, 2]\nClone: [9, 2]\n", "PASS ordinary_values_and_defaults\nPASS recursive_arrays_and_top_level_capabilities\nPASS structs_and_union_payloads_detach_recursively\nPASS cloned_closures_share_mutable_environment\nPASS operands_evaluate_once_and_void_is_forwarded\nPASS type_queries_are_effect_free\nPASS generic_callbacks_and_explicit_dereference\n7 passed; 0 failed; 7 total\n");
     const emit = b.addRunArtifact(exe);
@@ -2823,7 +2859,7 @@ fn addStringByteCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
     }
     const mismatch = "expression does not match the expected type";
     const assignment = "assignment target must be a mutable local, its struct field path, or its scalar-array element";
-    const borrow = "local references require &local or &localArray[index] and explicit p.* access";
+    const borrow = "local references require";
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
         .{ .name = "result-uint", .source = "let byte: (text: str) -> uint = text[0]\n", .diagnostic = mismatch },
         .{ .name = "result-u8", .source = "let byte: (text: str) -> u8 = text[0]\n", .diagnostic = mismatch },
@@ -4129,7 +4165,7 @@ fn addMutableMethodCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_st
         .{ .name = "immutable", .source = counter ++ "let main:()={let c=C.[value=0]\nc.add(1)}", .diagnostic = immutable },
         .{ .name = "temporary", .source = counter ++ "let main:()={C.[value=0].add(1)}", .diagnostic = unsupported },
         .{ .name = "global", .source = counter ++ "let mut c=C.[value=0]\nlet main:()={c.add(1)}", .diagnostic = unsupported },
-        .{ .name = "field-place", .source = counter ++ "let H=struct{c:C,}\nlet main:()={let mut h=H.[c=C.[value=0]]\nh.c.add(1)}", .diagnostic = unsupported },
+
         .{ .name = "readonly", .source = counter ++ "let f:(p:&C)={p.add(1)}\nlet main:()={}", .diagnostic = immutable },
         .{ .name = "readonly-local", .source = counter ++ "let main:()={let c=C.[value=0]\nlet p=&c\np.add(1)}", .diagnostic = immutable },
         .{ .name = "readonly-generic", .source = counter ++ "let f:(p:&C)={let result:int=p.echo(@as(int,1))\n}\nlet main:()={}", .diagnostic = immutable },
@@ -6596,7 +6632,7 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
         }
     }
     const unsupported_type = "this type is not supported in semantic analysis yet";
-    const unsupported_borrow = "local references require &local or &localArray[index]";
+    const unsupported_borrow = "local references require";
     const unsupported_assignment = "assignment target must be a mutable local, its struct field path, or its scalar-array element";
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
         .{ .name = "nonstorable-field", .source = "let A=struct{a:[][]void,}\nlet main:()={}", .diagnostic = unsupported_type },
@@ -6605,7 +6641,7 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
         .{ .name = "recursive", .source = "let A=struct{a:[]A,}\nlet main:()={}", .diagnostic = "cyclic by-value struct layout" },
         .{ .name = "mutually-recursive", .source = "let A=struct{b:[]B,}\nlet B=struct{a:A,}\nlet main:()={}", .diagnostic = "cyclic by-value struct layout" },
         .{ .name = "recursive-generic", .source = "let A:(T:type)->type=struct{a:[]A(T),}\nlet main:(a:A(int))={}", .diagnostic = "cyclic generic container instantiation" },
-        .{ .name = "borrow-field", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a.a\n}", .diagnostic = unsupported_borrow },
+
         .{ .name = "borrow-field-element", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a.a[0]\n}", .diagnostic = unsupported_borrow },
         .{ .name = "borrowed-field-index", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a\nr.*.a[0] = 2}", .diagnostic = unsupported_assignment },
     }) |case| {
@@ -6708,8 +6744,8 @@ fn addPositionalFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_
         .{ .name = "str", .source = "let main:()={let r=\"ab\"\n@println(r.0)}" },
         .{ .name = "tuple-bracket", .source = "let main:()={let r=.[1,2]\n@println(r[0])}" },
         .{ .name = "dynamic-index", .source = "let main:()={let r=.[1,2]\nlet i:int=0\n@println(r[i])}" },
-        .{ .name = "field-borrow", .source = "let main:()={let mut r=.[1,2]\nlet p=&r.0\n}", .diagnostic = "local references require &local or &localArray[index]" },
-        .{ .name = "element-borrow", .source = "let main:()={let mut r=.[[1],2]\nlet p=&r.0[0]\n}", .diagnostic = "local references require &local or &localArray[index]" },
+
+        .{ .name = "element-borrow", .source = "let main:()={let mut r=.[[1],2]\nlet p=&r.0[0]\n}", .diagnostic = "local references require" },
         .{ .name = "readonly-reference-write", .source = "let main:()={let r=.[1,2]\nlet p=&r\np.0=3}", .diagnostic = "assignment requires a mutable local" },
     }) |case| {
         const source = b.fmt("invalid-positional-{s}.nov", .{case.name});

@@ -12,7 +12,7 @@ let Processor = struct {
     @[stringify]
     let format: (self: Processor) -> str = "Processor({self.run(3)})"
 
-    let apply: (self: Processor, value: int) -> int = self.run(value)
+    let apply: (self: &Processor, value: int) -> int = self.run(value)
 }
 
 let Box: (T: type) -> type = struct {
@@ -39,6 +39,10 @@ let increment: (value: int) -> int = value + 1
 let double: (value: int) -> int = value * 2
 let echo: (value: Processor) -> Processor = value
 let reportEcho: (value: Report) -> Report = value
+let hasProcessor: (value: &std.Result(Processor, str)) -> bool = match value.* {
+    .ok => true
+    .err => false
+}
 let make: () -> Processor = {
     let run = increment
     let outcome: std.Result([]int, str) = .ok[[1, 2]]
@@ -74,6 +78,9 @@ let constructors_updates_and_nested_paths: () = {
     box.value = Processor.[ run = increment, outcome = .ok[[7]], interval = 0..1 ]
     @assert(box.value.apply(7) == 8)
     @assert(saved.value.outcome.unwrapOr([])[0] == 1)
+    let ready: std.Result(Processor, str) = .ok[make()]
+    let stopped: std.Result(Processor, str) = .err["stopped"]
+    @assert(hasProcessor(&ready) and hasProcessor(&stopped) == false)
 }
 
 @[test]
@@ -143,7 +150,8 @@ let direct_computed_pipe_and_callee_order: () = {
         4
     })
     @assert(computed == 8 and evaluations == 2)
-    @assert(processor.apply(4) == 5)
+    let observed = processor
+    @assert(observed.apply(4) == 5)
 
     let add: (p: &mut int, amount: int) = { p.* += amount }
     let tools = Tools.[ callback = add ]

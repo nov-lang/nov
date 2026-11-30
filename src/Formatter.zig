@@ -182,9 +182,11 @@ fn checkSupported(ast: Ast) !void {
     for (ast.nodes.items(.tag), ast.nodes.items(.data), ast.nodes.items(.main_token), 0..) |tag, data, main, i| {
         switch (tag) {
             .ref_of => {
-                if (ast.nodes.items(.tag)[data.rhs] != .identifier and
-                    (ast.nodes.items(.tag)[data.rhs] != .array_access or
-                        ast.nodes.items(.tag)[ast.nodes.items(.data)[data.rhs].lhs] != .identifier)) return error.UnsupportedSyntax;
+                var place = data.rhs;
+                while (ast.nodes.items(.tag)[place] == .field_access) place = ast.nodes.items(.data)[place].lhs;
+                if (ast.nodes.items(.tag)[place] != .identifier and
+                    (ast.nodes.items(.tag)[place] != .array_access or
+                        ast.nodes.items(.tag)[ast.nodes.items(.data)[place].lhs] != .identifier)) return error.UnsupportedSyntax;
                 var binding = false;
                 for (ast.nodes.items(.tag), 0..) |parent_tag, parent| {
                     if ((parent_tag == .decl and ast.decl(@intCast(parent)).ast.init_node == i) or
@@ -431,6 +433,12 @@ fn expectFormatted(source: [:0]const u8, expected: []const u8) !void {
     const again = try format(allocator, terminated);
     defer allocator.free(again);
     try std.testing.expectEqualStrings(formatted, again);
+}
+
+test "ordinary struct field borrows format rooted nested and indexed places idempotently" {
+    const source = "let p=&item.inner.value\nlet q:&str=&rows[-1].inner.text\nlet f:(x:&mut int)={}\nlet run:()={f(&item.inner.value)\np=&other.inner.value\n}";
+    try expectFormatted(source, "let p = &item.inner.value\nlet q: &str = &rows[-1].inner.text\nlet f: (x: &mut int) = {}\nlet run: () = {\n    f(&item.inner.value)\n    p = &other.inner.value\n}\n");
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchFormatAllocationFailures, .{source});
 }
 
 test "array literals format direct indexing and slicing idempotently" {

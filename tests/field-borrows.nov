@@ -1,0 +1,115 @@
+let Inner = struct {
+    value: int,
+    text: str,
+
+    let add: (self: &mut Inner, amount: int) = { self.value += amount }
+    let read: (self: &Inner) -> int = self.value
+}
+
+let Outer = struct {
+    name: str,
+    inner: Inner,
+    tail: str,
+}
+
+let make: (value: int) -> Outer = Outer.[
+    name = "record",
+    inner = Inner.[ value, text = "before" ],
+    tail = "tail",
+]
+
+let main: () = {
+    let mut item = make(3)
+    item.inner.add(5)
+    @println("Field borrows:", item.inner.read())
+}
+
+@[test]
+let local_nested_fields_and_type_queries: () = {
+    let mut item = make(1)
+    let field: &mut int = &item.inner.value
+    field.* += 2
+    let readonly: &int = &item.inner.value
+    @assert(readonly.* == 3)
+    let typed: @TypeOf(field) = &item.inner.value
+    typed.* = 4
+    @assert(item.inner.value == 4)
+    let query: @TypeOf(item.inner.add(99)) = {}
+    @assert(item.inner.value == 4)
+    let fixed = make(7)
+    let fixedField = &fixed.inner.value
+    @assert(fixedField.* == 7)
+    let mut pair = .[ 1, 2 ]
+    let first = &pair.0
+    first.* += 3
+    @assert(pair.0 == 4 and pair.1 == 2)
+    let mut holder = .[ values = @as([]int, [1]) ]
+    let values = &holder.values
+    values.* = [2, 3]
+    @assert(holder.values == [2, 3])
+}
+
+@[test]
+let field_reference_rebinding_snapshots_the_old_target: () = {
+    let mut first = make(1)
+    let mut second = make(10)
+    let mut field = &first.inner.value
+    field.* += {
+        field = &second.inner.value
+        5
+    }
+    field.* += 2
+    @assert(first.inner.value == 6 and second.inner.value == 12)
+}
+
+@[test]
+let readonly_and_mutable_field_receivers: () = {
+    let mut item = make(2)
+    item.inner.add(3)
+    Inner.add(&item.inner, 4)
+    @assert(item.inner.read() == 9)
+    let fixed = make(6)
+    @assert(fixed.inner.read() == 6)
+    let value = &item.inner
+    value.add(1)
+    @assert(value.read() == 10)
+}
+
+@[test]
+let array_element_fields_evaluate_the_index_once: () = {
+    let items: []mut Outer = [make(1), make(10)]
+    let mut events = 0
+    items[{
+        events += 1
+        0
+    }].inner.add({
+        events += 10
+        2
+    })
+    let field = &items[-1].inner.value
+    field.* += 5
+    @assert(events == 11 and items[0].inner.value == 3 and items[1].inner.value == 15)
+    let readonly: []Outer = items
+    let last: &int = &readonly[-1].inner.value
+    @assert(last.* == 15)
+    let mut selected: []mut Outer = [make(4)]
+    let original = selected
+    let replacement: []mut Outer = [make(10)]
+    let choose = () -> int {
+        selected = replacement
+        0
+    }
+    let chosen = &selected[choose()].inner.value
+    chosen.* += 1
+    replacement += [make(20)]
+    @assert(original[0].inner.value == 5 and selected[0].inner.value == 10 and @len(selected) == 2)
+}
+
+@[test]
+let managed_field_stores_keep_the_owner_rooted: () = {
+    let mut item = make(1)
+    let text = &item.inner.text
+    text.* += " after"
+    @assert(text.* == "before after")
+    @assert(item.inner.text == "before after" and item.name == "record" and item.tail == "tail")
+}
