@@ -623,6 +623,7 @@ fn parseExprPrecedenceMode(self: *Parser, min_prec: Precedence, strict: bool, al
 /// PrefixExpr <- PrefixOp* PrimaryExpr
 /// PrefixOp <- EXCLAMATIONMARK / MINUS / TILDE / AMPERSAND
 fn parsePrefixExpr(self: *Parser, allow_block_label: bool) Error!Node.Index {
+    if (self.startsArrayViewType()) return self.parseTypeExpr();
     const tag: Node.Tag = switch (self.token_tags[self.tok_i]) {
         .bang => .bool_not,
         .minus => .negation,
@@ -1282,7 +1283,7 @@ fn parseCurlySuffixExpr(self: *Parser) Error!Node.Index {
 }
 
 /// TypeExpr <- PrefixTypeOp* SuffixExpr
-/// PrefixTypeOp <- AMPERSAND KEYWORD_mut? / ArrayTypeStart
+/// PrefixTypeOp <- AMPERSAND LBRACKET TypeExpr RBRACKET / AMPERSAND KEYWORD_mut? / ArrayTypeStart
 /// ArrayTypeStart <- LBRACKET RBRACKET KEYWORD_mut?
 fn parseTypeExpr(self: *Parser) Error!Node.Index {
     switch (self.token_tags[self.tok_i]) {
@@ -1303,6 +1304,19 @@ fn parseTypeExpr(self: *Parser) Error!Node.Index {
             self.eatNewLines();
             const mutable = self.eatToken(.keyword_mut) orelse 0;
             self.eatNewLines();
+            if (self.token_tags[self.tok_i] == .l_bracket and self.token_tags[self.tok_i + 1] != .r_bracket) {
+                if (mutable != 0) return self.fail(.expected_type_expr);
+                _ = self.nextToken();
+                self.eatNewLines();
+                const child = try self.expectTypeExpr();
+                self.eatNewLines();
+                _ = try self.expectToken(.r_bracket);
+                return self.addNode(.{
+                    .tag = .array_view_type,
+                    .main_token = token,
+                    .data = .{ .lhs = 0, .rhs = child },
+                });
+            }
             return self.addNode(.{
                 .tag = .ref_type,
                 .main_token = token,
@@ -1335,6 +1349,13 @@ fn expectTypeExpr(self: *Parser) Error!Node.Index {
         return self.fail(.expected_type_expr);
     }
     return node;
+}
+
+fn startsArrayViewType(self: *Parser) bool {
+    if (self.token_tags[self.tok_i] != .ampersand) return false;
+    var next = self.tok_i + 1;
+    while (self.token_tags[next] == .newline) : (next += 1) {}
+    return self.token_tags[next] == .l_bracket and self.token_tags[next + 1] != .r_bracket;
 }
 
 fn startsArrayType(self: *Parser) bool {
@@ -2793,6 +2814,58 @@ test "array capability syntax parses signatures generics refs builtins and trail
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
     }
     for ([_][:0]const u8{ "let A = []mut", "let A: []mut = []", "let A = f([]mut,)", "let A = []mut mut int" }) |source| {
+        var ast = try parse(std.testing.allocator, source);
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expect(ast.errors.len != 0);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+    }
+}
+
+test "readonly array view syntax owns child types and closing brackets under OOM" {
+    for ([_][:0]const u8{ "&[int]", "&[[]mut int]", "&[`T]", "&[&[int]]", "&[&mut int]", "&[Option([]mut int)]", "&[(int) -> int]", "&\n[\nint\n]" }) |syntax| {
+        const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "let A = {s}", .{syntax}, 0);
+        defer std.testing.allocator.free(source);
+        var ast = try parse(std.testing.allocator, source);
+        defer ast.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+        const node = ast.decl(ast.rootDecls()[0]).ast.init_node;
+        try std.testing.expectEqual(Node.Tag.array_view_type, ast.nodes.items(.tag)[node]);
+        const data = ast.nodes.items(.data)[node];
+        try std.testing.expectEqual(@as(Node.Index, 0), data.lhs);
+        try std.testing.expect(data.rhs != 0);
+        try std.testing.expectEqualStrings("&", ast.tokenSlice(ast.firstToken(node)));
+        try std.testing.expectEqualStrings("]", ast.tokenSlice(ast.lastToken(node)));
+        try std.testing.expect(ast.lastToken(data.rhs) < ast.lastToken(node));
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+    }
+}
+
+test "readonly array view syntax preserves handle references and expression borrows" {
+    const source = "let f:(a:&[int], b:&[[]mut int], c:&[`T], d:&[]int, e:&mut int)->&[int]=a\nlet x=@as(&[int],items)\nlet y=&owner\nlet z=&items[0]";
+    var ast = try parse(std.testing.allocator, source);
+    defer ast.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), ast.errors.len);
+    var views: usize = 0;
+    var references: usize = 0;
+    var borrows: usize = 0;
+    for (ast.nodes.items(.tag)) |tag| switch (tag) {
+        .array_view_type => views += 1,
+        .ref_type => references += 1,
+        .ref_of => borrows += 1,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 5), views);
+    try std.testing.expectEqual(@as(usize, 2), references);
+    try std.testing.expectEqual(@as(usize, 2), borrows);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testParseAllocationFailures, .{source});
+}
+
+test "readonly array view syntax rejects deferred mutable views and malformed children under OOM" {
+    for ([_][:0]const u8{
+        "let A:&mut [int]=x", "let A=&mut [int]", "let A:&mut\n[int]=x",
+        "let A=&[int",        "let A=&[int,]",    "let A=&[mut int]",
+        "let A=&[[]mut]",     "let A=&[\n]",
+    }) |source| {
         var ast = try parse(std.testing.allocator, source);
         defer ast.deinit(std.testing.allocator);
         try std.testing.expect(ast.errors.len != 0);

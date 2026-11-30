@@ -590,6 +590,15 @@ fn renderExpressionContext(self: *Render, node: Ast.Node.Index, space: Space, co
             return self.renderExpression(datas[node].rhs, space);
         },
 
+        .array_view_type => {
+            try self.renderToken(main_tokens[node], .none); // &
+            var open = main_tokens[node] + 1;
+            while (token_tags[open] == .newline) : (open += 1) {}
+            try self.renderToken(open, .none); // [
+            try self.renderExpression(datas[node].rhs, .none);
+            return self.renderToken(ast.lastToken(node), space); // ]
+        },
+
         .array_type => {
             try self.renderToken(main_tokens[node], .none); // [
             try self.renderToken(main_tokens[node] + 1, .none); // ]

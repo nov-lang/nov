@@ -666,6 +666,7 @@ pub fn firstToken(self: Ast, node: Node.Index) TokenIndex {
         .bit_not,
         .ref_of,
         .ref_type,
+        .array_view_type,
         .match,
         .@"if",
         .if_else,
@@ -815,6 +816,11 @@ pub fn lastToken(self: Ast, node: Node.Index) TokenIndex {
     const end_offset: TokenIndex = 0;
     while (true) switch (tags[n]) {
         .root => return @intCast(self.tokens.len - 1),
+        .array_view_type => {
+            var close = self.lastToken(datas[n].rhs) + 1;
+            while (self.tokens.items(.tag)[close] == .newline) : (close += 1) {}
+            return close + end_offset;
+        },
         .range => {
             if (datas[n].rhs == 0) return main_tokens[n] + end_offset;
             n = datas[n].rhs;
@@ -1740,6 +1746,9 @@ pub const Node = struct {
         /// `[]rhs` or `[]mut rhs`. main_token is the `[`.
         /// lhs is the optional `mut` token index (0 for readonly); rhs is the child type.
         array_type,
+        /// `&[rhs]`: readonly array view, distinct from a reference to an array handle.
+        /// main_token is the `&`; lhs is 0; rhs is the child type.
+        array_view_type,
         /// `lhs[rhs]`.
         /// rhs is the `range` node index.
         /// main_token is the lbracket.

@@ -137,7 +137,7 @@ fn checkSupported(ast: Ast) !void {
         .assign_div,
         .assign_mod,
         .array_type,
-
+        .array_view_type,
         .ref_type,
         .array_init_two,
         .array_init_two_comma,
@@ -227,7 +227,7 @@ fn checkSupported(ast: Ast) !void {
             .container_field => if (data.lhs != 0) {
                 const field_tag = ast.nodes.items(.tag)[data.lhs];
                 switch (field_tag) {
-                    .identifier, .type_variable, .field_access, .call, .call_one, .array_type, .range, .ref_type, .fn_proto, .fn_proto_one => {},
+                    .identifier, .type_variable, .field_access, .call, .call_one, .array_type, .array_view_type, .range, .ref_type, .fn_proto, .fn_proto_one => {},
                     else => return error.UnsupportedSyntax,
                 }
                 const name = ast.tokenSlice(ast.firstToken(data.lhs));
@@ -239,9 +239,9 @@ fn checkSupported(ast: Ast) !void {
                 }
                 if (data.rhs != 0 and !fieldDefaultSupported(ast, data.rhs)) return error.UnsupportedSyntax;
             },
-            .array_type => {
+            .array_type, .array_view_type => {
                 switch (ast.nodes.items(.tag)[data.rhs]) {
-                    .type_variable, .field_access, .call, .call_one, .array_type, .range, .ref_type, .fn_proto, .fn_proto_one => continue,
+                    .type_variable, .field_access, .call, .call_one, .array_type, .array_view_type, .range, .ref_type, .fn_proto, .fn_proto_one => continue,
                     .identifier => {},
                     else => return error.UnsupportedSyntax,
                 }
@@ -673,7 +673,6 @@ test "unsupported syntax fails closed including nested expressions" {
         "let f: () -> void = loop true {break :outer 1}\n",
         "let f: () -> void = loop true {continue :outer}\n",
         "let f: () -> void = outer: {}\n",
-        "let x=&value.field\n",
 
         "let @\"x\"=1\n",
         "#!nov\nlet x=1\n",
@@ -918,6 +917,41 @@ test "array capability syntax formats nested types refs signatures and trailing 
     }
 }
 
+test "readonly array view syntax formats aliases signatures fields and casts idempotently" {
+    try expectFormatted("let A=&[int]\nlet B=&[[]mut int]\nlet C=&[`T]\nlet D=&[&[int]]", "let A = &[int]\nlet B = &[[]mut int]\nlet C = &[`T]\nlet D = &[&[int]]\n");
+    try expectFormatted("let S=struct{items:&[int],}\nlet f:(a:&[`T], b:&[]int, c:&mut int)->&[`T]=a\nlet x=@as(&[int],items)", "let S = struct {\n    items: &[int],\n}\nlet f: (a: &[`T], b: &[]int, c: &mut int) -> &[`T] = a\nlet x = @as(&[int], items)\n");
+    try expectFormatted("let A=&\n[\nint\n]", "let A = &[int]\n");
+    for ([_][:0]const u8{
+        "let A=&[&mut int]\nlet B=[]mut &[int]\nlet C=&[Option([]mut int)]\nlet D=&[(int)->int]",
+        "let A=& ; view\n[ ; child\n[]mut int ; close\n]",
+        "let f:(x:&[int])->&[int]={x}\nlet y=&owner\nlet z=&items[0]",
+    }) |source| {
+        const result = try format(std.testing.allocator, source);
+        defer std.testing.allocator.free(result);
+        try expectFormatted(source, result);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchFormatAllocationFailures, .{source});
+    }
+    for ([_][:0]const u8{ "let A:&mut [int]=x", "let A=&mut [int]", "let A=&[int", "let A=&[mut int]" }) |source| {
+        try std.testing.expectError(error.InvalidSource, format(std.testing.allocator, source));
+    }
+}
+
+test "readonly array view syntax structure distinguishes handle references and child types" {
+    var view = try Parser.parse(std.testing.allocator, "let A:&[int]=x");
+    defer view.deinit(std.testing.allocator);
+    var handle = try Parser.parse(std.testing.allocator, "let A:&[]int=x");
+    defer handle.deinit(std.testing.allocator);
+    try std.testing.expect(!sameStructure(view, handle));
+    const node = view.decl(view.rootDecls()[0]).ast.type_node;
+    const child = view.nodes.items(.data)[node].rhs;
+    var changed = try Parser.parse(std.testing.allocator, "let A:&[int]=x");
+    defer changed.deinit(std.testing.allocator);
+    changed.nodes.items(.data)[node].rhs = node;
+    try std.testing.expect(!sameStructure(view, changed));
+    changed.nodes.items(.data)[node].rhs = child;
+    try std.testing.expect(sameStructure(view, changed));
+}
+
 test "array capability syntax structure compares mutability not token indices" {
     var readonly = try Parser.parse(std.testing.allocator, "let A=[]int");
     defer readonly.deinit(std.testing.allocator);
@@ -947,18 +981,18 @@ test "local reference annotations format independently of binding mutability and
 
 test "every unsupported AST tag is rejected before rendering" {
     const supported = [_]Ast.Node.Tag{
-        .type_variable, .root,             .decl,               .identifier,        .number_literal,       .char_literal,   .string_literal,
-        .add,           .sub,              .mul,                .div,               .mod,                  .shl,            .shr,
-        .bit_and,       .bit_or,           .bit_xor,            .equal_equal,       .bang_equal,           .less_than,      .less_or_equal,
-        .greater_than,  .greater_or_equal, .bool_and,           .bool_or,           .ref_of,               .negation,       .bool_not,
-        .inferred_type, .bit_not,          .fn_proto_one,       .fn_proto,          .function_expr,        .call_one,       .call_one_comma,
-        .call,          .call_comma,       .block_two,          .block_two_newline, .block,                .block_newline,  .@"if",
-        .if_else,       .range,            .loop_range,         .loop_condition,    .loop_cont,            .loop_else,      .@"return",
-        .@"break",      .@"continue",      .assign,             .assign_add,        .assign_sub,           .assign_mul,     .assign_div,
-        .assign_mod,    .builtin_literal,  .array_type,         .array_init_two,    .array_init_two_comma, .array_init,     .array_init_comma,
-        .array_access,  .slice,            .field_access,       .in,                .match,                .match_case_one, .match_case,
-        .function_pipe, .container_decl,   .container_decl_arg, .struct_init,       .container_field,      .unwrap,         .enum_literal,
-        .attr_one,      .attr_decl_one,    .attr_decl,          .ref_type,          .deref,
+        .type_variable, .root,             .decl,               .identifier,        .number_literal,       .char_literal,    .string_literal,
+        .add,           .sub,              .mul,                .div,               .mod,                  .shl,             .shr,
+        .bit_and,       .bit_or,           .bit_xor,            .equal_equal,       .bang_equal,           .less_than,       .less_or_equal,
+        .greater_than,  .greater_or_equal, .bool_and,           .bool_or,           .ref_of,               .negation,        .bool_not,
+        .inferred_type, .bit_not,          .fn_proto_one,       .fn_proto,          .function_expr,        .call_one,        .call_one_comma,
+        .call,          .call_comma,       .block_two,          .block_two_newline, .block,                .block_newline,   .@"if",
+        .if_else,       .range,            .loop_range,         .loop_condition,    .loop_cont,            .loop_else,       .@"return",
+        .@"break",      .@"continue",      .assign,             .assign_add,        .assign_sub,           .assign_mul,      .assign_div,
+        .assign_mod,    .builtin_literal,  .array_type,         .array_init_two,    .array_init_two_comma, .array_init,      .array_init_comma,
+        .array_access,  .slice,            .field_access,       .in,                .match,                .match_case_one,  .match_case,
+        .function_pipe, .container_decl,   .container_decl_arg, .struct_init,       .container_field,      .unwrap,          .enum_literal,
+        .attr_one,      .attr_decl_one,    .attr_decl,          .ref_type,          .deref,                .array_view_type,
     };
     var ast = try Parser.parse(std.testing.allocator, "let x=1\n");
     defer ast.deinit(std.testing.allocator);
@@ -970,7 +1004,7 @@ test "every unsupported AST tag is rejected before rendering" {
             // This synthetic leaf has no valid child/label data for these tags.
             if (tag == .ref_of or tag == .container_decl or tag == .attr_one or tag == .container_field or tag == .builtin_literal or tag == .@"break" or tag == .@"continue" or tag == .assign or
                 tag == .assign_add or tag == .assign_sub or tag == .assign_mul or
-                tag == .assign_div or tag == .assign_mod or tag == .array_type or
+                tag == .assign_div or tag == .assign_mod or tag == .array_type or tag == .array_view_type or
                 tag == .array_init_two or tag == .array_init_two_comma or tag == .array_init or
                 tag == .array_init_comma or tag == .array_access or tag == .field_access or tag == .deref) continue;
             try checkSupported(ast);

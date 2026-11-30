@@ -297,10 +297,23 @@ independent owned array. This applies to every supported slice-bound form,
 including omitted bounds, negative bounds, and inclusive `..=` bounds. Mutability
 or context must not silently change a slice into a copy.
 
-The current compiler still emits copied slices; that is an implementation gap,
-not an alternative approved semantic mode. Owned growable arrays and borrowed
-views must remain distinct. View type syntax, escape/lifetime rules, and
-mutable-view construction still require a design decision before implementation.
+Approved initial design:
+- `&[T]` is a readonly borrowed view, distinct from owning `[]T` / `[]mut T` and
+  from `&[]T`, which borrows an array-handle binding. Mutable `&mut [T]` views and
+  their construction syntax remain deferred.
+- Views are local and call-scoped. Returning, capturing, storing in aggregates or
+  globals, and exposing them through the C ABI are unsupported initially.
+- Protect the whole snapshotted source object from mutation/resizing while a view
+  is live; do not infer disjoint regions. Rebinding the source binding does not
+  redirect an existing view.
+- Support indexing, iteration, `@len`, printing and `@clone(view)` to an owned
+  array. No append or clear through a view. Readonly collection helpers should
+  accept both owned arrays and views without implicit element copies.
+
+Implementation is underway. Parsing/formatting distinguish `&[T]` from `&[]T`
+and reject deferred mutable-view syntax. Runtime/lowering/borrow-proof and library
+integration are the next implementation step; retained copied slicing is not an
+alternative approved source contract.
 
 ## Large structs and unions: migrate call sites
 
