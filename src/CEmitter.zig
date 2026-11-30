@@ -5923,7 +5923,7 @@ const array_default_program =
     \\a.bytes += [65]
     \\@assert(b.rows[0][0]==1 and b.names[0]=="é\0" and @len(b.bytes)==0)
     \\let mut values=[a,b,R.[]]
-    \\let mut changed=values[1]
+    \\let mut changed=@clone(values[1])
     \\changed.rows[0]=[8]
     \\values[1]=changed
     \\@assert(values[0].rows[0][0]==9 and values[1].rows[0][0]==8 and values[2].rows[0][0]==1)
@@ -10101,15 +10101,15 @@ test "array union payload source free recursive copies precise roots printing fo
 
 test "array union payload captures references and shared closure environments forced GC O0 O3" {
     const source =
-        \\let U=union{some:[][]str,none,}
+        \\let U=union{some:[]mut []mut str,none,}
         \\let F=union{some:[]()->int,none,}
         \\let main:()={
         \\ let mut value:U=.some[[["a"+"b"]]]
-        \\ let saved=value
+        \\ let saved=@clone(value)
         \\ let snapshot=()->U {saved}
         \\ let replace=(){value=.none[]}
-        \\ let mut rows=match value {.some[a] => a
-        \\ .none=>@as([][]str,[])}
+        \\ let mut rows=match value {.some[a] => @clone(a)
+        \\ .none=>@as([]mut []mut str,[])}
         \\ let row=&rows[0]
         \\ row.*[0]="changed"
         \\ replace()
@@ -11016,14 +11016,14 @@ const array_example =
     \\let make: (n: int) -> []int = {@print(n)
     \\    [n, n + 10]}
     \\let combine: (first: []int, second: []int) -> []int = {
-    \\    let mut result: []int = first
+    \\    let mut result: []mut int = @clone(first)
     \\    result[0] = 99
     \\    @println(first[0], second[-1])
     \\    result += second
     \\    return result}
     \\let main: () -> void = {
-    \\    let mut numbers: []int = [1, 2, 3]
-    \\    let original: []int = numbers
+    \\    let mut numbers: []mut int = [1, 2, 3]
+    \\    let original: []int = @clone(numbers)
     \\    numbers[-1] = 30
     \\    numbers += numbers
     \\    @println(original[-1], numbers[2], numbers[-1], @len(numbers))
@@ -11167,7 +11167,7 @@ test "array concatenation compiler emitter allocation failures" {
 test "array concatenation runtime allocation failures preserve panic policy O0 O3" {
     const program = try arrayConcatenationTestProgram("let main:()={let result=[1]+[2]\n@assert(result[0]==1 and result[1]==2)}");
     defer test_gpa.free(program);
-    for (0..4) |budget| {
+    for (0..7) |budget| {
         const prefix = try std.fmt.allocPrint(test_gpa, "#include <stdlib.h>\nstatic unsigned allocations;\n" ++
             "static void *test_malloc(size_t n) {{ if (allocations == {d}) return NULL; ++allocations; return malloc(n); }}\n" ++
             "#define NOV_GC_MALLOC test_malloc\n#define NOV_GC_FREE free\n", .{budget});
@@ -11175,7 +11175,7 @@ test "array concatenation runtime allocation failures preserve panic policy O0 O
         const counted = try std.mem.concat(test_gpa, u8, &.{ prefix, program });
         defer test_gpa.free(counted);
         for ([_][]const u8{ "-O0", "-O3" }) |mode|
-            try compileAndRunMode(counted, "typedef int nonempty_translation_unit;", if (budget == 3) 0 else 1, "", if (budget == 3) "" else "panic: GC allocation failed\n", mode);
+            try compileAndRunMode(counted, "typedef int nonempty_translation_unit;", if (budget == 6) 0 else 1, "", if (budget == 6) "" else "panic: GC allocation failed\n", mode);
     }
 }
 
@@ -11661,12 +11661,13 @@ test "array membership scan allocates nothing ignores capacity and stops at firs
         test_gpa,
         "\nint main(void) {{\n" ++
             "int16_t data[] = {{-7, 2, 99}}; bool flags[] = {{false, true}};\n" ++
-            "nov_array empty = {{NULL, 0, 10}};\n" ++
+            "nov_shared_array_header empty_header = {{NULL, 0, 10}}, data_header = {{data, 2, 3}}, huge_header = {{data, UINTPTR_MAX, UINTPTR_MAX}}, flags_header = {{flags, 2, 2}};\n" ++
+            "nov_array empty = {{&empty_header}};\n" ++
             "if ({s}(1, empty)) return 1;\n" ++
-            "if ({s}(99, (nov_array){{data, 2, 3}})) return 2;\n" ++
-            "if (!{s}(-7, (nov_array){{data, UINTPTR_MAX, UINTPTR_MAX}})) return 3;\n" ++
-            "if (!{s}(2, (nov_array){{data, 2, 2}})) return 4;\n" ++
-            "if (!{s}(true, (nov_array){{flags, 2, 2}})) return 5;\n" ++
+            "if ({s}(99, (nov_array){{&data_header}})) return 2;\n" ++
+            "if (!{s}(-7, (nov_array){{&huge_header}})) return 3;\n" ++
+            "if (!{s}(2, (nov_array){{&data_header}})) return 4;\n" ++
+            "if (!{s}(true, (nov_array){{&flags_header}})) return 5;\n" ++
             "if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 6;\n" ++
             "nov_gc_shutdown(&nov_rt_heap); return 0; }}\n",
         .{ integer_helper, integer_helper, integer_helper, integer_helper, boolean_helper },
@@ -12920,11 +12921,10 @@ test "array extrema actual stdlib source free snapshots independent nested stora
         \\let low=Row.[key=1,items,run=yes]
         \\let high=Row.[key=2,items,run=yes]
         \\let selected=present(if maximum {std.array.max([low,high])} else {std.array.min([high,low])})
-        \\selected.items}
-        \\let main:()={let mut source:[]Row=[]
+        \\@clone(selected.items)}
+        \\let main:()={let mut source:[]mut Row=[]
         \\let mut calls:uint=0
         \\let run=()->bool{calls+=1
-        \\@clear(source)
         \\let garbage:[][]int=[[1],[2]]
         \\@assert(garbage[1][0]==2)
         \\true}
@@ -12932,10 +12932,14 @@ test "array extrema actual stdlib source free snapshots independent nested stora
         \\let b=Row.[key=1,items=[[1]],run]
         \\let c=Row.[key=2,items=[[2]],run]
         \\source=[a,b,c]
-        \\let low=std.array.min(source)
+        \\let lowInput=@clone(source)
+        \\@clear(source)
+        \\let low=std.array.min(lowInput)
         \\@assert(present(low).items==[[1]] and @len(source)==0 and calls==2)
         \\source=[b,a,c]
-        \\let high=std.array.max(source)
+        \\let highInput=@clone(source)
+        \\@clear(source)
+        \\let high=std.array.max(highInput)
         \\@assert(present(high).items==[[3]] and @len(source)==0 and calls==4)
         \\let mut changed=present(low)
         \\changed.items=[[9]]
@@ -13131,7 +13135,7 @@ test "array flatMap actual stdlib source free recursive copies forced GC O0 O3 a
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std=@import("std")
         \\let make:()->[][]int=[[1],[2]]
-        \\let duplicate:(items:[][]int)->[][]int=std.array.flatMap(items,(row){[row,row]})
+        \\let duplicate:(items:[][]int)->[][]int=std.array.flatMap(items,(row){[@clone(row),@clone(row)]})
     );
     defer test_gpa.free(library);
     try runApprovedHelperHarness(library,
@@ -13148,7 +13152,6 @@ test "array flatMap actual stdlib source free recursive copies forced GC O0 O3 a
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
         \\    b = nov_array_data(result);
         \\    if (((intptr_t *)nov_array_data(b[1]))[0] != 1) return 3;
-        \\    fail_allocations = 1;
         \\    if (nov_array_len(nov_duplicate((nov_array){0}))) return 4;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 5;
@@ -13162,6 +13165,12 @@ test "array flatMap actual stdlib source free recursive copies forced GC O0 O3 a
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1;
         \\    (void)nov_duplicate(input); return 0;
+        \\}
+    , true);
+    try runApprovedHelperHarness(library,
+        \\int main(void) {
+        \\    fail_allocations = 1;
+        \\    (void)nov_duplicate((nov_array){0}); return 0;
         \\}
     , true);
 }
@@ -13189,8 +13198,8 @@ test "array reduce actual stdlib source free recursive copies forced GC O0 O3 ru
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std=@import("std")
         \\let make:()->[][][]int=[[[1],[2]],[[3]]]
-        \\let reduce:(items:[][][]int)->[][]int=std.array.reduce(items,(a,b){a+b}).unwrapOr([])
-        \\let empty:()->bool=std.array.reduce(@as([]int,[]),(a,b){a+b}).isNone()
+        \\let reduce:(items:[][][]int)->[][]int=@clone(std.array.reduce(items,(a,b){a+b}).unwrapOr([]))
+        \\let empty:(items:[]int)->bool=std.array.reduce(items,(a,b){a+b}).isNone()
     );
     defer test_gpa.free(library);
     try runApprovedHelperHarness(library,
@@ -13210,7 +13219,7 @@ test "array reduce actual stdlib source free recursive copies forced GC O0 O3 ru
         \\    b = nov_array_data(result);
         \\    if (((intptr_t *)nov_array_data(b[0]))[0] != 1 || ((intptr_t *)nov_array_data(b[1]))[0] != 8) return 4;
         \\    fail_allocations = 1;
-        \\    if (!nov_empty()) return 5;
+        \\    if (!nov_empty((nov_array){0})) return 5;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 6;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -13361,10 +13370,12 @@ test "array findLastIndex actual stdlib source free reverse short circuit snapsh
 test "array count and array findLastIndex actual stdlib source free recursive callback copies forced GC O0 O3 runtime OOM" {
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std=@import("std")
-        \\@[extern("predicate_called")]
-        \\let predicateCalled:()->bool
-        \\let mutateRow:(row:[][]int)->bool={let mut first=row[0]
-        \\let mut last=row[1]
+        \\let mut calls:int=0
+        \\let predicateCalled:()->bool={calls+=1
+        \\true}
+        \\let getCalls:()->int=calls
+        \\let mutateRow:(row:[][]int)->bool={let mut first=@clone(row[0])
+        \\let mut last=@clone(row[1])
         \\first[0]=99
         \\last[0]=88
         \\@assert(first[0]==99 and last[0]==88 and row[0][0]!=99 and row[1][0]!=88)
@@ -13372,41 +13383,35 @@ test "array count and array findLastIndex actual stdlib source free recursive ca
         \\let make:()->[][][]int=[[[1],[2]],[[3],[4]]]
         \\let countRows:(items:[][][]int)->uint=std.array.count(items,mutateRow)
         \\let findRows:(items:[][][]int)->uint=std.array.findLastIndex(items,mutateRow).unwrapOr(99)
-        \\let empty:()->bool=std.array.count(@as([][][]int,[]),mutateRow)==0 and std.array.findLastIndex(@as([][][]int,[]),mutateRow).isNone()
+        \\let empty:(items:[][][]int)->bool=std.array.count(items,mutateRow)==0 and std.array.findLastIndex(items,mutateRow).isNone()
     );
     defer test_gpa.free(library);
-    const mutate =
-        \\static int calls;
-        \\bool predicate_called(void) { ++calls; return true; }
-    ;
-    const success = try std.mem.concat(test_gpa, u8, &.{
-        mutate,
+    const success =
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_array input = {0};
         \\    void **roots[] = {&input.object}; nov_gc_roots frame = {0};
         \\    nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make();
-        \\    if (nov_countRows(input) != 2 || calls != 2) return 1;
-        \\    if (nov_findRows(input) != 1 || calls != 3) return 2;
+        \\    if (nov_countRows(input) != 2 || nov_getCalls() != 2) return 1;
+        \\    if (nov_findRows(input) != 1 || nov_getCalls() != 3) return 2;
         \\    nov_array *a = nov_array_data(input), *first = nov_array_data(a[0]), *last = nov_array_data(a[1]);
         \\    if (((intptr_t *)nov_array_data(first[0]))[0] != 1 || ((intptr_t *)nov_array_data(first[1]))[0] != 2) return 3;
         \\    if (((intptr_t *)nov_array_data(last[0]))[0] != 3 || ((intptr_t *)nov_array_data(last[1]))[0] != 4) return 4;
         \\    fail_allocations = 1;
-        \\    if (!nov_empty() || calls != 3) return 5;
+        \\    if (!nov_empty((nov_array){0}) || nov_getCalls() != 3) return 5;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 6;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
         \\}
         \\
-    });
-    defer test_gpa.free(success);
+    ;
     try runApprovedHelperHarness(library, success, false);
     for ([_][]const u8{ "countRows", "findRows" }) |name| {
         const harness = try std.fmt.allocPrint(
             test_gpa,
-            "{s}\nint main(void) {{ nov_array input = {{0}}; void **roots[] = {{&input.object}}; nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 1); nov_rt_heap.collect_every_allocation = 1; input = nov_make(); fail_allocations = 1; (void)nov_{s}(input); return 0; }}\n",
-            .{ mutate, name },
+            "int main(void) {{ nov_array input = {{0}}; void **roots[] = {{&input.object}}; nov_gc_roots frame = {{0}}; nov_gc_push(&nov_rt_heap, &frame, roots, 1); nov_rt_heap.collect_every_allocation = 1; input = nov_make(); fail_allocations = 1; (void)nov_{s}(input); return 0; }}\n",
+            .{name},
         );
         defer test_gpa.free(harness);
         try runApprovedHelperHarness(library, harness, true);
@@ -13440,7 +13445,7 @@ test "array reverse actual stdlib source free recursive copies forced GC O0 O3 a
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std=@import("std")
         \\let make:()->[][]int=[[1],[2]]
-        \\let reverse:(items:[][]int)->[][]int=std.array.reverse(items)
+        \\let reverse:(items:[][]int)->[][]int=@clone(std.array.reverse(items))
     );
     defer test_gpa.free(library);
     try runApprovedHelperHarness(library,
@@ -13457,7 +13462,6 @@ test "array reverse actual stdlib source free recursive copies forced GC O0 O3 a
         \\    input = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
         \\    b = nov_array_data(result);
         \\    if (((int64_t *)nov_array_data(b[1]))[0] != 1) return 3;
-        \\    fail_allocations = 1;
         \\    if (nov_array_len(nov_reverse((nov_array){0}))) return 4;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 5;
@@ -13471,6 +13475,12 @@ test "array reverse actual stdlib source free recursive copies forced GC O0 O3 a
         \\    nov_gc_roots frame = {0}; nov_gc_push(&nov_rt_heap, &frame, roots, 1);
         \\    input = nov_make(); fail_allocations = 1;
         \\    (void)nov_reverse(input); return 0;
+        \\}
+    , true);
+    try runApprovedHelperHarness(library,
+        \\int main(void) {
+        \\    fail_allocations = 1;
+        \\    (void)nov_reverse((nov_array){0}); return 0;
         \\}
     , true);
 }
@@ -13904,16 +13914,16 @@ const array_sort_source_free =
     \\let make: () -> []Row = [row(), Row.[key = 1, name = "b" + "!", values = [[10]]], Row.[key = 2, name = "c" + "!", values = [[21]]], Row.[key = 1, name = "d" + "!", values = [[11]]]]
     \\let sort: (items: []Row) -> []Row = {
     \\    let captured = "retained" + " comparator"
-    \\    let mut seen: []str = []
-    \\    let sorted = std.array.sort(items, (a: Row, b: Row) -> bool {
+    \\    let mut seen: []mut str = []
+    \\    let sorted = std.array.sort(@clone(items), (a: Row, b: Row) -> bool {
     \\        seen += [a.name + b.name]
     \\        @assert(captured == "retained comparator" and @len(seen[-1]) == 4)
     \\        a.key < b.key
     \\    })
     \\    @assert(@len(seen) == 5)
-    \\    sorted
+    \\    @clone(sorted)
     \\}
-    \\let nested: (items: [][]int) -> [][]int = std.array.sort(items, (a: []int, b: []int) -> bool {a[0] < b[0]})
+    \\let nested: (items: [][]int) -> [][]int = @clone(std.array.sort(items, (a: []int, b: []int) -> bool {a[0] < b[0]}))
 ;
 
 fn emitArraySortSourceFree(allocator: std.mem.Allocator, row_type: *Ir.TypeId) ![]u8 {
@@ -14018,11 +14028,12 @@ test "array sort actual stdlib source free recursive backing runtime OOM O0 O3" 
 test "array sort actual stdlib source free allocating comparator runtime OOM O0 O3" {
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std = @import("std")
-        \\@[extern("sort_fail_allocations")]
-        \\let fail: () -> void
+        \\let mut comparisons:int=0
+        \\let fail: () -> void = {comparisons+=1}
+        \\let comparisonStarted:()->bool=comparisons>0
         \\let exercise: () = {
         \\    let captured = "retained" + " capture"
-        \\    let mut seen: []str = []
+        \\    let mut seen: []mut str = []
         \\    let result = std.array.sort(@as([]int, [2, 1]), (a: int, b: int) -> bool {
         \\        @assert(captured == "retained capture")
         \\        fail()
@@ -14032,13 +14043,24 @@ test "array sort actual stdlib source free allocating comparator runtime OOM O0 
         \\}
     );
     defer test_gpa.free(library);
-    try runApprovedHelperHarness(library,
-        \\void sort_fail_allocations(void) { fail_allocations = 1; }
+    const allocator =
+        \\#include <stdlib.h>
+        \\static int comparator_started(void);
+        \\static void *test_malloc(size_t n) { return comparator_started() ? NULL : malloc(n); }
+        \\#define NOV_GC_MALLOC test_malloc
+        \\#define NOV_GC_FREE free
+    ;
+    const harness =
+        \\static int comparator_started(void) { return nov_comparisonStarted(); }
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
         \\    nov_exercise(); return 2;
         \\}
-    , true);
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ allocator, library, harness });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 1, "", "panic: GC allocation failed\n", mode);
 }
 
 const array_selection_source_free =
@@ -16135,8 +16157,8 @@ const inferred_example =
     \\    let callback = mark
     \\    let result = callback(value)
     \\    let ready = true
-    \\    let mut values = make(result)
-    \\    let original = values
+    \\    let mut values = @clone(make(result))
+    \\    let original = @clone(values)
     \\    values[0] += 1
     \\    values += [result]
     \\    @println(1 + {let inner = result
@@ -16164,7 +16186,7 @@ const inferred_arrays =
     \\    let mut count: int = 0
     \\    let mut a = [0, mark(7), {count += 1
     \\        mark(8)}]
-    \\    let original = a
+    \\    let original = @clone(a)
     \\    a[0] += {let temporary = [0, make(9)[0]]
     \\        temporary[-1]}
     \\    a += [count]
@@ -16210,7 +16232,7 @@ test "array element compound arithmetic wraps at every approved width" {
         const signed = name[0] == 'i';
         const bits = if (std.mem.eql(u8, name, "int") or std.mem.eql(u8, name, "uint")) Ir.native_pointer_bits else try std.fmt.parseInt(u16, name[1..], 10);
         const maximum = (@as(u128, 1) << @intCast(bits - @as(u16, if (signed) 1 else 0))) - 1;
-        try source.writer.print("{{let mut a: []{s} = [{d}]\na[-1] += 1\n@println(a[0])\na[0] -= 1\n@println(a[0])\na[0] *= 2\n@println(a[0])\n", .{ name, maximum });
+        try source.writer.print("{{let mut a: []mut {s} = [{d}]\na[-1] += 1\n@println(a[0])\na[0] -= 1\n@println(a[0])\na[0] *= 2\n@println(a[0])\n", .{ name, maximum });
         if (signed) {
             try output.writer.print("-{d}\n{d}\n-2\n", .{ maximum + 1, maximum });
             try source.writer.print("a[0] = -{d}\na[0] /= -1\n@println(a[0])\na[0] %= -1\n@println(a[0])\n", .{maximum + 1});
@@ -16261,51 +16283,79 @@ test "struct field compound arithmetic wraps at every approved width" {
 
 const array_compound_effects =
     \\let early: (c: bool) -> int = {
-    \\    let mut a: []int = [10]
-    \\    a[0] += if c {a = [88]
-    \\        return a[0]} else {2}
-    \\    a[0]}
+    \\    let mut a: []mut int = [10]
+    \\    a[0] += if c {
+    \\        a = [88]
+    \\        return a[0]
+    \\    } else { 2 }
+    \\    a[0]
+    \\}
     \\let index_return: () -> int = {
-    \\    let mut a: []int = []
-    \\    a[{return 7}] += { @print(false)
-    \\        1}
+    \\    let mut a: []mut int = []
+    \\    a[{ return 7 }] += {
+    \\        @print(false)
+    \\        1
+    \\    }
     \\}
     \\let main: () -> void = {
-    \\    let mut a: []int = [10, 20]
-    \\    let copy: []int = a
+    \\    let mut a: []mut int = [10, 20]
+    \\    let target: []mut int = a
+    \\    let copy: []int = @clone(a)
     \\    let mut count: int = 0
-    \\    a[{count += 1
+    \\    a[{
+    \\        count += 1
     \\        @print(count)
     \\        a = [90]
-    \\        0 - 1}] += {let scratch: []int = [3]
+    \\        0 - 1
+    \\    }] += {
+    \\        let scratch: []int = [3]
     \\        @print(a[0])
     \\        a = []
-    \\        scratch[0]}
-    \\    @println(a[0], a[-1], @len(a), copy[-1], count)
-    \\    a[-2] += {a[-1] = 99
+    \\        scratch[0]
+    \\    }
+    \\    @assert(@len(a) == 0)
+    \\    @println(target[0], target[-1], @len(target), copy[-1], count)
+    \\    a = target
+    \\    a[-2] += {
+    \\        a[-1] = 99
     \\        a[0] = 80
-    \\        2}
+    \\        2
+    \\    }
     \\    @println(a[0], a[-1])
-    \\    a[-1] = {a = [77]
-    \\        5}
-    \\    @println(a[0], a[-1], @len(a))
+    \\    a[-1] = {
+    \\        a = [77]
+    \\        5
+    \\    }
+    \\    @assert(@len(a) == 1 and a[0] == 77)
+    \\    @println(target[0], target[-1], @len(target))
+    \\    a = target
     \\    let mut n: int = 0
     \\    loop n < 4 {
     \\        n += 1
-    \\        a[0] *= if n == 1 {a = [6, 7]
-    \\            continue} else if n == 3 {a[0] = 9
-    \\            break} else {let temp: []int = [2]
-    \\            temp[0]}
+    \\        a[0] *= if n == 1 {
+    \\            a = [6, 7]
+    \\            continue
+    \\        } else if n == 3 {
+    \\            a[0] = 9
+    \\            break
+    \\        } else {
+    \\            let temp: []int = [2]
+    \\            temp[0]
+    \\        }
     \\    }
     \\    @println(n, a[0], a[-1])
-    \\    loop true {a[{break}] += 1}
-    \\    loop n < 5 {n += 1
-    \\        a[{continue}] -= 1}
+    \\    loop true {
+    \\        a[{ break }] += 1
+    \\    }
+    \\    loop n < 5 {
+    \\        n += 1
+    \\        a[{ continue }] -= 1
+    \\    }
     \\    @println(a[0], n, early(true), early(false), index_return())
     \\}
 ;
 
-const array_compound_output = "19010 23 2 20 1\n12 23\n12 5 2\n3 9 7\n9 5 88 12 7\n";
+const array_compound_output = "19010 23 2 20 1\n12 99\n12 5 2\n3 9 7\n9 5 88 12 7\n";
 
 test "array compound stores share one pre-index snapshot and skip stores on terminal paths" {
     const c = try arrayTestProgram(array_compound_effects);
@@ -16316,7 +16366,7 @@ test "array compound stores share one pre-index snapshot and skip stores on term
 test "array compound bounds precede RHS while plain replacement bounds follow RHS" {
     for ([_][]const u8{ "0", "1", "-2", if (Ir.native_pointer_bits == 64) "-9223372036854775808" else "-2147483648" }) |index| {
         for ([_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=" }) |op| {
-            const source = try std.fmt.allocPrint(test_gpa, "let main: () -> void = {{let mut a: []int = {s}\na[{{@print(true)\n0 + {s}}}] {s} {{@print(false)\nreturn}}}}", .{ if (std.mem.eql(u8, index, "0")) "[]" else "[1]", index, op });
+            const source = try std.fmt.allocPrint(test_gpa, "let main: () -> void = {{let mut a: []mut int = {s}\na[{{@print(true)\n0 + {s}}}] {s} {{@print(false)\nreturn}}}}", .{ if (std.mem.eql(u8, index, "0")) "[]" else "[1]", index, op });
             defer test_gpa.free(source);
             const c = try arrayTestProgram(source);
             defer test_gpa.free(c);
@@ -16324,14 +16374,14 @@ test "array compound bounds precede RHS while plain replacement bounds follow RH
             for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(c, "typedef int nonempty_translation_unit;", if (plain) 0 else 1, if (plain) "truefalse" else "true", if (plain) "" else "panic: array index out of bounds\n", mode);
         }
     }
-    const plain = try arrayTestProgram("let main: () -> void = {let mut a: []int = []\na[0] = {@print(true)\n1}}");
+    const plain = try arrayTestProgram("let main: () -> void = {let mut a: []mut int = []\na[0] = {@print(true)\n1}}");
     defer test_gpa.free(plain);
     try compileAndRunExpected(plain, "typedef int nonempty_translation_unit;", 1, "true", "panic: array index out of bounds\n");
 }
 
 test "array compound division and remainder by zero panic after RHS effects" {
     for ([_][]const u8{ "/=", "%=" }) |op| {
-        const source = try std.fmt.allocPrint(test_gpa, "let main: () -> void = {{let mut a: []i8 = [7]\na[-1] {s} {{a = []\n@print(true)\n0}}}}", .{op});
+        const source = try std.fmt.allocPrint(test_gpa, "let main: () -> void = {{let mut a: []mut i8 = [7]\na[-1] {s} {{a = []\n@print(true)\n0}}}}", .{op});
         defer test_gpa.free(source);
         const c = try arrayTestProgram(source);
         defer test_gpa.free(c);
@@ -16344,7 +16394,7 @@ test "arrays support every approved integer element type" {
     defer source.deinit();
     try source.writer.writeAll("let main: () -> void = {\n");
     for ([_][]const u8{ "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "int", "uint" }) |name| {
-        try source.writer.print("{{let mut a: []{s} = [0, 1,]\na[0] = 2\na += []\n@println(a[0], a[-1], @len(a))}}\n", .{name});
+        try source.writer.print("{{let mut a: []mut {s} = [0, 1,]\na[0] = 2\na += []\n@println(a[0], a[-1], @len(a))}}\n", .{name});
     }
     try source.writer.writeAll("}");
     const c = try arrayTestProgram(source.written());
@@ -16364,8 +16414,8 @@ test "array evaluation snapshots arguments and evaluates allocating bases and in
         \\let pair: (a: []int, b: []int) -> int = a[0] + b[0]
         \\let main: () -> void = {
         \\    @println(make()[index()])
-        \\    let mut a: []int = [1]
-        \\    @println(pair(a, {a[0] = 99
+        \\    let mut a: []mut int = [1]
+        \\    @println(pair(@clone(a), {a[0] = 99
         \\        [2]}), a[0])
         \\    a[index()] = {let scratch: []bool = [true]
         \\        @print(scratch[0])
@@ -16396,9 +16446,9 @@ test "array roots survive nested loops conditional merges early returns and argu
         \\}
         \\let pair: (a: []int, b: []int) -> int = a[-1] + b[-1]
         \\let main: () -> void = {
-        \\    let mut a: []int = [1, 2]
-        \\    let mut b: []int = []
-        \\    b = a
+        \\    let mut a: []mut int = [1, 2]
+        \\    let mut b: []mut int = []
+        \\    b = @clone(a)
         \\    a[0] = 7
         \\    b[1] = 9
         \\    @println(a[0], a[1], b[0], b[1])

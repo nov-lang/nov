@@ -6775,7 +6775,7 @@ fn testArrayClearOwnership(allocator: std.mem.Allocator) !void {
     const span: Span = .{ .start = 0, .end = 0 };
     const unit = try ir.internType(.void);
     const integer = try ir.internType(.{ .integer = .{ .signedness = .signed, .bits = native_pointer_bits } });
-    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
     const record = try ir.internAnonymousRecord(&.{.{ .name = "items", .ty = array, .span = span }}, false);
     const signature = try ir.internType(.{ .function = .{ .params = &.{record}, .result = unit } });
     const function = try ir.addFunction("clear", signature, span);
@@ -6828,7 +6828,7 @@ test "array_clear cannot expose private region slots or capabilities" {
     defer t.ir.deinit();
     const ins = ReferenceTests.ins;
     const id = ReferenceTests.id;
-    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer, .mutable = true } });
     var instructions = [_]Instruction{
         ins(t.boolean, .{ .parameter = 0 }),
         ins(array, .{ .array_literal = &.{} }),

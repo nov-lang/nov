@@ -6652,6 +6652,82 @@ test "shared ordinary arrays transfer handles and extend snapshotted objects wit
     try std.testing.expect(immutable_captures >= 2);
 }
 
+test "array compound lowering retains pre-index handles without owner writeback" {
+    for ([_][]const u8{ "+=", "-=", "*=", "/=", "%=" }) |operator| {
+        const source = try std.fmt.allocPrint(std.testing.allocator,
+            \\let update:()={{let mut a:[]mut int=[10,20]
+            \\let alias:[]mut int=a
+            \\a[{{a=[90]
+            \\0 - 1}}]{s}{{a=[]
+            \\3}}
+            \\@print(alias)}}
+            \\let terminal_index:()->int={{let mut a:[]mut int=[]
+            \\a[{{return 7}}]{s}3}}
+            \\let terminal_rhs:()->int={{let mut a:[]mut int=[10]
+            \\a[0]{s}{{a=[]
+            \\return 7}}}}
+        , .{ operator, operator, operator });
+        defer std.testing.allocator.free(source);
+        var module = try Module.init(std.testing.allocator, "compound-handles.nov", source);
+        defer module.deinit();
+        errdefer std.debug.print("compound handles: {any}\n", .{module.diagnostics.items});
+        var result = try Lowering.lower(&module);
+        defer result.deinit();
+        try std.testing.expect(!module.hasErrors());
+        try std.testing.expect(result.lowering_complete);
+        try result.ir.verify();
+        var functions: usize = 0;
+        for (result.ir.functions.items) |function| {
+            const body = function.body orelse continue;
+            functions += 1;
+            var stores: [2]usize = undefined;
+            var store_count: usize = 0;
+            var read: ?usize = null;
+            var sets: usize = 0;
+            for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+                .array_clone, .value_clone => return error.UnexpectedImplicitClone,
+                .local_store => {
+                    try std.testing.expect(store_count < stores.len);
+                    stores[store_count] = i;
+                    store_count += 1;
+                },
+                .array_index => {
+                    try std.testing.expect(read == null);
+                    read = i;
+                },
+                .array_set => |set| {
+                    sets += 1;
+                    try std.testing.expect(std.mem.eql(u8, function.name, "update"));
+                    try std.testing.expectEqual(@as(usize, 2), store_count);
+                    const load = body.instructions[read.?].op.array_index;
+                    try std.testing.expectEqual(load.array, set.array);
+                    try std.testing.expectEqual(load.index, set.index);
+                    try std.testing.expect(body.instructions[@backingInt(set.array)].op == .local_load);
+                    try std.testing.expect(@backingInt(set.array) < stores[0]);
+                    try std.testing.expect(stores[0] < @backingInt(set.index));
+                    try std.testing.expect(@backingInt(set.index) < read.?);
+                    try std.testing.expect(read.? < stores[1]);
+                    try std.testing.expect(stores[1] < @backingInt(set.value));
+                    try std.testing.expect(@backingInt(set.value) < i);
+                    try std.testing.expectEqual(read.?, @as(usize, @backingInt(body.instructions[@backingInt(set.value)].op.binary.lhs)));
+                    for (body.instructions[i + 1 ..]) |later| switch (later.op) {
+                        .local_store, .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+                        else => {},
+                    };
+                },
+                else => {},
+            };
+            if (std.mem.eql(u8, function.name, "update")) {
+                try std.testing.expectEqual(@as(usize, 1), sets);
+            } else {
+                try std.testing.expectEqual(@as(usize, 0), sets);
+                try std.testing.expectEqual(!std.mem.eql(u8, function.name, "terminal_index"), read != null);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 3), functions);
+    }
+}
+
 test "shared ordinary arrays allow inferred safe callbacks with captured owners" {
     var module = try Module.init(std.testing.allocator, "shared-safe-callback.nov",
         \\let invoke:(callback:()->uint)->uint=callback()

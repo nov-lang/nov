@@ -113,6 +113,14 @@ struct/union reference-callsite audit remain pending.
   Focused reference-parameter (14), rebinding (11), explicit-reference (5) and
   field-autoderef (5) tests pass, as does the full CLI suite. The broader automatic
   method-dereference unit filter exceeded 120 seconds; no pass is claimed for it.
+- Older clear/default/collection backend fixtures now use explicit clones for
+  detached snapshots, shared-array C layouts and known Nov callback instrumentation.
+  Compound stores retain the pre-index object without restoring a rebound binding;
+  sibling writes through that shared object remain visible. The stdlib guide now
+  documents shallow transfers, readonly overlap and the copied-slice gap.
+  All 6 `array_clear`, 9 default-frontend and 64 of 65 array-backend tests pass;
+  the remaining allocation-retry test exposes missing GC retry for clone memo
+  scratch allocation. Full CLI passes; broad backend validation timed out at 120s.
 
 ## Approved value semantics
 
