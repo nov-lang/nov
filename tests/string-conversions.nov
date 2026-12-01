@@ -11,7 +11,7 @@ let std = @import("std")
 let Utf8Error = std.string.Utf8Error
 let TextResult = std.Result(str, Utf8Error)
 
-let expectValid: (bytes: []u8, expected: str) = {
+let expectValid: (bytes: &[u8], expected: str) = {
     let text = match std.string.fromBytes(bytes) {
         .ok[value] => value
         .err => { @panic("valid UTF-8 rejected") }
@@ -24,7 +24,7 @@ let expectValid: (bytes: []u8, expected: str) = {
     }
 }
 
-let expectInvalid: (bytes: []u8) = {
+let expectInvalid: (bytes: &[u8]) = {
     match std.string.fromBytes(bytes) {
         .ok => @panic("invalid UTF-8 accepted")
         .err[error] => match error {
@@ -175,7 +175,7 @@ let source_scope_and_gc_churn: () = {
     expectValid(bytes, "é😀\0")
 }
 
-let decorate: (bytes: []u8) -> TextResult = {
+let decorate: (bytes: &[u8]) -> TextResult = {
     let text = std.string.fromBytes(bytes).!
     .ok["[{text}]"]
 }
@@ -183,7 +183,7 @@ let decorate: (bytes: []u8) -> TextResult = {
 @[test]
 let propagation_error_matching_and_first_class_wrappers: () = {
     let encode: (str) -> []u8 = std.string.toBytes
-    let decode: ([]u8) -> TextResult = std.string.fromBytes
+    let decode: (&[u8]) -> TextResult = std.string.fromBytes
     let sameEncode: @TypeOf(std.string.toBytes) = encode
     let sameDecode: @TypeOf(std.string.fromBytes) = decode
     let bytes: @TypeOf(std.string.toBytes("é")) = sameEncode("é")
@@ -199,6 +199,41 @@ let propagation_error_matching_and_first_class_wrappers: () = {
             }
         }
     }
+}
+
+@[test]
+let borrowed_windows_validate_only_selected_bytes: () = {
+    let bytes: []u8 = [0xFF, 0x41, 0, 0xC3, 0xA9, 0xF0, 0x9F, 0x98, 0x80, 0xFF]
+    let view = bytes[1..9]
+    expectValid(view, "A\0é😀")
+    expectValid(view[2..4], "é")
+    expectValid(bytes[1..1], "")
+    expectValid(bytes[10..], "")
+    expectInvalid(view[3..])
+    expectInvalid(view[..3])
+    @assert(@stringFromBytes(view) == "A\0é😀")
+    @assert(@stringFromBytes(view[2..4]) == "é")
+    @assert(@stringFromBytes(bytes[10..]) == "")
+    @assert(decorate(view).unwrapOr("bad") == "[A\0é😀]")
+}
+
+@[test]
+let borrowed_conversion_snapshot_rebinding_and_query: () = {
+    let mut bytes: []mut u8 = [0xFF, 0xC3, 0xA9, 0]
+    let view = bytes[1..]
+    bytes = [0x41]
+    let text = std.string.fromBytes(view).unwrapOr("bad")
+    let direct = @stringFromBytes(view)
+    @assert(text == "é\0" and direct == text and bytes[0] == 0x41)
+    let mut source: []mut u8 = [0x41, 0xC3, 0xA9]
+    let window = source[1..]
+    let snapshot = std.string.fromBytes(window).unwrapOr("bad")
+    source[1] = 0xFF
+    @assert(snapshot == "é")
+    let query: @TypeOf(std.string.fromBytes(source[1..])) = .err[ .invalidUtf8 ]
+    let builtinQuery: @TypeOf(@stringFromBytes(source[1..])) = "not evaluated"
+    source[0] = 0x42
+    @assert(query.isErr() and builtinQuery == "not evaluated" and source[0] == 0x42)
 }
 
 let main: () = {

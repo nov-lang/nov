@@ -1000,7 +1000,12 @@ fn testStringByteBuiltinInference(allocator: std.mem.Allocator) !void {
         \\let f=apply(a,(bytes)->str {@stringFromBytes(bytes)})
         \\let local=(s){@stringToBytes(s)}
         \\let g:[]u8=local("g")
-        \\@println(a,b,c,d,e,f,g,quoted("q"))}
+        \\let view:&[u8]=a
+        \\let h:str=decode(view)
+        \\let i:str=decode(view[0..1])
+        \\let j:str=decode(if true {view} else {a[..]})
+        \\let query:@TypeOf(decode(view))=""
+        \\@println(a,b,c,d,e,f,g,h,i,j,query,quoted("q"))}
     );
     defer module.deinit();
     errdefer if (module.hasErrors()) {
@@ -1022,6 +1027,8 @@ test "string byte conversion generic constraints reject inexact types" {
     for ([_][]const u8{
         "let encode:(x:`T)->[]u8=@stringToBytes(x)\nlet main:()={@println(encode([1]))}",
         "let decode:(x:`T)->str=@stringFromBytes(x)\nlet main:()={@println(decode(@as([]u16,[1])))}",
+        "let decode:(x:`T)->str=@stringFromBytes(x)\nlet main:()={@println(decode(@as([]u16,[1])[..]))}",
+        "let decode:(x:`T)->@TypeOf(@stringFromBytes(x))=\"\"\nlet main:()={@println(decode(@as([]i8,[1])[..]))}",
         "let id:(x:`T)->`T=x\nlet main:()={let b:[]u16=id(@stringToBytes(\"a\"))\n}",
         "let id:(x:`T)->`T=x\nlet main:()={let b:[]u8=id(@stringFromBytes([97]))\n}",
     }) |source| {
@@ -1029,6 +1036,7 @@ test "string byte conversion generic constraints reject inexact types" {
         defer module.deinit();
         var sema = try Lowering.lower(&module);
         defer sema.deinit();
+        errdefer std.debug.print("invalid string byte generic source: {s}\n", .{source});
         try std.testing.expect(module.hasErrors());
         try std.testing.expect(!sema.lowering_complete);
     }
@@ -6046,9 +6054,16 @@ const Solver = struct {
                     const bytes = try self.ir.internType(.{ .array = .{ .child = try self.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } }) } });
                     const to_bytes = std.mem.eql(u8, callee_name, "@stringToBytes");
                     const operand = try self.fromType(if (to_bytes) string else bytes, span, 0);
-                    const value = try self.expressionExpected(frame, call.ast.args[0], operand, depth + 1);
+                    // Do not impose an owned-array context on view-valued merges.
+                    // Unifying the child below still contextually types byte literals.
+                    const value = if (to_bytes)
+                        try self.expressionExpected(frame, call.ast.args[0], operand, depth + 1)
+                    else
+                        try self.expression(frame, call.ast.args[0], depth + 1);
                     if (root(value).value == .never) return value;
-                    try self.unifyValue(operand, value, span);
+                    if (!to_bytes and root(value).value == .array_view) {
+                        try self.unify(root(operand).value.array.child, root(value).value.array_view, span, 0);
+                    } else try self.unifyValue(operand, value, span);
                     return self.fromType(if (to_bytes) bytes else string, span, 0);
                 }
                 if (self.querying and ((std.mem.eql(u8, callee_name, "@panic") and call.ast.args.len != 1) or (std.mem.eql(u8, callee_name, "@assert") and (call.ast.args.len == 0 or call.ast.args.len > 2)))) {

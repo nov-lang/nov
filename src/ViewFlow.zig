@@ -189,7 +189,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                 .array_index => |index| if (isView(ir, body, index.array)) {
                     set(scratch, @backingInt(index.array));
                 },
-                .array_len, .iteration_len, .value_clone, .to_string => |v| if (isView(ir, body, v)) {
+                .array_len, .iteration_len, .value_clone, .to_string, .bytes_to_string => |v| if (isView(ir, body, v)) {
                     set(scratch, @backingInt(v));
                 },
                 .iteration_equal_length => |pair| {

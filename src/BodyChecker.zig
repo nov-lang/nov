@@ -6170,7 +6170,15 @@ const Context = struct {
                     const string = try self.ir.internType(.string);
                     const bytes = try self.byteArrayType();
                     const result = if (to_bytes) bytes else string;
-                    if (try self.expression(call.ast.args[0], .{ .ty = if (to_bytes) string else bytes }, depth + 1) == null) return null;
+                    const input = blk: {
+                        if (to_bytes) break :blk string;
+                        if (try self.probe(call.ast.args[0], depth + 1)) |known| {
+                            if (self.ir.getType(known.ty).? == .array_view)
+                                break :blk try self.ir.internType(.{ .array_view = self.ir.getType(bytes).?.array.child });
+                        }
+                        break :blk bytes;
+                    };
+                    if (try self.expression(call.ast.args[0], .{ .ty = input }, depth + 1) == null) return null;
                     if (self.terminated) return if (expected) |want| want.ty else result;
                     return self.fit(result, expected, node);
                 }
@@ -10793,10 +10801,16 @@ fn testStringByteConversions(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "string-byte-conversions.nov",
         \\let encode:(s:str)->[]u8=@stringToBytes(s)
         \\let decode:(b:[]u8)->str=@stringFromBytes(b)
+        \\let viewDecode:(b:&[u8])->str=@stringFromBytes(b)
         \\let main:()={let bytes=@stringToBytes("hé\0")
         \\let text=@stringFromBytes(bytes)
         \\let empty=@stringFromBytes([])
-        \\@println(text,empty,encode(text),decode(bytes))}
+        \\let mut writable:[]mut u8=[97,98]
+        \\let copied=@stringFromBytes(writable)
+        \\let view:&[u8]=bytes
+        \\let sub=@stringFromBytes(view[0..1])
+        \\let merged=@stringFromBytes(if true {view} else {writable[..]})
+        \\@println(text,empty,encode(text),decode(bytes),viewDecode(view),copied,sub,merged)}
     );
     defer module.deinit();
     var sema = try Lowering.lower(&module);
@@ -10810,6 +10824,7 @@ fn testStringByteConversions(allocator: std.mem.Allocator) !void {
     var conversions: usize = 0;
     for (sema.ir.functions.items) |function| {
         for (function.body.?.instructions, 0..) |instruction, index| {
+            try std.testing.expect(instruction.op != .value_clone and instruction.op != .array_clone);
             const operand = switch (instruction.op) {
                 .string_to_bytes, .bytes_to_string => |value| value,
                 else => continue,
@@ -10819,7 +10834,7 @@ fn testStringByteConversions(allocator: std.mem.Allocator) !void {
             conversions += 1;
         }
     }
-    try std.testing.expectEqual(@as(usize, 5), conversions);
+    try std.testing.expectEqual(@as(usize, 9), conversions);
 }
 
 test "string byte conversion builtins lower exact typed copy operations under OOM" {
@@ -10855,9 +10870,10 @@ test "len builtin validates exact operands and removes only synthetic fields" {
 }
 test "string byte conversion builtins reject arity and inexact operands including TypeOf" {
     for ([_][]const u8{
-        "@stringToBytes()",                "@stringToBytes(\"a\",\"b\")", "@stringFromBytes()",            "@stringFromBytes([],[])",
-        "@stringToBytes(1)",               "@stringToBytes(['a'])",       "@stringFromBytes(\"a\")",       "@stringFromBytes(@as([]u16,[1]))",
-        "@stringFromBytes(@as([]i8,[1]))", "@stringFromBytes(['a'])",     "@stringToBytes(@as([]u8,[1]))", "@stringFromBytes(256)",
+        "@stringToBytes()",                     "@stringToBytes(\"a\",\"b\")",         "@stringFromBytes()",            "@stringFromBytes([],[])",
+        "@stringToBytes(1)",                    "@stringToBytes(['a'])",               "@stringFromBytes(\"a\")",       "@stringFromBytes(@as([]u16,[1]))",
+        "@stringFromBytes(@as([]i8,[1]))",      "@stringFromBytes(['a'])",             "@stringToBytes(@as([]u8,[1]))", "@stringFromBytes(256)",
+        "@stringFromBytes(@as([]u16,[1])[..])", "@stringFromBytes(@as([]i8,[1])[..])", "@stringFromBytes(['a'][..])",   "@stringFromBytes([@as([]u8,[1])[..]][..])",
     }, 0..) |expression_text, case_index| {
         for ([_]bool{ false, true }) |query| {
             const source = try std.fmt.allocPrint(std.testing.allocator, "let main:()={{@println({s}{s}{s})}}", .{ if (query) "@TypeOf(" else "", expression_text, if (query) ")" else "" });
@@ -10876,8 +10892,8 @@ test "string byte conversion builtins reject arity and inexact operands includin
     }
 }
 
-test "string byte conversion TypeOf validates without conversions calls captures or loans" {
-    var module = try Module.init(std.testing.allocator, "string-byte-typeof.nov",
+fn testStringByteQueries(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "string-byte-typeof.nov",
         \\let effect:()->str="effect"
         \\let main:()={let mut text="a"
         \\let mut bytes:[]u8=[255]
@@ -10885,6 +10901,9 @@ test "string byte conversion TypeOf validates without conversions calls captures
         \\let b:@TypeOf(@stringFromBytes(bytes))=""
         \\let c:@TypeOf(@stringToBytes(effect()))=[]
         \\let invalid:@TypeOf(@stringFromBytes([255,192,128]))=""
+        \\let v:@TypeOf(@stringFromBytes(bytes[..]))=""
+        \\let s:@TypeOf(@stringFromBytes(bytes[0..1][..]))=""
+        \\let m:@TypeOf(@stringFromBytes(if true {bytes[..]} else {bytes[..]}))=""
         \\let d:@TypeOf(@stringFromBytes({let p=&bytes
         \\p.*}))=""
         \\}
@@ -10893,7 +10912,9 @@ test "string byte conversion TypeOf validates without conversions calls captures
         \\@println(p.*)}
     );
     defer module.deinit();
-    errdefer std.debug.print("conversion TypeOf: {any} AST: {any}\n", .{ module.diagnostics.items, module.source.ast.errors });
+    errdefer if (module.hasErrors()) {
+        std.debug.print("conversion TypeOf: {any} AST: {any}\n", .{ module.diagnostics.items, module.source.ast.errors });
+    };
     var sema = try Lowering.lower(&module);
     defer sema.deinit();
     try std.testing.expect(!module.hasErrors());
@@ -10906,10 +10927,43 @@ test "string byte conversion TypeOf validates without conversions calls captures
             try std.testing.expect(!instruction.boxed);
             try std.testing.expect(instruction.op != .string_to_bytes and instruction.op != .bytes_to_string);
             try std.testing.expect(instruction.op != .capture_value and instruction.op != .capture_cell);
+            try std.testing.expect(instruction.op != .array_view_slice and instruction.op != .array_loan);
             if (instruction.op == .call) calls += 1;
         };
     }
     try std.testing.expectEqual(@as(usize, 1), calls);
+}
+
+test "string byte conversion TypeOf validates without conversions calls captures or loans under OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testStringByteQueries, .{});
+}
+
+fn testStringByteViewConflicts(allocator: std.mem.Allocator, expired: bool) !void {
+    const source = if (expired)
+        \\let main:()={let bytes:[]mut u8=[97]
+        \\let view=bytes[..]
+        \\let text=@stringFromBytes(view)
+        \\bytes[0]=98
+        \\@println(text)}
+    else
+        \\let main:()={let bytes:[]mut u8=[97]
+        \\let view=bytes[..]
+        \\bytes[0]=98
+        \\@println(@stringFromBytes(view))}
+    ;
+    var module = try Module.init(allocator, "string-byte-view-conflict.nov", source);
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expectEqual(!expired, module.hasErrors());
+    if (expired) {
+        try std.testing.expect(sema.lowering_complete);
+        try sema.ir.verify();
+    } else try std.testing.expectEqual(Module.Diagnostic.Tag.borrow_conflict, module.diagnostics.items[0].tag);
+}
+
+test "string byte conversion views protect owners until conversion last use under OOM" {
+    for ([_]bool{ false, true }) |expired| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testStringByteViewConflicts, .{expired});
 }
 
 test "string byte conversion builtins remain forbidden in global initializers" {

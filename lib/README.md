@@ -766,7 +766,7 @@ shared closure environments and eager argument order.
 
 - `std.string.Utf8Error = enum { invalidUtf8, }`
 - `std.string.toBytes(text: str) -> []u8`
-- `std.string.fromBytes(bytes: []u8) -> std.Result(str, std.string.Utf8Error)`
+- `std.string.fromBytes(bytes: &[u8]) -> std.Result(str, std.string.Utf8Error)`
 
 ```nov
 let bytes = std.string.toBytes("é😀\0")
@@ -777,8 +777,12 @@ let text = std.string.fromBytes(bytes).unwrapOr("")
 ```
 
 `toBytes` copies the exact UTF-8 encoding into independent mutable array storage.
-`fromBytes` first validates the entire input using a private ordinary Nov byte loop,
-then copies valid input into independently owned immutable UTF-8 string storage.
+`fromBytes` borrows its input and validates the selected window using a private
+ordinary Nov byte loop, then copies valid input into independently owned immutable
+UTF-8 string storage. Owned byte arrays borrow contextually; slices and subviews
+pass directly without copying elements. Invalid bytes outside the selected window
+are ignored, but cutting through a multibyte scalar is invalid UTF-8. The existing
+`@stringFromBytes` primitive accepts the same byte views and panics on invalid input.
 Empty input, ASCII including NUL, and all Unicode scalars through U+10FFFF are
 accepted. Stray continuations, C0/C1 and F5..FF leads, overlong encodings,
 surrogates, out-of-range scalars, bad continuations and truncation return
@@ -882,7 +886,7 @@ repeated append; efficient-search/growth optimization remains deferred. See
 
 ## String joining
 
-`std.string.join(parts: []str, separator: str) -> str` inserts the
+`std.string.join(parts: &[str], separator: str) -> str` inserts the
 separator between parts, never before the first or after the last part. Empty
 input returns `""`; a singleton returns its content unchanged. An empty separator
 concatenates all parts. Empty parts are preserved, so joining `["", "a", ""]` with
@@ -897,7 +901,9 @@ Existing string `+` preserves the exact UTF-8 bytes of parts and separator,
 including embedded NUL; no normalization, case folding or grapheme processing is
 performed. Parts and separator evaluate once in normal left-to-right argument
 order. Inputs remain unchanged and the immutable result remains valid after input
-bindings are replaced or leave scope. Allocation failures panic normally.
+bindings are replaced or leave scope. Owned arrays borrow contextually, while
+slices/subviews pass their selected window without copying elements. Typed aliases
+must use `(&[str], str) -> str`. Allocation failures panic normally.
 
 This is an ordinary Nov loop using existing string `+`, not a compiler builtin
 or optimized builder. Repeated concatenation can be quadratic; optimization stays

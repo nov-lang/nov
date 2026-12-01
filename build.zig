@@ -5315,7 +5315,7 @@ fn addStringConversionCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
         \\let result = @import("lib/result.nov")
         \\let verify: () = {
         \\    let encode: (str) -> []u8 = direct.toBytes
-        \\    let decode: ([]u8) -> standard.Result(str, alternate.Utf8Error) = alternate.fromBytes
+        \\    let decode: (&[u8]) -> standard.Result(str, alternate.Utf8Error) = alternate.fromBytes
         \\    let bytes = encode("Aé😀\0")
         \\    let text: result.Result(str, direct.Utf8Error) = decode(bytes)
         \\    @assert(text.unwrapOr("bad") == "Aé😀\0" and @len(bytes) == 8)
@@ -5358,7 +5358,7 @@ fn addStringConversionCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
         }
     }
     const example_output = "UTF-8 bytes: [65, 195, 169, 240, 159, 152, 128]\nRound trip: Aé😀\nIndependent snapshot: Aé😀\nInvalid UTF-8: Utf8Error.invalidUtf8\nNUL: 3 bytes, 3 scalars\n";
-    const example_tests = "PASS empty_ascii_and_nul\nPASS valid_two_and_three_byte_boundaries\nPASS valid_four_byte_boundaries_and_state_reset\nPASS invalid_leads_and_stray_continuations\nPASS invalid_overlong_surrogate_and_out_of_range\nPASS invalid_continuations_and_truncation\nPASS exact_bytes_no_normalization_and_copy_isolation\nPASS source_scope_and_gc_churn\nPASS propagation_error_matching_and_first_class_wrappers\n9 passed; 0 failed; 9 total\n";
+    const example_tests = "PASS empty_ascii_and_nul\nPASS valid_two_and_three_byte_boundaries\nPASS valid_four_byte_boundaries_and_state_reset\nPASS invalid_leads_and_stray_continuations\nPASS invalid_overlong_surrogate_and_out_of_range\nPASS invalid_continuations_and_truncation\nPASS exact_bytes_no_normalization_and_copy_isolation\nPASS source_scope_and_gc_churn\nPASS propagation_error_matching_and_first_class_wrappers\nPASS borrowed_windows_validate_only_selected_bytes\nPASS borrowed_conversion_snapshot_rebinding_and_query\n11 passed; 0 failed; 11 total\n";
     const package = b.addWriteFiles();
     const installed_exe = package.addCopyFile(exe.getEmittedBin(), b.fmt("bin/{s}", .{exe.out_filename}));
     _ = package.addCopyDirectory(b.path("lib"), "lib/nov", .{});
@@ -5411,6 +5411,21 @@ fn addStringConversionCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
         }
     }
     for ([_]bool{ false, true }) |is_builtin| {
+        const conflict = fixtures.add(b.fmt("string-view-conflict-{}.nov", .{is_builtin}), b.fmt(
+            "let std=@import(\"std\")\nlet main:()={{let bytes:[]mut u8=[65]\nlet view=bytes[..]\nbytes[0]=66\n@println({s}(view))\n}}\n",
+            .{if (is_builtin) "@stringFromBytes" else "std.string.fromBytes"},
+        ));
+        const reject = b.addRunArtifact(exe);
+        reject.step.name = b.fmt("CLI string conversions: reject live view mutation (builtin={})", .{is_builtin});
+        reject.setCwd(fixtures.getDirectory());
+        reject.addArgs(&.{ "check", "--semantic" });
+        reject.addFileArg(conflict);
+        reject.addArg("--lib-dir");
+        reject.addDirectoryArg(library);
+        reject.expectExitCode(1);
+        reject.expectStdOutEqual("");
+        reject.expectStdErrMatch("error:");
+        test_step.dependOn(&reject.step);
         for ([_]struct { name: []const u8, encode: bool, args: []const u8 }{
             .{ .name = "to-int", .encode = true, .args = "1" },
             .{ .name = "to-byte", .encode = true, .args = "@as(u8,65)" },
@@ -5425,6 +5440,9 @@ fn addStringConversionCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
             .{ .name = "from-uint-array", .encode = false, .args = "[@as(uint,65)]" },
             .{ .name = "from-rune-array", .encode = false, .args = "['A']" },
             .{ .name = "from-float-array", .encode = false, .args = "[1.0]" },
+            .{ .name = "from-wide-view", .encode = false, .args = "@as([]u16,[65])[..]" },
+            .{ .name = "from-signed-view", .encode = false, .args = "@as([]i8,[65])[..]" },
+            .{ .name = "from-rune-view", .encode = false, .args = "['A'][..]" },
             .{ .name = "from-missing", .encode = false, .args = "" },
             .{ .name = "from-extra", .encode = false, .args = "[],[]" },
         }) |case| {
@@ -5608,7 +5626,7 @@ fn addCollectionHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
         \\let arrays = @import("lib/array.nov")
         \\let alternate = @import("lib/./array.nov")
         \\let verify: () = {
-        \\    let join: ([]str, str) -> str = strings.join
+        \\    let join: (&[str], str) -> str = strings.join
         \\    let take: (&[int], uint) -> []int = arrays.take
         \\    let drop: (&[int], uint) -> []int = alternate.drop
         \\    let findLast: (&[int], (int) -> bool) -> std.Option(int) = arrays.findLast
@@ -5627,7 +5645,7 @@ fn addCollectionHelperCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test
             .source = "string-join.nov",
             .contents = @embedFile("tests/string-join.nov"),
             .stdout = "Joined: red, green, blue\nEmpty fields: |red||blue|\nConcatenated: é😀é\nEmpty: []\n",
-            .tests = "PASS empty_singleton_and_empty_separator\nPASS separators_and_empty_parts\nPASS exact_utf8_nul_and_no_normalization\nPASS retained_result_and_source_unaffected\nPASS eager_arguments_once_left_to_right\n5 passed; 0 failed; 5 total\n",
+            .tests = "PASS empty_singleton_and_empty_separator\nPASS separators_and_empty_parts\nPASS exact_utf8_nul_and_no_normalization\nPASS retained_result_and_source_unaffected\nPASS eager_arguments_once_left_to_right\nPASS borrowed_windows_aliases_and_query\nPASS borrowed_snapshot_and_result_independence\n7 passed; 0 failed; 7 total\n",
         },
         .{
             .source = "array-selection.nov",

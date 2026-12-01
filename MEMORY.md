@@ -367,6 +367,32 @@ the unfiltered borrow suite exceeded 120 seconds and cold CLI runs exceeded
 contexts retain the operand's merged-view shape and exact element width; focused
 frontend OOM coverage checks that no implicit array copies are introduced.
 
+### Readonly views in string helpers
+
+`std.string.join` now takes `&[str]`; `std.string.fromBytes` and its private
+UTF-8 validator take `&[u8]`. Owned arrays borrow contextually, and slices/subviews
+pass directly without copying elements. Concrete function aliases must name the
+view parameter; owned-array and view-taking function signatures remain invariant.
+
+The existing `@stringFromBytes` accepts owned byte arrays and readonly byte views.
+It validates only the selected window and copies valid bytes into independent
+immutable `str` storage. Invalid bytes outside the window do not matter; cutting
+through a scalar is invalid UTF-8. Empty windows are valid. The conversion retains
+the whole owner's loan through its last read; mutation can resume afterward.
+`@TypeOf` checks conversion types without executing validation or adding loans.
+Only the view's managed owner is rooted, never an interior data pointer. No new
+builtin, implicit element clone, mutable view or escaping view was introduced.
+
+Validation: string conversion and join suites pass 11/11 and 7/7 respectively;
+`test-cli-string-conversions` and `test-cli-collection-helpers` pass including
+relocated installs and all modes. Direct frontend and generic-inference filtered
+runs each pass 8 tests; direct IR validation and ReleaseSafe borrow-consumer tests
+pass. Focused generated-C tests cover strict warnings, O0/O3, UBSan, forced GC,
+allocation retry/OOM, selected-window validation and result independence. Fixed
+an unused descriptor demand for `array_set`, which does not use a layout descriptor.
+Full `test-cli -j6` passed on its cached rerun after the first run exceeded 240
+seconds. Zig formatting and diff checks pass; no unfiltered-unit pass is claimed.
+
 ## Large structs and unions: migrate call sites
 
 Keep structs and unions passed by value by default, but encourage explicit

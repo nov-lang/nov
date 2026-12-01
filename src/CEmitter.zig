@@ -261,7 +261,13 @@ fn write(allocator: std.mem.Allocator, ir: *const Ir, origins: []const ?Origin, 
         try w.writeAll(@embedFile("runtime/array.h"));
         if (array_views) try w.writeAll(array_view_source);
         if (usesStringConcat(ir)) try w.writeAll(@embedFile("runtime/string.h"));
-        if (usesStringByteCopies(ir)) try w.writeAll(@embedFile("runtime/string_bytes.h"));
+        if (usesStringByteCopies(ir)) {
+            try w.writeAll("#define NOV_STRING_BYTES_DEMANDS\n");
+            if (usesStringByteHelper(ir, .encode)) try w.writeAll("#define NOV_STRING_TO_BYTES\n");
+            if (usesStringByteHelper(ir, .owned)) try w.writeAll("#define NOV_BYTES_TO_STRING\n");
+            if (usesStringByteHelper(ir, .view)) try w.writeAll("#define NOV_BYTE_VIEW_TO_STRING\n");
+            try w.writeAll(@embedFile("runtime/string_bytes.h"));
+        }
         try writeStringConversions(ir, w);
     }
     try writeStringScalarRuntime(ir, w);
@@ -773,6 +779,8 @@ fn emitStringByteCopyTest(allocator: std.mem.Allocator) ![]u8 {
 test "string byte copies direct source free IR independent storage strict UTF8 forced GC O0 O3 OOM" {
     const library = try emitStringByteCopyTest(test_gpa);
     defer test_gpa.free(library);
+    // Byte construction uses the runtime's local descriptor; array_set needs none.
+    try std.testing.expect(std.mem.indexOf(u8, library, "static const nov_gc_descriptor nov_element_") == null);
     try runApprovedHelperHarness(library,
         \\int main(void) {
         \\    nov_rt_heap.collect_every_allocation = 1;
@@ -788,7 +796,8 @@ test "string byte copies direct source free IR independent storage strict UTF8 f
         \\    ((unsigned char *)nov_array_data(bytes))[0] = 'X'; ((unsigned char *)nov_array_data(other))[1] = 'Y';
         \\    if (memcmp(text.data, expected, sizeof expected) || memcmp(copy.data, expected, sizeof expected)) return 4;
         \\    text = nov_edit(copy);
-        \\    if (text.len != sizeof expected || memcmp(text.data, expected, sizeof expected)) return 9;
+        \\    /* array_set mutates the shared handle, including reads via its input. */
+        \\    if (text.len != sizeof expected || text.data[0] != 'X' || memcmp(text.data + 1, expected + 1, sizeof expected - 1) || memcmp(copy.data, expected, sizeof expected)) return 9;
         \\    text = nov_take(copy);
         \\    if (text.data[0] != 'X' || memcmp(text.data + 1, expected + 1, sizeof expected - 1) || memcmp(copy.data, expected, sizeof expected)) return 10;
         \\    bytes = other = (nov_array){0}; text = (nov_string){0}; nov_gc_collect(&nov_rt_heap);
@@ -830,6 +839,161 @@ test "string byte copies direct source free IR independent storage strict UTF8 f
             defer allocator.free(c);
         }
     }.run, .{});
+}
+
+fn emitByteCopyDemandTest(allocator: std.mem.Allocator, helper: StringByteHelper) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const string = try ir.internType(.string);
+    const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
+    const bytes = if (helper == .view)
+        try ir.internType(.{ .array_view = byte })
+    else
+        try ir.internType(.{ .array = .{ .child = byte } });
+    const input = if (helper == .encode) string else bytes;
+    const output = if (helper == .encode) bytes else string;
+    const signature = try ir.internType(.{ .function = .{ .params = &.{input}, .result = output } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const function = try ir.addFunction("convert", signature, span);
+    try ir.setFunctionBody(function, &.{
+        .{ .ty = input, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = output, .span = span, .op = if (helper == .encode) .{ .string_to_bytes = @fromBackingInt(0) } else .{ .bytes_to_string = @fromBackingInt(0) } },
+    }, @fromBackingInt(1));
+    return emit(allocator, &ir, null);
+}
+
+test "byte copy helper demands source free encode owned view strict C O0 O3 UBSan" {
+    for ([_]StringByteHelper{ .encode, .owned, .view }) |helper| {
+        const library = try emitByteCopyDemandTest(test_gpa, helper);
+        defer test_gpa.free(library);
+        try std.testing.expectEqual(helper == .view, std.mem.indexOf(u8, library, "#define NOV_BYTE_VIEW_TO_STRING\n") != null);
+        try std.testing.expectEqual(helper == .owned, std.mem.indexOf(u8, library, "#define NOV_BYTES_TO_STRING\n") != null);
+        try std.testing.expectEqual(helper == .encode, std.mem.indexOf(u8, library, "#define NOV_STRING_TO_BYTES\n") != null);
+        if (helper != .view) try std.testing.expect(std.mem.indexOf(u8, library, "typedef struct { void *object; uintptr_t start, len; } nov_array_view;") == null);
+        const driver = switch (helper) {
+            .encode => "int main(void) { nov_array a=nov_convert((nov_string){0}); int bad=nov_array_len(a)!=0; nov_gc_shutdown(&nov_rt_heap); return bad; }",
+            .owned =>
+            \\int main(void) {
+            \\ nov_rt_heap.collect_every_allocation=1;
+            \\ nov_string empty=nov_convert((nov_array){0}); if(empty.owner || empty.data || empty.len)return 1;
+            \\ const nov_gc_descriptor byte={1,1,0,NULL}; nov_array a=nov_array_new(2,2,&byte);
+            \\ memcpy(nov_array_data(a),"A",2); nov_string s=nov_convert(a);
+            \\ ((unsigned char*)nov_array_data(a))[0]='X';
+            \\ int bad=s.len!=2 || s.data[0]!='A' || s.data[1]!=0 || s.owner==nov_array_data(a);
+            \\ nov_gc_shutdown(&nov_rt_heap); return bad;
+            \\}
+            ,
+            .view => "int main(void) { nov_string s=nov_convert((nov_array_view){0}); nov_gc_shutdown(&nov_rt_heap); return s.owner || s.data || s.len; }",
+        };
+        const c = try std.mem.concat(test_gpa, u8, &.{ library, driver });
+        defer test_gpa.free(c);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
+    }
+}
+
+const byte_view_allocator =
+    \\#include <stdlib.h>
+    \\static unsigned attempts, fail_once, fail_from;
+    \\static void *view_malloc(size_t n) {
+    \\ ++attempts;
+    \\ if (attempts == fail_once || (fail_from && attempts >= fail_from)) return NULL;
+    \\ return malloc(n);
+    \\}
+    \\#define NOV_GC_MALLOC view_malloc
+    \\#define NOV_GC_FREE free
+    \\
+;
+
+test "byte view string copy source free windows Unicode NUL isolation roots retry OOM O0 O3 UBSan" {
+    const library = try emitByteCopyDemandTest(test_gpa, .view);
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "&p0.object,") != null);
+    const setup =
+        \\#include <assert.h>
+        \\static nov_array source(void) {
+        \\ const nov_gc_descriptor byte={1,1,0,NULL};
+        \\ nov_array a=nov_array_new(10,10,&byte);
+        \\ const unsigned char raw[]={0xff,'A',0,0xc3,0xa9,0xf0,0x9f,0x98,0x80,0xff};
+        \\ memcpy(nov_array_data(a),raw,sizeof raw); return a;
+        \\}
+        \\
+    ;
+    const driver =
+        \\int main(void) {
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_array a=source(); nov_array_view view=nov_array_view_slice(nov_array_view_of(a),1,-1,true,false);
+        \\ nov_string s={0}, sub={0};
+        \\ void **slots[]={&view.object,&s.owner,&sub.owner}; nov_gc_roots frame={0};
+        \\ nov_gc_push(&nov_rt_heap,&frame,slots,3);
+        \\ unsigned before=attempts;
+        \\ fail_once=attempts+1; s=nov_convert(view);
+        \\ assert(attempts==before+2 && s.len==8 && s.owner!=nov_array_data(a));
+        \\ assert(s.data[0]=='A' && s.data[1]==0 && !memcmp(s.data+2,"\xc3\xa9\xf0\x9f\x98\x80",6));
+        \\ sub=nov_convert(nov_array_view_slice(view,2,4,true,false));
+        \\ assert(sub.len==2 && !memcmp(sub.data,"\xc3\xa9",2));
+        \\ ((unsigned char*)nov_array_data(a))[3]='X';
+        \\ assert(s.data[2]==0xc3 && sub.data[0]==0xc3);
+        \\ before=attempts; fail_from=attempts+1;
+        \\ nov_string empty=nov_convert((nov_array_view){0});
+        \\ assert(!empty.owner && !empty.data && !empty.len);
+        \\ empty=nov_convert((nov_array_view){a.object,10,0});
+        \\ assert(!empty.owner && !empty.data && !empty.len && attempts==before);
+        \\ fail_from=0; view.object=NULL; a.object=NULL; nov_gc_collect(&nov_rt_heap);
+        \\ assert(nov_rt_heap.live_objects==2 && s.data[2]==0xc3 && sub.data[0]==0xc3);
+        \\ nov_gc_pop(&nov_rt_heap,&frame); nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects);
+        \\ /* No host root: the generated incoming parameter must retain header/backing
+        \\  * through both forced collection and a failed allocation's retry. */
+        \\ a=source(); fail_once=attempts+1; s=nov_convert((nov_array_view){a.object,1,8});
+        \\ assert(s.len==8 && s.data[2]==0xc3);
+        \\ nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ byte_view_allocator, library, setup, driver });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
+    const cases = [_]struct { window: []const u8, panic: []const u8 }{
+        .{ .window = "1,3", .panic = "invalid UTF-8" }, // Truncated before a continuation outside the window.
+        .{ .window = "4,1", .panic = "invalid UTF-8" }, // Starts inside a scalar.
+        .{ .window = "0,10", .panic = "invalid UTF-8" },
+        .{ .window = "5,3", .panic = "invalid UTF-8" },
+        .{ .window = "11,0", .panic = "array slice out of bounds" },
+        .{ .window = "1,UINTPTR_MAX", .panic = "array slice out of bounds" },
+        .{ .window = "1,8", .panic = "GC allocation failed" },
+    };
+    for (cases) |case| {
+        const program = try std.fmt.allocPrint(test_gpa, "{s}{s}{s}\nint main(void) {{ nov_array a=source(); fail_from=attempts+1; (void)nov_convert((nov_array_view){{a.object,{s}}}); return 99; }}", .{ byte_view_allocator, library, setup, case.window });
+        defer test_gpa.free(program);
+        const stderr = try std.fmt.allocPrint(test_gpa, "panic: {s}\n", .{case.panic});
+        defer test_gpa.free(stderr);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(program, "typedef int nonempty;", 1, "", stderr, mode);
+    }
+}
+
+test "byte view string copy lowered source free selected window forced GC O0 O3 UBSan" {
+    const library = try emitApprovedHelperSourceFree(test_gpa,
+        \\let decode: () -> str = {
+        \\    let bytes = @stringToBytes("xé😀\0y")
+        \\    @stringFromBytes(bytes[1..-1][..])
+        \\}
+    );
+    defer test_gpa.free(library);
+    try std.testing.expect(std.mem.indexOf(u8, library, "#define NOV_BYTE_VIEW_TO_STRING\n") != null);
+    const c = try std.mem.concat(test_gpa, u8, &.{
+        library,
+        \\int main(void) {
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ nov_string s=nov_decode();
+        \\ const unsigned char expected[]={0xc3,0xa9,0xf0,0x9f,0x98,0x80,0};
+        \\ int bad=s.len!=sizeof expected || memcmp(s.data,expected,sizeof expected);
+        \\ nov_gc_shutdown(&nov_rt_heap); return bad;
+        \\}
+    });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty;", 0, "", "", mode);
 }
 
 fn emitArrayClearTest(allocator: std.mem.Allocator, scalar_only: bool) ![]u8 {
@@ -1006,6 +1170,23 @@ fn testArrayClearEmission(allocator: std.mem.Allocator) !void {
     defer allocator.free(c);
 }
 
+const StringByteHelper = enum { encode, owned, view };
+
+fn usesStringByteHelper(ir: *const Ir, helper: StringByteHelper) bool {
+    for (ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions) |instruction| switch (instruction.op) {
+            .string_to_bytes => if (helper == .encode) return true,
+            .bytes_to_string => |value| {
+                const view = ir.getType(body.instructions[@backingInt(value)].ty).? == .array_view;
+                if (helper == (if (view) StringByteHelper.view else .owned)) return true;
+            },
+            else => {},
+        };
+    }
+    return false;
+}
+
 fn usesStringByteCopies(ir: *const Ir) bool {
     for (ir.functions.items) |function| {
         const body = function.body orelse continue;
@@ -1021,7 +1202,7 @@ fn usesElementLayout(ir: *const Ir, element: Ir.TypeId) bool {
     for (ir.functions.items) |function| {
         const body = function.body orelse continue;
         for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-            .array_literal, .array_slice, .array_set, .array_append => if (ir.getType(instruction.ty).?.array.child == element) return true,
+            .array_literal, .array_slice, .array_append => if (ir.getType(instruction.ty).?.array.child == element) return true,
             .array_extend => |extend| if (ir.getType(body.instructions[@backingInt(extend.array)].ty).?.array.child == element) return true,
             .array_clone => {},
             .array_clear => |clear| {
@@ -3010,7 +3191,10 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                 .constant => |id| try writeConstant(w, ir.getConstant(id).?, ty),
                 .parameter => |index| try w.print("p{d}", .{index}),
                 .local_slot, .local_load => |value| try w.print("v{d}", .{@backingInt(value)}),
-                .bytes_to_string => |value| try w.print("nov_bytes_to_string(v{d})", .{@backingInt(value)}),
+                .bytes_to_string => |value| {
+                    const view = ir.getType(body.instructions[@backingInt(value)].ty).? == .array_view;
+                    try w.print("{s}(v{d})", .{ if (view) "nov_byte_view_to_string" else "nov_bytes_to_string", @backingInt(value) });
+                },
                 .to_string => |value| {
                     const source_ty = body.instructions[@backingInt(value)].ty;
                     switch (ir.getType(source_ty).?) {
@@ -14299,8 +14483,10 @@ test "string byte copies actual stdlib source free retained owners subviews forc
         \\    text = (nov_string){0}; bytes = second = (nov_array){0}; nov_gc_collect(&nov_rt_heap);
         \\    if (memcmp(snapshot.data, expected, sizeof expected)) return 6;
         \\    for (int i = 0; i < 32; ++i) { bytes = nov_encode(snapshot); text = nov_decode(bytes); }
+        \\    bytes = nov_encode((nov_string){0});
+        \\    if (!bytes.object || nov_array_len(bytes) || nov_array_data(bytes)) return 7;
         \\    fail_allocations = 1;
-        \\    if (nov_array_len(nov_encode((nov_string){0})) || nov_decode((nov_array){0}).len || !nov_accepts((nov_array){0})) return 7;
+        \\    if (nov_decode(bytes).len || nov_decode((nov_array){0}).len || !nov_accepts(bytes) || !nov_accepts((nov_array){0})) return 7;
         \\    nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
         \\    if (nov_rt_heap.frames || nov_rt_heap.live_objects) return 8;
         \\    nov_gc_shutdown(&nov_rt_heap); return 0;
@@ -14320,8 +14506,9 @@ test "string byte copies actual stdlib differential UTF8 byte boundaries recover
     // The helper registers no frames, so a rejected probe can safely longjmp.
     const marker = "nov_rt_panic(\"invalid UTF-8\")";
     const runtime = @embedFile("runtime/string_bytes.h");
-    const start = std.mem.indexOf(u8, runtime, "static inline nov_string nov_bytes_to_string").?;
-    const renamed = try std.mem.replaceOwned(u8, test_gpa, runtime[start..], "nov_bytes_to_string", "probe_bytes_to_string");
+    const start = std.mem.indexOf(u8, runtime, "static inline nov_string nov_bytes_copy_string").?;
+    const end = start + std.mem.indexOf(u8, runtime[start..], "\n#endif").?;
+    const renamed = try std.mem.replaceOwned(u8, test_gpa, runtime[start..end], "nov_bytes_copy_string", "probe_bytes_copy_string");
     defer test_gpa.free(renamed);
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, renamed, marker));
     const probe = try std.mem.replaceOwned(u8, test_gpa, renamed, marker, "test_invalid_utf8()");
@@ -14380,7 +14567,7 @@ test "string byte copies actual stdlib differential UTF8 byte boundaries recover
         \\};
         \\static bool strict_accepts(nov_array bytes) {
         \\    if (setjmp(utf8_probe)) return false;
-        \\    (void)probe_bytes_to_string(bytes);
+        \\    (void)probe_bytes_copy_string(nov_array_data(bytes), nov_array_len(bytes));
         \\    return true;
         \\}
         \\int main(void) {

@@ -2526,6 +2526,33 @@ test "IR-derived views every runtime consumer retains its loan without markers u
     for (std.enums.values(ViewUseCase)) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewConsumers, .{case});
 }
 
+fn testViewByteConsumer(allocator: std.mem.Allocator, expired: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const byte = try t.ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
+    const array = try t.ir.internType(.{ .array = .{ .child = byte, .mutable = true } });
+    const view = try t.ir.internType(.{ .array_view = byte });
+    const text = try t.ir.internType(.string);
+    const entry = try t.function(&.{});
+    var code = [_]Ir.Instruction{
+        ins(array, .{ .array_literal = &.{} }),
+        ins(view, .{ .array_view_slice = .{ .base = id(0), .start = null, .end = null } }),
+        ins(view, .{ .array_view_slice = .{ .base = id(1), .start = null, .end = null } }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }),
+        ins(text, .{ .bytes_to_string = id(2) }),
+        t.unitValue(),
+    };
+    if (expired) std.mem.swap(Ir.Instruction, &code[3], &code[4]);
+    try t.publish(entry, &code);
+    try t.expect(!expired);
+}
+
+test "IR-derived views byte copy read consumer retains loans and honors last use under OOM" {
+    for ([_]bool{ false, true }) |expired| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewByteConsumer, .{expired});
+}
+
 fn testViewReferenceParameters(allocator: std.mem.Allocator, expired: bool) !void {
     var t = try ViewTests.init(allocator);
     defer t.ir.deinit();

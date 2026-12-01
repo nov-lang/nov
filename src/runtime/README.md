@@ -610,11 +610,16 @@ concatenation preserves it.
 
 IR `string_to_bytes` (`@stringToBytes`) copies a string's exact byte view into
 independent `[]u8` backing. IR `bytes_to_string` (`@stringFromBytes`) strictly
-validates the entire byte array, then copies it into an independent string owner.
+validates the entire byte array or the selected `array_view` window of unsigned
+8-bit elements, then copies those bytes into an independent immutable string owner.
+The owned-array helper remains `nov_bytes_to_string`; view operands use
+`nov_byte_view_to_string` directly, without materializing a temporary owned array.
+Both share the same strict validator and exact-length copy implementation.
 The helpers in `string_bytes.h` preserve embedded NUL and do not add a terminator,
 normalize Unicode, or reuse input storage. A string subview copies only its view,
-not the owner's prefix or suffix. Empty inputs return empty values without
-allocation or dereferencing their data pointers.
+not the owner's prefix or suffix. Empty byte arrays and byte views decode to an
+empty string without allocation or dereferencing their data pointers. Encoding an
+empty string still allocates a distinct stable array header, with no byte backing.
 
 The strict primitive rejects stray continuations, illegal leads, truncated
 sequences, overlong encodings, surrogates, and code points above U+10FFFF with
@@ -628,7 +633,20 @@ array handle snapshots themselves do not allocate.
 Each conversion allocates exact-length byte backing with no traced fields;
 string-to-bytes also creates a stable array header, with capacity equal to length.
 Array size and GC allocation overflow/OOM checks apply normally. Generated callers
-root string-owner or array-header operands and zero-initialized output slots;
+root string-owner or array-header operands (including a view's `object` owner,
+not its interior pointer) and zero-initialized output slots. Incoming view
+parameters are rooted before any allocation, as are instruction-local views;
+view roots retain both the stable header and its backing through collection and
+allocation retry. View offsets and lengths are checked against the owner length
+using subtraction before any pointer arithmetic; empty NULL views never perform
+pointer arithmetic. Only the selected window is validated: malformed bytes
+outside it are irrelevant, while scalar fragments at either window edge panic.
+Generated helper demands include only the conversion directions/operand shapes
+actually used, so owned-only and string-to-bytes-only programs need no view type
+or view conversion helper. Element-layout descriptors are demanded only by
+operations that use them; an in-place `array_set` does not demand one. The runtime
+defaults to the owned helper API for
+standalone C inclusion without explicit demands. Array construction
 helpers root intermediate backing across header allocation. There is no safepoint
 between a helper's return and installing its returned owner/header in a rooted slot.
 Internal C callers must follow the same discipline and must supply valid buffers/lengths;
@@ -645,7 +663,11 @@ validator and a test-only panic-catching copy of the strict runtime helper again
 Zig's UTF-8 validator across exhaustive byte-pair and continuation-boundary
 families, including prefixes containing NUL and completed multibyte sequences.
 The ordinary stdlib path keeps its real panic behavior; separate direct-IR tests
-assert the primitive's actual panic text on malformed inputs.
+assert the primitive's actual panic text on malformed inputs. Direct source-free
+view tests also compile with strict warnings and UBSan at O0/O3, covering nested
+offsets, Unicode and NUL, truncated windows, invalid bytes outside valid windows,
+bounds overflow, empty NULL/end windows, source-mutation isolation, rooted
+incoming parameters, forced collection, allocation retry, and OOM.
 
 Printing uses checked `fwrite` lengths, including NUL; first printing switches
 Windows stdout to binary mode. The host must not change stdout mode while using

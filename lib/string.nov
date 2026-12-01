@@ -8,7 +8,7 @@ let Utf8Error = enum {
 @[public]
 let toBytes: (text: str) -> []u8 = @stringToBytes(text)
 
-let isValidUtf8: (bytes: []u8) -> bool = {
+let isValidUtf8: (bytes: &[u8]) -> bool = {
     let mut remaining: u8 = 0
     let mut lower: u8 = 0x80
     let mut upper: u8 = 0xBF
@@ -51,7 +51,7 @@ let isValidUtf8: (bytes: []u8) -> bool = {
 }
 
 @[public]
-let fromBytes: (bytes: []u8) -> std.Result(str, Utf8Error) = {
+let fromBytes: (bytes: &[u8]) -> std.Result(str, Utf8Error) = {
     if isValidUtf8(bytes) == false {
         return .err[ .invalidUtf8 ]
     }
@@ -201,7 +201,7 @@ let find: (text: str, pattern: str) -> std.Option(uint) = {
 let contains: (text: str, pattern: str) -> bool = find(text, pattern).isSome()
 
 @[public]
-let join: (parts: []str, separator: str) -> str = {
+let join: (parts: &[str], separator: str) -> str = {
     let mut result = ""
     let mut first = true
     loop part in parts {

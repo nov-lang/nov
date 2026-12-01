@@ -1515,8 +1515,13 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 const operand = self.getType(try operandType(body, value, i)).?;
                 const bytes = if (instruction.op == .string_to_bytes) ty else operand;
                 const text = if (instruction.op == .string_to_bytes) operand else ty;
-                if (text != .string or bytes != .array) return error.OperandTypeMismatch;
-                const element = self.getType(bytes.array.child).?;
+                if (text != .string) return error.OperandTypeMismatch;
+                const child = switch (bytes) {
+                    .array => |array| array.child,
+                    .array_view => |child| if (instruction.op == .bytes_to_string) child else return error.OperandTypeMismatch,
+                    else => return error.OperandTypeMismatch,
+                };
+                const element = self.getType(child).?;
                 if (element != .integer or element.integer.bits != 8 or element.integer.signedness != .unsigned) return error.OperandTypeMismatch;
             },
             .array_literal => |elements| {
@@ -4061,6 +4066,43 @@ test "string byte copies verify exact types prior operands spans and slot isolat
     try std.testing.expectError(error.InvalidSourceSpan, ir.verify());
     owned[3] = body[3];
     try ir.verify();
+}
+
+fn testByteViewValidation(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const make = TestFunctions.instruction;
+    const string = try ir.internType(.string);
+    const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
+    const signed = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .signed } });
+    const wide = try ir.internType(.{ .integer = .{ .bits = 16, .signedness = .unsigned } });
+    const rune = try ir.internType(.rune);
+    const view = try ir.internType(.{ .array_view = byte });
+    for ([_]TypeId{ byte, signed, wide, rune, view }) |child| {
+        ir.clearFunctions();
+        if (child == view) {
+            try std.testing.expectError(error.InvalidArrayElement, ir.internType(.{ .array_view = child }));
+            continue;
+        }
+        const input = try ir.internType(.{ .array_view = child });
+        const signature = try ir.internType(.{ .function = .{ .params = &.{input}, .result = string } });
+        const f = try ir.addFunction("decode", signature, .{ .start = 0, .end = 0 });
+        const code = [_]Instruction{
+            make(input, .{ .parameter = 0 }),
+            make(string, .{ .bytes_to_string = @fromBackingInt(0) }),
+        };
+        if (child == byte) {
+            try ir.setFunctionBody(f, &code, @fromBackingInt(1));
+            try ir.verify();
+        } else {
+            try std.testing.expectError(error.OperandTypeMismatch, ir.setFunctionBody(f, &code, @fromBackingInt(1)));
+        }
+    }
+}
+
+test "string byte copies validate exact unsigned byte views under OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testByteViewValidation, .{});
 }
 
 test "range default printability recurses through arrays records and unions" {

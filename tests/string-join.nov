@@ -72,6 +72,38 @@ let eager_arguments_once_left_to_right: () = {
     @assert(events == 12 and joined == "a:b" and parts[0] == "changed")
 }
 
+@[test]
+let borrowed_windows_aliases_and_query: () = {
+    let parts = ["ignored", "é", "😀\0", "e\u{301}", "ignored"]
+    let view = parts[1..4]
+    let join: (&[str], str) -> str = std.string.join
+    let sameJoin: @TypeOf(std.string.join) = join
+    @assert(sameJoin(view, "|") == "é|😀\0|e\u{301}")
+    @assert(join(view[1..], "\0") == "😀\0\0e\u{301}")
+    @assert(join(parts[2..2], ",") == "")
+    @assert(join(parts[5..], ",") == "")
+    @assert(join(view[..1], "ignored") == "é")
+    let mut calls = 0
+    let queried: @TypeOf(std.string.join({
+        calls += 1
+        parts[1..]
+    }, ",")) = "not evaluated"
+    @assert(calls == 0 and queried == "not evaluated")
+}
+
+@[test]
+let borrowed_snapshot_and_result_independence: () = {
+    let mut parts = ["ignored", "é", "😀"]
+    let view = parts[1..]
+    parts = ["replacement"]
+    @assert(std.string.join(view, "|") == "é|😀")
+    @assert(parts[0] == "replacement")
+    let mut source = ["a", "b", "c"]
+    let joined = std.string.join(source[1..], "\0")
+    source[1] = "changed"
+    @assert(joined == "b\0c" and source[1] == "changed")
+}
+
 let main: () = {
     @println("Joined:", std.string.join(["red", "green", "blue"], ", "))
     @println("Empty fields:", std.string.join(["", "red", "", "blue", ""], "|"))
