@@ -417,6 +417,15 @@ Audit checkpoint:
   Tagged payloads, reborrows, temporaries, globals and escaping references remain
   unsupported. `tests/field-borrows.nov` and `test-cli-field-borrows` cover these
   boundaries, along with source-free path typing, C layout/GC and OOM tests.
+- The follow-up audit migrated `Report` inspection in `tests/storable-fields.nov`
+  and the `Result(int, str)` reader in `tests/match-payloads.nov` to readonly
+  references. Their CLI suites pass in all configured modes. Echo/identity,
+  aggregate-copy assertions and generic Result/Option contracts stay by value.
+- Remaining clear larger-value cases are protocol/API work, not call-site-only
+  edits: `Parcel`/`Processor`/`Profile`/`Custom` stringify hooks require exact
+  `(Owner) -> str` today; `Entry` ordering hooks and array sorting callbacks
+  require value operands. Reference-taking implicit hooks and reference callback
+  APIs need their own approved contracts; this audit does not introduce them.
 - Indexed borrows retain the evaluated array handle before index evaluation, so
   rebinding the source inside the index cannot redirect the target. The rooted
   SSA snapshot retains storage; the original owner still sets lexical lifetime.

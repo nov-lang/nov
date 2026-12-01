@@ -56,7 +56,7 @@ let counter: () -> Processor = {
         count
     }, outcome = .err["counter"], interval = 0..0 ]
 }
-let values: (report: Report) -> []int = report.outcome.unwrapOr([])
+let values: (report: &Report) -> []int = report.outcome.unwrapOr([])
 
 let main: () = {
     let processor = make()
@@ -90,12 +90,12 @@ let union_field_arrays_copy_across_calls: () = {
     let saved = report
     let returned = reportEcho(report)
     source[0] = 90
-    let mut extracted = @clone(values(report))
+    let mut extracted = @clone(values(&report))
     extracted[0] = 7
     report.outcome = .ok[@clone(extracted)]
     extracted[0] = 99
-    @assert(values(report)[0] == 7)
-    @assert(values(saved)[0] == 1 and values(returned)[0] == 1)
+    @assert(values(&report)[0] == 7)
+    @assert(values(&saved)[0] == 1 and values(&returned)[0] == 1)
     let mut argumentCopy = reportEcho(report)
     argumentCopy.outcome = .err["detached"]
     @assert(report.outcome.isOk() and argumentCopy.outcome.isErr())

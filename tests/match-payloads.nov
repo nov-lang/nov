@@ -12,13 +12,13 @@ let main: () = {
 let result_option_and_nested_payload_bindings: () = {
     let success: std.Result(int, str) = .ok[7]
     let failure: std.Result(int, str) = .err["failed"]
-    let describe = (result: std.Result(int, str)) -> str {
-        match result {
+    let describe = (result: &std.Result(int, str)) -> str {
+        match result.* {
             .ok[value] => "value:{value}"
             .err[error] => "error:{error}"
         }
     }
-    @assert(describe(success) == "value:7" and describe(failure) == "error:failed")
+    @assert(describe(&success) == "value:7" and describe(&failure) == "error:failed")
     let nested: std.Option(std.Result(int, str)) = .some[success]
     let number = match nested {
         .some[inner] => match inner {
