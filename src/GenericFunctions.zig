@@ -148,7 +148,7 @@ const Nominal = struct { module: *Module, id: Module.DeclId, args: []const *Term
 const Function = struct { params: []const *Term, result: *Term };
 const Variable = struct { name: []const u8, term: *Term };
 const Local = struct { name: []const u8, term: *Term, template: ?Ref = null, mutable: bool = false, global: ?Module.DeclId = null };
-const Loop = struct { result: *Term, has_break: bool = false, has_continue: bool = false, allows_value: bool };
+const Loop = struct { result: *Term, has_break: bool = false, has_continue: bool = false, allows_value: bool, contextual: bool = false };
 const Frame = struct {
     ref: Ref,
     variables: []const Variable,
@@ -3157,6 +3157,134 @@ test "array view generic readonly queries conversions and invariant callbacks un
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewQueries, .{});
 }
 
+const array_view_merges = [_][]const u8{
+    "if flag() {left()[..]} else {right()[..]}",
+    "match flag(){true=>left()[..]\nfalse=>right()[..]}",
+    "loop {if flag() {break left()[..]}\nbreak right()[..]}",
+    "loop flag() {break left()[..]} else {right()[..]}",
+    "loop i in 0..2 {break left()[..]} else {right()[..]}",
+    "loop x,i in left(),0.. {break left()[..]} else {right()[..]}",
+};
+
+fn testArrayViewMergeQueries(allocator: std.mem.Allocator) !void {
+    for (array_view_merges) |expression| {
+        const source = try std.fmt.allocPrintSentinel(allocator, "let flag:()->bool=unresolved_body\nlet left:()->[]u8=unresolved_body\nlet right:()->[]mut u8=unresolved_body\nlet expected:&[u8]\nlet query=@as(@TypeOf({s}),@as([]u8,[])[..])", .{expression}, 0);
+        defer allocator.free(source);
+        try testDefaultTypeQuery(allocator, source, true);
+    }
+}
+
+test "array view merges readonly TypeOf if match and loop values under OOM" {
+    try testArrayViewMergeQueries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewMergeQueries, .{});
+}
+
+fn testArrayViewMergeInference(allocator: std.mem.Allocator) !void {
+    for (array_view_merges) |expression| {
+        const source = try std.fmt.allocPrintSentinel(allocator, "let flag:()->bool=unresolved_body\nlet a:()->[]u8=unresolved_body\nlet b:()->[]mut u8=unresolved_body\nlet expected:u8\nlet query={{let first:(left:()->[]`T,right:()->[]mut `T)->`U={{let merged={s}\nmerged[0]}}\nfirst(a,b)}}", .{expression}, 0);
+        defer allocator.free(source);
+        try testDefaultTypeQuery(allocator, source, true);
+    }
+}
+
+test "array view merges readonly local generic scalar inference under OOM" {
+    try testArrayViewMergeInference(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewMergeInference, .{});
+}
+
+fn testArrayViewMergeConstraints(allocator: std.mem.Allocator) !void {
+    for ([_]struct { expression: []const u8, valid: bool }{
+        .{ .expression = "@as(&[u8],if flag() {left()} else {left()[..]})", .valid = true },
+        .{ .expression = "@as(&[u8],if flag() {left()[..]} else {left()})", .valid = true },
+        .{ .expression = "@as(&[u8],match flag(){true=>left()\nfalse=>left()[..]})", .valid = true },
+        .{ .expression = "@as(&[u8],match flag(){true=>left()[..]\nfalse=>left()})", .valid = true },
+        .{ .expression = "@as(&[u8],loop {break left()})", .valid = true },
+        .{ .expression = "@as(&[u8],loop flag() {break left()} else {left()[..]})", .valid = true },
+        .{ .expression = "@as(&[u8],loop i in 0..2 {break left()} else {left()[..]})", .valid = true },
+        .{ .expression = "@as(&[u8],loop x,i in left(),0.. {break left()} else {left()[..]})", .valid = true },
+        .{ .expression = "if flag() {left()} else {left()[..]}", .valid = false },
+        .{ .expression = "if flag() {left()[..]} else {left()}", .valid = false },
+        .{ .expression = "match flag(){true=>left()\nfalse=>left()[..]}", .valid = false },
+        .{ .expression = "match flag(){true=>left()[..]\nfalse=>left()}", .valid = false },
+        .{ .expression = "loop {if flag() {break left()}\nbreak left()[..]}", .valid = false },
+        .{ .expression = "loop {if flag() {break left()[..]}\nbreak left()}", .valid = false },
+        .{ .expression = "loop flag() {break left()} else {left()[..]}", .valid = false },
+        .{ .expression = "loop flag() {break left()[..]} else {left()}", .valid = false },
+        .{ .expression = "loop x,i in left(),0.. {break left()} else {left()[..]}", .valid = false },
+        .{ .expression = "loop x,i in left(),0.. {break left()[..]} else {left()}", .valid = false },
+        .{ .expression = "loop i in 0..2 {break left()[..]} else {left()}", .valid = false },
+        .{ .expression = "if flag() {@as([][]u8,[])[..]} else {@as([][]mut u8,[])[..]}", .valid = false },
+        .{ .expression = "@as(&[[]u8],if flag() {@as([][]u8,[])[..]} else {@as([][]mut u8,[])[..]})", .valid = false },
+        .{ .expression = "{let apply:(f:(bool)->`T)->uint=0\napply((b){if b {left()[..]} else {left()[..]}})}", .valid = false },
+        .{ .expression = "{let cut:(b:bool)->&[u8]=if b {left()[..]} else {left()[..]}\ncut(true)}", .valid = false },
+        .{ .expression = "{let cut:(b:bool)->`T=if b {left()[..]} else {left()[..]}\ncut(true)}", .valid = false },
+
+        .{ .expression = "[if flag() {left()[..]} else {left()[..]}]", .valid = false },
+        .{ .expression = "{let same:(a:`T,b:`T)->uint=0\nsame(left(),if flag() {left()[..]} else {left()[..]})}", .valid = false },
+        .{ .expression = "{let apply:(f:(&[u8])->uint)->uint=0\nlet owned:(xs:[]u8)->uint=0\napply(owned)}", .valid = false },
+    }) |case| {
+        const source = try std.fmt.allocPrintSentinel(allocator, "let flag:()->bool=unresolved_body\nlet left:()->[]u8=unresolved_body\nlet expected:&[u8]\nlet query={s}", .{case.expression}, 0);
+        defer allocator.free(source);
+        testDefaultTypeQuery(allocator, source, case.valid) catch |err| {
+            if (err != error.OutOfMemory) std.debug.print("array view merge constraint: {s}\n", .{case.expression});
+            return err;
+        };
+    }
+}
+
+test "array view merges readonly explicit contexts and invariant constraints under OOM" {
+    try testArrayViewMergeConstraints(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewMergeConstraints, .{});
+}
+
+fn testMatchArrayWeakeningQueries(allocator: std.mem.Allocator) !void {
+    for ([_]struct { source: [:0]const u8, valid: bool = true }{
+        .{ .source = "let expected:[]u8\nlet query=match true{true=>@as([]u8,[])\nfalse=>@as([]mut u8,[])}" },
+        .{ .source = "let expected:[]mut u8\nlet query=match true{true=>@as([]mut u8,[])\nfalse=>@as([]mut u8,[])}" },
+        .{ .source = "let expected:[]u8\nlet query=@as([]u8,match true{true=>@as([]mut u8,[])\nfalse=>@as([]u8,[])})" },
+        .{ .source = "let query=match true{true=>@as([]mut u8,[])\nfalse=>@as([]u8,[])}", .valid = false },
+        .{ .source = "let query=match true{true=>@as([][]u8,[])\nfalse=>@as([][]mut u8,[])}", .valid = false },
+        .{ .source = "let query=match true{true=>@as([][]u8,[])\nfalse=>@as([]mut []mut u8,[])}", .valid = false },
+        .{ .source = "let read:(xs:[]u8)->uint=0\nlet write:(xs:[]mut u8)->uint=0\nlet query=match true{true=>read\nfalse=>write}", .valid = false },
+        .{ .source = "let read:()->[]u8=unresolved_body\nlet write:()->[]mut u8=unresolved_body\nlet query=match true{true=>read\nfalse=>write}", .valid = false },
+    }) |case| {
+        try testDefaultTypeQuery(allocator, case.source, case.valid);
+    }
+}
+
+test "match ordinary array weakening readonly compatibility under OOM" {
+    try testMatchArrayWeakeningQueries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMatchArrayWeakeningQueries, .{});
+}
+
+fn testContextualViewLoopParity(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "contextual-view-loop-parity.nov",
+        \\let main:()={let xs:[]u8=[1]
+        \\let ys:[]mut u8=[2]
+        \\let a=@as(&[u8],loop {break xs})
+        \\let b=@as(&[u8],loop false {break xs} else {ys[..]})
+        \\let c=@as(&[u8],loop i in 0..2 {break xs} else {ys[..]})
+        \\let d=@as(&[u8],loop x,i in xs,0.. {break xs} else {ys[..]})
+        \\let qa:@TypeOf(@as(&[u8],loop {break xs}))=a
+        \\let qb:@TypeOf(@as(&[u8],loop false {break xs} else {ys[..]}))=b
+        \\let qc:@TypeOf(@as(&[u8],loop i in 0..2 {break xs} else {ys[..]}))=c
+        \\let qd:@TypeOf(@as(&[u8],loop x,i in xs,0.. {break xs} else {ys[..]}))=d
+        \\@println(qa[0],qb[0],qc[0],qd[0])}
+    );
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    if (module.hasErrors()) std.debug.print("contextual view loop parity: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+}
+
+test "array view merges contextual loop break runtime query parity under OOM" {
+    try testContextualViewLoopParity(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testContextualViewLoopParity, .{});
+}
+
 fn testArrayViewInference(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "array-view-inference.nov",
         \\let first:(xs:&[`T])->`T=xs[0]
@@ -4132,6 +4260,8 @@ const Solver = struct {
         const source = root(actual);
         if (formal.value == .array and source.value == .array and !formal.value.array.mutable and source.value.array.mutable)
             return self.unify(formal.value.array.child, source.value.array.child, span, 0);
+        if (formal.value == .array_view and source.value == .array)
+            return self.unify(formal.value.array_view, source.value.array.child, span, 0);
         return self.unify(expected, actual, span, 0);
     }
 
@@ -4763,7 +4893,7 @@ const Solver = struct {
         };
     }
 
-    fn iterationExpression(self: *Solver, frame: *Frame, node: Ast.Node.Index, depth: usize) Ir.BuildError!*Term {
+    fn iterationExpression(self: *Solver, frame: *Frame, node: Ast.Node.Index, expected: ?*Term, depth: usize) Ir.BuildError!*Term {
         const module = frame.ref.module;
         const ast = &module.source.ast;
         const span = module.tokenSpan(ast.firstToken(node));
@@ -4783,7 +4913,7 @@ const Solver = struct {
         const scope = frame.locals.items.len;
         defer frame.locals.shrinkRetainingCapacity(scope);
         const unit = try self.fromType(try self.ir.internType(.void), span, 0);
-        var context: Loop = .{ .result = try self.term(.unknown, span), .allows_value = loop.else_expr != 0 };
+        var context: Loop = .{ .result = expected orelse try self.term(.unknown, span), .allows_value = loop.else_expr != 0, .contextual = expected != null };
         if (!context.allows_value) try self.unify(context.result, unit, span, 0);
         const parent = frame.loop;
         frame.loop = &context;
@@ -4808,20 +4938,20 @@ const Solver = struct {
         frame.locals.shrinkRetainingCapacity(scope);
         frame.loop = parent;
         if (loop.else_expr != 0) {
-            const exhaustion = try self.expression(frame, loop.else_expr, depth + 1);
-            try self.unify(context.result, exhaustion, span, 0);
+            const exhaustion = try self.expressionExpected(frame, loop.else_expr, expected, depth + 1);
+            if (context.contextual) try self.unifyValue(context.result, exhaustion, span) else try self.unify(context.result, exhaustion, span, 0);
             if (root(exhaustion).value == .never and !context.has_break) return exhaustion;
         }
         return context.result;
     }
 
-    fn loopExpression(self: *Solver, frame: *Frame, node: Ast.Node.Index, depth: usize) Ir.BuildError!*Term {
+    fn loopExpression(self: *Solver, frame: *Frame, node: Ast.Node.Index, expected: ?*Term, depth: usize) Ir.BuildError!*Term {
         const module = frame.ref.module;
         const ast = &module.source.ast;
         const span = module.tokenSpan(ast.firstToken(node));
         const loop = ast.fullLoop(node).?;
         const unit = try self.fromType(try self.ir.internType(.void), span, 0);
-        var context: Loop = .{ .result = try self.term(.unknown, span), .allows_value = loop.condition == 0 or loop.else_expr != 0 };
+        var context: Loop = .{ .result = expected orelse try self.term(.unknown, span), .allows_value = loop.condition == 0 or loop.else_expr != 0, .contextual = expected != null };
         if (!context.allows_value) try self.unify(context.result, unit, span, 0);
         const parent = frame.loop;
         frame.loop = &context;
@@ -4839,8 +4969,8 @@ const Solver = struct {
         // Exhaustion belongs to the parent loop's control scope.
         frame.loop = parent;
         if (loop.else_expr != 0) {
-            const exhaustion = try self.expression(frame, loop.else_expr, depth + 1);
-            try self.unify(context.result, exhaustion, span, 0);
+            const exhaustion = try self.expressionExpected(frame, loop.else_expr, expected, depth + 1);
+            if (context.contextual) try self.unifyValue(context.result, exhaustion, span) else try self.unify(context.result, exhaustion, span, 0);
             if (root(exhaustion).value == .never and !context.has_break) return exhaustion;
         } else if (loop.condition == 0 and !context.has_break) {
             return self.term(.never, span);
@@ -5621,7 +5751,13 @@ const Solver = struct {
                         const payload = try self.fieldType(subjects[0], ast.tokenSlice(ast.nodes.items(.main_token)[prong.values[0]]), span, depth + 1);
                         try frame.locals.append(self.allocator, .{ .name = name, .term = payload });
                     }
-                    try self.unifyValue(result, try self.expressionExpected(frame, prong.target_expr, result, depth + 1), span);
+                    const value = try self.expressionExpected(frame, prong.target_expr, expected, depth + 1);
+                    // Inferred arms retain ordinary top-level array weakening,
+                    // but borrowing an owned array requires an explicit view context.
+                    if (expected != null or (root(result).value == .array and root(value).value == .array))
+                        try self.unifyValue(result, value, span)
+                    else
+                        try self.unify(result, value, span, 0);
                 }
                 return result;
             },
@@ -5765,17 +5901,17 @@ const Solver = struct {
                 };
                 if (data.lhs != 0) try self.fail(.unsupported_loop_control, span, null);
                 if (ast.nodes.items(.tag)[node] == .@"break") {
-                    const value = if (data.rhs == 0) try self.fromType(try self.ir.internType(.void), span, 0) else try self.expression(frame, data.rhs, depth + 1);
+                    const value = if (data.rhs == 0) try self.fromType(try self.ir.internType(.void), span, 0) else try self.expressionExpected(frame, data.rhs, if (loop.contextual) loop.result else null, depth + 1);
                     if (root(value).value != .never) {
                         if (data.rhs != 0 and !loop.allows_value) try self.fail(.conditional_value_break, span, null);
-                        try self.unify(loop.result, value, span, 0);
+                        if (loop.contextual) try self.unifyValue(loop.result, value, span) else try self.unify(loop.result, value, span, 0);
                         loop.has_break = true;
                     }
                 } else loop.has_continue = true;
                 return self.term(.never, span);
             },
-            .loop_condition, .loop_cont, .loop_else => return self.loopExpression(frame, node, depth + 1),
-            .loop_range => return self.iterationExpression(frame, node, depth + 1),
+            .loop_condition, .loop_cont, .loop_else => return self.loopExpression(frame, node, expected, depth + 1),
+            .loop_range => return self.iterationExpression(frame, node, expected, depth + 1),
             .range => {
                 if (data.lhs == 0) {
                     try self.fail(.not_a_value, span, null);
@@ -5972,7 +6108,7 @@ const Solver = struct {
                             if (!self.querying and callee_target.ref.isNoreturn()) return self.term(.never, span);
                             const needs_body = if (self.querying)
                                 TypeResolver.hasInferredSignature(&callee_target.ref.module.source.ast, callee_target.ref.function().proto_node) or
-                                    (callee_target.ref.local == null and callee_target.ref.module.getDeclaration(callee_target.ref.id).?.is_generic_function and returnOnlyVariable(f.result, f.params, 0))
+                                    ((callee_target.ref.local != null or callee_target.ref.module.getDeclaration(callee_target.ref.id).?.is_generic_function) and returnOnlyVariable(f.result, f.params, 0))
                             else
                                 callee_target.ref.local != null or callee_target.ref.module.getDeclaration(callee_target.ref.id).?.is_generic_function or
                                     (self.establishedType(callee_target.ref) == null and callee_target.ref.module.source.ast.fullFnProto(callee_target.ref.function().proto_node).?.ast.infer_result);

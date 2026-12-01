@@ -53,6 +53,22 @@ fn formal(body: Ir.Body, i: usize) usize {
     return i;
 }
 
+// Select the runtime merge input on this particular CFG edge. Empty then
+// arms share their predecessor with the branch dispatch, so the edge ordinal
+// (not just the predecessor index) is significant.
+fn mergeInput(body: Ir.Body, from: usize, to: usize, edge: usize) ?Ir.ValueId {
+    if (to >= body.instructions.len) return null;
+    return switch (body.instructions[to].op) {
+        .branch => |b| if (from < b.else_start and
+            !(from == b.then_start - 1 and edge == 1)) b.then_value else b.else_value,
+        .loop => |l| if (body.instructions[from].op == .loop_break and Ir.enclosingLoop(body, from) == to)
+            body.instructions[from].op.loop_break
+        else
+            l.else_value,
+        else => null,
+    };
+}
+
 pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: []const [2]usize) !ViewFlow {
     const n = body.instructions.len;
     const width = (std.math.add(usize, n, 63) catch return error.OutOfMemory) / 64;
@@ -99,8 +115,13 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                 .local_load => |slot| changed = merge(row(origins, width, i), row(reaching, width, i * slot_count + slot_ids[@backingInt(slot)])) or changed,
                 else => {},
             };
-            for (edges[i]) |next| {
+            for (edges[i], 0..) |next, edge| {
                 if (next >= n) continue;
+                if (isView(ir, body, @fromBackingInt(@intCast(next)))) {
+                    if (mergeInput(body, i, next, edge)) |value| {
+                        changed = merge(row(origins, width, next), row(origins, width, @backingInt(value))) or changed;
+                    }
+                }
                 if (!reachable[next]) {
                     reachable[next] = true;
                     changed = true;
@@ -119,6 +140,8 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
     }
     const scratch = try allocate(allocator, 1, width);
     defer allocator.free(scratch);
+    const edge_live = try allocate(allocator, 1, width);
+    defer allocator.free(edge_live);
     changed = true;
     while (changed) {
         changed = false;
@@ -127,9 +150,24 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
             i -= 1;
             if (!reachable[i]) continue;
             @memset(scratch, 0);
-            for (edges[i]) |next| _ = merge(scratch, row(live, width, next));
-            unset(scratch, i);
+            for (edges[i], 0..) |next, edge| {
+                @memcpy(edge_live, row(live, width, next));
+                if (next < n and isView(ir, body, @fromBackingInt(@intCast(next)))) {
+                    if (mergeInput(body, i, next, edge)) |value| {
+                        unset(edge_live, next);
+                        // The runtime exit copies this operand even when the
+                        // result is ignored; intervening effects must not
+                        // invalidate its descriptor before that copy.
+                        set(edge_live, @backingInt(value));
+                    }
+                }
+                _ = merge(scratch, edge_live);
+            }
             const op = body.instructions[i].op;
+            // Merge definitions occur on incoming edges, not at the merge
+            // instruction. Ordinary definitions kill only their SSA carrier:
+            // aliases in outer slots must survive constructor reexecution.
+            if (op != .branch and op != .loop) unset(scratch, i);
             switch (op) {
                 .parameter => if (ir.getType(body.instructions[i].ty).? == .array_view) {
                     // This is an entry value, not a new dynamic declaration.

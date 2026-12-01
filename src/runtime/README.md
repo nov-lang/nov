@@ -90,6 +90,10 @@ The owner is the original stable shared-array header, including for subslices;
 `void *object` slot is registered as a GC root. Generated functions root view
 parameters and temporaries across allocations, and formatting helpers retain
 that root while nested converters run. Reads reacquire the owner's backing.
+Branch/match and loop break/else merges shallow-copy the descriptor into rooted
+function-scope storage without allocating. `ViewFlow` translates carrier liveness
+on each incoming CFG edge, preserving possible owners without extending an arm's
+loan into mutually exclusive siblings.
 
 Views are readonly, nonescaping and nonstorable language values; the frontend
 and whole-program proof exclude owner mutation while a view is live. Runtime
@@ -110,7 +114,8 @@ result type; the element type must match exactly. This detaches recursive array
 children while preserving repeated aliases within the cloned graph. The extra
 outer allocation/copy is intentionally accepted for now; direct window-aware
 memoized cloning is deferred. The internal copying `array_slice` operation and
-its runtime helper remain unchanged until frontend migration.
+its runtime helper remain for internal/source-free fixtures; source slicing
+always produces a borrowed view.
 
 `GcRuntime.zig` owns standalone C helper tests for owner retention, blocked
 allocation during view operations, negative/inclusive bounds, overflow and

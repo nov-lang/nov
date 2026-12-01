@@ -79,6 +79,75 @@ let mutable_binding_cfg_and_last_use: () = {
 }
 
 @[test]
+let branch_match_results_and_sibling_isolation: () = {
+    let check = (pick: bool) {
+        let mut a = [1, 2]
+        let mut b = [3, 4]
+        let av = a[..]
+        let bv = b[..]
+        let selected = if pick {
+            b[0] = 30
+            av
+        } else {
+            a[0] = 10
+            bv
+        }
+        @assert(selected[0] == if pick { 1 } else { 3 })
+        let matched = match pick {
+            true => a[1..]
+            false => b[1..]
+        }
+        @assert(matched[0] == if pick { 2 } else { 4 })
+        let nested = if pick {
+            if @len(a) == 2 { a[..1] } else { b[..1] }
+        } else { b[..1] }
+        @assert(@len(nested) == 1)
+        let contextual: &[int] = if pick { a } else { b[..] }
+        @assert(@len(contextual) == 2)
+        let typed: @TypeOf(if pick { a[..] } else { b[..] }) = selected
+        @assert(@len(typed) == 2)
+    }
+    check(true)
+    check(false)
+    @assert(@clone(if true { [1, 2][..] } else { [3, 4][..] }) == [1, 2])
+}
+
+@[test]
+let loop_break_else_and_nested_view_results: () = {
+    let values = [10, 20, 30]
+    let unconditional = loop {
+        break values[1..]
+    }
+    @assert(unconditional[0] == 20)
+    @assert(@clone(loop {
+        break [1, 2][..]
+    }) == [1, 2])
+    let exhausted = loop false {
+    } else { values[..1] }
+    @assert(exhausted[0] == 10)
+    let ranged = loop i in 0..3 {
+        if i == 1 {
+            break values[1..]
+        }
+    } else { values[0..0] }
+    @assert(@len(ranged) == 2 and ranged[-1] == 30)
+    let zipped = loop item, index in values, @as(int, 0).. {
+        if item == 20 {
+            break values[index..]
+        }
+    } else { values[0..0] }
+    @assert(zipped[0] == 20)
+    let nested = loop {
+        let middle = loop {
+            break values[1..]
+        }
+        break middle[..1]
+    }
+    @assert(@len(nested) == 1 and nested[0] == 20)
+    @assert(total(if @len(values) == 3 { values[..2] } else { values[..] }) == 30)
+}
+
+@[test]
 let queries_callbacks_and_formatting: () = {
     let mut calls = 0
     let tick = () -> int {

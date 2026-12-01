@@ -2682,11 +2682,26 @@ compiler never traces an interior pointer as a root.
 
 Initially views are local/call-scoped: returning, capturing, storing in arrays,
 structs/unions or globals, reference-to-view construction, and foreign ABI use
-reject. View-valued conditional/match/loop results are not yet supported; local
-view assignments inside those control-flow constructs work. Mutation, append,
-`@clear`, reference iteration, and equality on views are unsupported. Use
+reject. `if`, `match`, and loop `break`/`else` expressions may select a view;
+continuing paths must produce the same exact view type. An explicit `&[T]`
+context can borrow owned-array branch/break values. The selected descriptor keeps
+its owner rooted, and all possible source loans remain protected through last use.
+Branch operands are live on their incoming paths, not in unchosen siblings.
+Mutation, append, `@clear`, reference iteration, and equality on views remain
+unsupported. Use
 `@clone(view)` for owned storage, mutable elements, or structural comparisons.
 Mutable-view construction syntax remains deferred.
+
+```nov
+let main: () = {
+    let items = [1, 2, 3, 4]
+    let half = if @len(items) == 4 { items[..2] } else { items[..] }
+    let first = loop {
+        break half[..1]
+    }
+    @println(first) ; [1]
+}
+```
 
 References require explicit dereferencing, as in `r.*[1..]`. Array literals can
 be indexed/sliced directly: `[1, 2][0]` and `[1, 2][..]` both work. The ordinary

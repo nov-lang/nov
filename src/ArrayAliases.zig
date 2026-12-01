@@ -169,6 +169,13 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                         changed = merge(value, row(values, width, @backingInt(b.then_value))) or changed;
                         if (b.else_value) |v| changed = merge(value, row(values, width, @backingInt(v))) or changed;
                     },
+                    .loop => |loop| {
+                        if (loop.else_value) |v| changed = merge(value, row(values, width, @backingInt(v))) or changed;
+                        for (body.instructions[0..i], 0..) |candidate, at| {
+                            if (candidate.op != .loop_break or Ir.enclosingLoop(body, at) != i) continue;
+                            if (candidate.op.loop_break) |v| changed = merge(value, row(values, width, @backingInt(v))) or changed;
+                        }
+                    },
                     // array_set may forward its input under the shared-object migration.
                     .array_set => |s| changed = merge(value, row(values, width, @backingInt(s.array))) or changed,
                     else => changed = unknown(value) or changed,

@@ -331,8 +331,12 @@ Implemented initial slice:
   full contents. Callback signatures remain invariant, and typed helper aliases
   must use view parameters. `reduce` traverses a borrowed tail without copying.
 - Global known-data expressions may consume temporary views with `@len`/`@clone`,
-  but cannot store one. View-valued conditional/match/loop results, view equality,
-  reference iteration, mutable views and escaping views remain unsupported.
+  but cannot store one. View-valued `if`/`match` and loop break/else results now
+  work with exact child types and explicit contextual owned-array borrowing.
+  Edge-specific phi liveness protects every possible source after a merge without
+  leaking arm operands into sibling paths. Loop-result aliases retain every
+  possible break/else owner. View equality, reference iteration, mutable views and
+  escaping views remain unsupported.
 
 Validation: the full CLI suite passes, including default/debug/release and
 relocated stdlib checks. The view-selected unit group passes 19/19; direct
@@ -343,7 +347,7 @@ bounds, empty views, source rebinding, clone topology and forced GC. Repeated
 helper calls exclude per-activation private-builder writes from external effect
 summaries; unknown/escaping effects still fail closed. Generic borrowing arguments
 wait for actual array constraints/defaults instead of prematurely inferring views.
-`tests/array-views.nov` has seven executable tests; `tests/array-slices.nov` retains
+`tests/array-views.nov` has nine executable tests; `tests/array-slices.nov` retains
 five. `examples/collections.nov` demonstrates a view and explicit editable clone.
 
 Broad backend and broad `view` unit filters exceeded 120 seconds. A cold full
@@ -351,6 +355,17 @@ CLI run also exceeded 240 seconds before its cached rerun passed. No full
 unfiltered-unit pass is claimed. Context-insensitive callback summaries can still
 conservatively reject safe calls when one specialization has different callback
 effects at different call sites.
+
+Merge follow-up validation: focused inference/backend merge tests and source-free
+view safety tests pass, including OOM sweeps, empty/terminal arms, nested merges,
+loop-carried aliases, ignored exits and later argument mutation. Generated-C tests
+retain managed owners across inner region lifetimes and forced GC, with allocation
+blocked during selection/read at O0/O3 with UBSan. Existing source-free escape
+restrictions remain enforced. Full CLI validation passed on the cached rerun;
+the unfiltered borrow suite exceeded 120 seconds and cold CLI runs exceeded
+240 seconds, so no broader unfiltered-unit pass is claimed. Explicit clone result
+contexts retain the operand's merged-view shape and exact element width; focused
+frontend OOM coverage checks that no implicit array copies are introduced.
 
 ## Large structs and unions: migrate call sites
 

@@ -2553,3 +2553,221 @@ fn testViewReferenceParameters(allocator: std.mem.Allocator, expired: bool) !voi
 test "IR-derived views incoming scalar references may designate elements and respect last use under OOM" {
     for ([_]bool{ false, true }) |expired| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewReferenceParameters, .{expired});
 }
+
+const ViewMergeCase = enum { sibling, left, right, ignored, arm_tail, effect_tail, later_argument, preexisting, empty, terminal, nested };
+fn testViewMerge(allocator: std.mem.Allocator, case: ViewMergeCase) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(0), // preexisting inputs, normally unused
+        t.slice(1),
+        ins(t.boolean, .{ .constant = t.yes }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(1), .rhs = id(0) } }), // then 5
+        t.slice(0),
+        t.unitValue(), // tail after the selected value
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // else 8
+        t.slice(1),
+        t.unitValue(),
+        ins(t.view, .{ .branch = .{ .condition = id(4), .then_start = 5, .else_start = 8, .then_value = id(6), .else_value = id(9) } }),
+        t.unitValue(), // 12 joined mutation
+        ins(t.unsigned, .{ .array_len = id(11) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // after last use
+        t.unitValue(),
+    };
+    switch (case) {
+        .sibling => {},
+        .left, .right => code[12] = ins(t.unit, .{ .array_extend = .{ .array = id(if (case == .left) 0 else 1), .rhs = id(1) } }),
+        .ignored => code[13] = t.unitValue(),
+        .arm_tail => {
+            code[7] = ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } });
+            code[13] = t.unitValue(); // Even an unused result must reach the exit intact.
+        },
+        .effect_tail => {
+            const writer = try t.function(&.{t.array});
+            try t.publish(writer, &.{ ins(t.array, .{ .parameter = 0 }), ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }), t.unitValue() });
+            code[2] = ins(t.ir.getFunction(writer).?.ty, .{ .function_ref = writer });
+            code[7] = ins(t.unit, .{ .call = .{ .callee = id(2), .args = &.{id(0)} } });
+            code[13] = t.unitValue();
+        },
+        .later_argument => {
+            const pair = try t.function(&.{ t.view, t.array });
+            try t.publish(pair, &.{t.unitValue()});
+            code[2] = ins(t.ir.getFunction(pair).?.ty, .{ .function_ref = pair });
+            code[3] = ins(t.integer, .{ .constant = t.zero });
+            code[12] = ins(t.array, .{ .array_set = .{ .array = id(0), .index = id(3), .value = id(3) } });
+            code[13] = ins(t.unit, .{ .call = .{ .callee = id(2), .args = &.{ id(11), id(12) } } });
+        },
+        .preexisting => {
+            code[11].op.branch.then_value = id(2);
+            code[11].op.branch.else_value = id(3);
+        },
+        .empty => {
+            // No then instructions: the dispatch-to-merge edge selects input 2.
+            code[11].op.branch.then_start = 8;
+            code[11].op.branch.then_value = id(2);
+        },
+        .terminal => {
+            code[7] = ins(t.unit, .{ .return_value = null });
+            code[11].op.branch.then_value = id(7);
+        },
+        .nested => {
+            code[5] = ins(t.boolean, .{ .constant = t.yes });
+            // Empty nested arms select already-existing values.
+            code[6] = ins(t.view, .{ .branch = .{ .condition = id(5), .then_start = 6, .else_start = 6, .then_value = id(2), .else_value = id(3) } });
+            code[12] = ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } });
+        },
+    }
+    try t.publish(entry, &code);
+    try t.expect(switch (case) {
+        .left, .right, .arm_tail, .effect_tail, .later_argument, .nested => true,
+        else => false,
+    });
+}
+
+test "view-valued merges edge-specific siblings preexisting empty terminal nested ignored and OOM" {
+    for (std.enums.values(ViewMergeCase)) |case| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewMerge, .{case});
+}
+
+fn testViewLoopMerge(allocator: std.mem.Allocator, source: u32, expired: bool, tail: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.boolean, .{ .constant = t.yes }), // condition 2
+        t.slice(0), // body 3
+        t.unitValue(),
+        ins(t.unit, .{ .loop_break = id(3) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // else 6: sibling of break
+        t.slice(1),
+        t.unitValue(),
+        ins(t.view, .{ .loop = .{ .condition_start = 2, .body_start = 3, .condition = id(2), .body = id(5), .else_start = 6, .else_value = id(7) } }),
+        t.unitValue(),
+        ins(t.unsigned, .{ .array_len = id(9) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } }),
+        t.unitValue(),
+    };
+    if (!expired) code[10] = ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } });
+    if (tail) {
+        code[if (source == 0) @as(usize, 4) else 8] = ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } });
+        code[10] = t.unitValue();
+        code[11] = t.unitValue(); // Ignored loop result still evaluates/copies its input.
+    }
+    try t.publish(entry, &code);
+    try t.expect(tail or !expired);
+}
+
+test "view-valued merges loop break else sources last use ignored payload tails and OOM" {
+    for ([_]u32{ 0, 1 }) |source| for ([_]bool{ false, true }) |expired| for ([_]bool{ false, true }) |tail| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewLoopMerge, .{ source, expired, tail });
+    };
+}
+
+fn testViewMergeDelayedParameter(allocator: std.mem.Allocator, expired: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{ t.array, t.view });
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .parameter = 0 }),
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.unitValue(),
+        ins(t.boolean, .{ .constant = t.yes }),
+        ins(t.view, .{ .parameter = 1 }), // then: delayed formal
+        t.slice(1), // else: independent fresh owner
+        ins(t.view, .{ .branch = .{ .condition = id(3), .then_start = 4, .else_start = 5, .then_value = id(4), .else_value = id(5) } }),
+        ins(t.unsigned, .{ .array_len = id(6) }),
+        t.unitValue(),
+    };
+    code[if (expired) @as(usize, 8) else 2] = ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } });
+    try t.publish(entry, &code);
+    try t.expect(!expired);
+}
+
+test "view-valued merges retain delayed formal roots at entry and expire under OOM" {
+    for ([_]bool{ false, true }) |expired| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewMergeDelayedParameter, .{expired});
+}
+
+fn testViewCarriedMerge(allocator: std.mem.Allocator, carried: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    const code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        t.slice(1),
+        ins(t.view, .{ .local_slot = id(2) }),
+        ins(t.boolean, .{ .constant = t.yes }), // condition 4
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // body 5
+        ins(t.view, .{ .local_load = id(3) }),
+        ins(t.unsigned, .{ .array_len = id(6) }), // previous iteration's result
+        ins(t.boolean, .{ .constant = t.yes }),
+        t.slice(0), // then 9: reexecuted constructor must not kill slot aliases
+        t.slice(1), // else 10
+        ins(t.view, .{ .branch = .{ .condition = id(8), .then_start = 9, .else_start = 10, .then_value = id(9), .else_value = id(10) } }),
+        if (carried) ins(t.unit, .{ .local_store = .{ .slot = id(3), .value = id(11) } }) else t.unitValue(),
+        ins(t.unit, .loop_continue),
+        ins(t.unit, .{ .loop = .{ .condition_start = 4, .body_start = 5, .condition = id(4), .body = id(13) } }),
+        ins(t.view, .{ .local_load = id(3) }),
+        ins(t.unsigned, .{ .array_len = id(15) }),
+        t.unitValue(),
+    };
+    try t.publish(entry, &code);
+    try t.expect(carried);
+}
+
+test "view-valued merges preserve loop-carried outer slot aliases across reexecution under OOM" {
+    for ([_]bool{ false, true }) |carried| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewCarriedMerge, .{carried});
+}
+
+fn testViewNestedBreaks(allocator: std.mem.Allocator, source: u32, expired: bool, ignored_tail: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const entry = try t.function(&.{});
+    var code = [_]Ir.Instruction{
+        ins(t.array, .{ .array_literal = &.{} }), // 0
+        ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.boolean, .{ .constant = t.yes }), // unconditional loop condition
+        ins(t.boolean, .{ .constant = t.yes }), // body / nested branch condition
+        t.slice(0), // then 4
+        t.unitValue(),
+        ins(t.unit, .{ .loop_break = id(4) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(1) } }), // else 7
+        t.slice(1),
+        t.unitValue(),
+        ins(t.unit, .{ .loop_break = id(8) }),
+        ins(t.unit, .{ .branch = .{ .condition = id(3), .then_start = 4, .else_start = 7, .then_value = id(6), .else_value = id(10), .returns = true } }),
+        ins(t.view, .{ .loop = .{ .condition_start = 2, .body_start = 3, .condition = id(2), .body = id(11), .unconditional = true } }),
+        t.unitValue(),
+        ins(t.unsigned, .{ .array_len = id(12) }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } }),
+        t.unitValue(),
+    };
+    if (!expired) code[13] = ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } });
+    if (ignored_tail) {
+        code[if (source == 0) @as(usize, 5) else 9] = ins(t.unit, .{ .array_extend = .{ .array = id(source), .rhs = id(1) } });
+        code[13] = t.unitValue();
+        code[14] = t.unitValue();
+    }
+    try t.publish(entry, &code);
+    try t.expect(ignored_tail or !expired);
+}
+
+test "view-valued merges nested terminal arms route multiple breaks to unconditional loop under OOM" {
+    for ([_]u32{ 0, 1 }) |source| for ([_]bool{ false, true }) |expired| for ([_]bool{ false, true }) |ignored_tail| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewNestedBreaks, .{ source, expired, ignored_tail });
+    };
+}

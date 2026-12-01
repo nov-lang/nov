@@ -1324,11 +1324,11 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
     for (body.instructions, 0..) |instruction, i| {
         const ty = self.getType(instruction.ty) orelse return error.InvalidTypeId;
         if (ty == .reference) return error.InvalidOperation;
-        // View results require an explicit constructor or local transport.
-        // In particular, merges and ordinary cloning cannot fabricate a view.
+        // View results require a constructor, local transport, or an exact-
+        // typed control-flow merge. Ordinary cloning cannot fabricate a view.
         if (ty == .array_view and instruction.boxed) return error.InvalidOperation;
         if (ty == .array_view) switch (instruction.op) {
-            .parameter, .local_slot, .local_load, .array_view_slice => {},
+            .parameter, .local_slot, .local_load, .array_view_slice, .branch, .loop => {},
             else => return error.InvalidOperation,
         };
         try self.validateSpan(instruction.span);
@@ -2562,7 +2562,7 @@ fn testArrayViewIsolation(allocator: std.mem.Allocator) !void {
     try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
     code[10] = saved;
     code[9].ty = view;
-    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+    try expectArrayViewStructureError(&ir, function, body, error.OperandTypeMismatch);
 }
 
 fn testArrayViewNestedClone(allocator: std.mem.Allocator) !void {
@@ -2603,9 +2603,55 @@ fn testArrayViewNestedClone(allocator: std.mem.Allocator) !void {
     try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
 }
 
-test "array view verifier rejects capabilities private regions merges and recursive clone conversions under OOM" {
+test "array view verifier rejects capabilities private regions mistyped merges and recursive clone conversions under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewIsolation, .{});
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewNestedClone, .{});
+}
+
+fn testArrayViewMerges(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = 1;
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const other = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
+    const view = try ir.internType(.{ .array_view = integer });
+    const wrong = try ir.internType(.{ .array_view = other });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ boolean, view, wrong }, .result = unit } });
+    const function = try ir.addFunction("view_merges", signature, .{ .start = 0, .end = 0 });
+    const ins = TestFunctions.instruction;
+    const id = ReferenceTests.id;
+    var code = [_]Instruction{
+        ins(boolean, .{ .parameter = 0 }),
+        ins(view, .{ .parameter = 1 }),
+        ins(wrong, .{ .parameter = 2 }),
+        ins(view, .{ .branch = .{ .condition = id(0), .then_start = 3, .else_start = 3, .then_value = id(1), .else_value = id(1) } }),
+        ins(boolean, .{ .parameter = 0 }), // loop condition
+        ins(unit, .{ .loop_break = id(3) }),
+        ins(view, .{ .loop = .{ .condition_start = 4, .body_start = 5, .condition = id(4), .body = id(5), .else_start = 6, .else_value = id(1) } }),
+        ins(unit, .{ .constant = try ir.internConstant(.{ .ty = unit, .value = .void }) }),
+    };
+    const body: Body = .{ .instructions = &code, .result = id(7) };
+    try ir.verifyBodyStructure(function, body);
+    for ([_]bool{ false, true }) |then_arm| {
+        if (then_arm) code[3].op.branch.then_value = id(2) else code[3].op.branch.else_value = id(2);
+        try expectArrayViewStructureError(&ir, function, body, error.OperandTypeMismatch);
+        code[3].op.branch.then_value = id(1);
+        code[3].op.branch.else_value = id(1);
+    }
+    code[5].op.loop_break = id(2);
+    try expectArrayViewStructureError(&ir, function, body, error.OperandTypeMismatch);
+    code[5].op.loop_break = id(3);
+    code[6].op.loop.else_value = id(2);
+    try expectArrayViewStructureError(&ir, function, body, error.OperandTypeMismatch);
+    code[6].op.loop.else_value = id(1);
+    code[3].boxed = true;
+    try expectArrayViewStructureError(&ir, function, body, error.InvalidOperation);
+}
+
+test "array view merges require exact branch break and else types under OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testArrayViewMerges, .{});
 }
 
 fn testArrayViewMetadata(allocator: std.mem.Allocator) !void {

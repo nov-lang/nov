@@ -4149,6 +4149,171 @@ fn emitArrayViewTest(allocator: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
+// View merges use the same shallow assignments as other managed values. Their
+// function-scope object roots must outlive both private arms and loop regions.
+fn emitArrayViewMergeTest(allocator: std.mem.Allocator) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const unsigned = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const boolean = try ir.internType(.boolean);
+    const unit = try ir.internType(.void);
+    const string = try ir.internType(.string);
+    const row = try ir.internType(.{ .array = .{ .child = integer } });
+    const collect_sig = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const collect = try ir.addFunction("mergecollect", collect_sig, span);
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    try ir.setFunctionBody(collect, &.{.{ .ty = unit, .span = span, .op = .{ .constant = empty } }}, @fromBackingInt(0));
+    const id = struct {
+        fn v(i: u32) Ir.ValueId {
+            return @fromBackingInt(i);
+        }
+        fn ins(ty: Ir.TypeId, op: Ir.Operation) Ir.Instruction {
+            return .{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = op };
+        }
+    };
+    for ([_]Ir.TypeId{ string, row }, 0..) |element, kind| {
+        const view = try ir.internType(.{ .array_view = element });
+        for (0..5) |variant| {
+            const result = if (variant >= 3) unsigned else element;
+            const sig = try ir.internType(.{ .function = .{ .params = &.{ view, view, boolean, boolean, integer }, .result = result } });
+            const name = try std.fmt.allocPrint(allocator, "viewmerge{d}_{d}", .{ kind, variant });
+            defer allocator.free(name);
+            const function = try ir.addFunction(name, sig, span);
+            var code: std.ArrayList(Ir.Instruction) = .empty;
+            defer code.deinit(allocator);
+            try code.appendSlice(allocator, &.{
+                id.ins(view, .{ .parameter = 0 }),
+                id.ins(view, .{ .parameter = 1 }),
+                id.ins(boolean, .{ .parameter = 2 }),
+                id.ins(boolean, .{ .parameter = 3 }),
+                id.ins(integer, .{ .parameter = 4 }),
+            });
+            var merged: Ir.ValueId = undefined;
+            if (variant == 1 or variant == 4) {
+                try code.appendSlice(allocator, &.{
+                    id.ins(boolean, .{ .unary = .{ .op = .bool_not, .operand = id.v(2) } }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(0), .start = null, .end = null } }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(1), .start = null, .end = null } }),
+                    id.ins(view, .{ .branch = .{ .condition = id.v(3), .then_start = 6, .else_start = 7, .then_value = id.v(6), .else_value = id.v(7) } }),
+                    id.ins(unit, .{ .loop_break = id.v(8) }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(1), .start = null, .end = null } }),
+                    id.ins(view, .{ .loop = .{ .condition_start = 5, .body_start = 6, .condition = id.v(5), .body = id.v(9), .else_start = 10, .else_value = id.v(10) } }),
+                });
+                merged = id.v(11);
+            } else if (variant == 2) {
+                try code.appendSlice(allocator, &.{
+                    id.ins(element, .{ .array_index = .{ .array = id.v(0), .index = id.v(4) } }),
+                    id.ins(unit, .{ .return_value = id.v(5) }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(1), .start = null, .end = null } }),
+                    id.ins(view, .{ .branch = .{ .condition = id.v(2), .then_start = 5, .else_start = 7, .then_value = id.v(6), .else_value = id.v(7) } }),
+                });
+                merged = id.v(8);
+            } else {
+                try code.appendSlice(allocator, &.{
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(0), .start = null, .end = null } }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(1), .start = null, .end = null } }),
+                    id.ins(view, .{ .branch = .{ .condition = id.v(3), .then_start = 5, .else_start = 6, .then_value = id.v(5), .else_value = id.v(6) } }),
+                    id.ins(view, .{ .array_view_slice = .{ .base = id.v(1), .start = null, .end = null } }),
+                    id.ins(view, .{ .branch = .{ .condition = id.v(2), .then_start = 5, .else_start = 8, .then_value = id.v(7), .else_value = id.v(8) } }),
+                });
+                merged = id.v(9);
+            }
+            try code.append(allocator, id.ins(collect_sig, .{ .function_ref = collect }));
+            const callee = id.v(@intCast(code.items.len - 1));
+            try code.append(allocator, id.ins(unit, .{ .call = .{ .callee = callee, .args = &.{} } }));
+            try code.append(allocator, id.ins(result, if (variant >= 3) .{ .array_len = merged } else .{ .array_index = .{ .array = merged, .index = id.v(4) } }));
+            try ir.setFunctionBody(function, code.items, id.v(@intCast(code.items.len - 1)));
+        }
+    }
+    // Demand the ordinary layouts and allocating string helper used by setup.
+    const strings = try ir.internType(.{ .array = .{ .child = string } });
+    const rows = try ir.internType(.{ .array = .{ .child = row } });
+    const setup_sig = try ir.internType(.{ .function = .{ .params = &.{ string, row }, .result = unit } });
+    const setup = try ir.addFunction("mergesetup", setup_sig, span);
+    try ir.setFunctionBody(setup, &.{
+        id.ins(string, .{ .parameter = 0 }),
+        id.ins(row, .{ .parameter = 1 }),
+        id.ins(string, .{ .binary = .{ .op = .add, .lhs = id.v(0), .rhs = id.v(0) } }),
+        id.ins(strings, .{ .array_literal = &.{id.v(2)} }),
+        id.ins(rows, .{ .array_literal = &.{id.v(1)} }),
+        id.ins(row, .{ .array_literal = &.{} }),
+        id.ins(unit, .{ .constant = empty }),
+    }, id.v(6));
+    const library = try emit(allocator, &ir, null);
+    defer allocator.free(library);
+    var out = std.Io.Writer.Allocating.init(allocator);
+    errdefer out.deinit();
+    // A pure IR safepoint avoids inventing foreign-call effects while the C
+    // harness injects collection at exactly the post-merge call boundary.
+    var marker = std.Io.Writer.Allocating.init(allocator);
+    defer marker.deinit();
+    try writeScopedFunctionName(&marker.writer, ir.getFunction(collect).?);
+    try marker.writer.writeAll("(void) {\n");
+    const offset = std.mem.indexOf(u8, library, marker.written()).? + marker.written().len;
+    try out.writer.writeAll(library[0..offset]);
+    try out.writer.writeAll("    merge_collect();\n");
+    try out.writer.writeAll(library[offset..]);
+    for (ir.functions.items) |function| {
+        try out.writer.print("#define {s} ", .{function.name});
+        try writeScopedFunctionName(&out.writer, function);
+        try out.writer.writeByte('\n');
+    }
+    try out.writer.print("#define merge_string_element nov_element_{d}\n#define merge_row_element nov_element_{d}\n#define merge_integer_element nov_element_{d}\n", .{ @backingInt(string), @backingInt(row), @backingInt(integer) });
+    return out.toOwnedSlice();
+}
+
+test "array view merges source free nested branches terminal arms loop break else empty GC O0 O3 UBSan" {
+    const library = try emitArrayViewMergeTest(test_gpa);
+    defer test_gpa.free(library);
+    const harness =
+        \\#include <assert.h>
+        \\static unsigned collections;
+        \\void merge_collect(void) { assert(fail_allocations); ++collections; nov_gc_collect(&nov_rt_heap); }
+        \\int main(void) {
+        \\ nov_array strings={0}, rows={0}, row={0}; nov_string text={0};
+        \\ void **roots[]={&strings.object,&rows.object,&row.object,&text.owner};
+        \\ nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,4);
+        \\ nov_rt_heap.collect_every_allocation=1;
+        \\ text=nov_string_concat((nov_string){NULL,(const unsigned char*)"managed",7},(nov_string){NULL,(const unsigned char*)"!",1});
+        \\ strings=nov_array_new(3,3,&merge_string_element);
+        \\ ((nov_string*)nov_array_data(strings))[0]=text;
+        \\ ((nov_string*)nov_array_data(strings))[1]=(nov_string){NULL,(const unsigned char*)"other",5};
+        \\ ((nov_string*)nov_array_data(strings))[2]=((nov_string*)nov_array_data(strings))[1];
+        \\ row=nov_array_new(1,1,&merge_integer_element); ((intptr_t*)nov_array_data(row))[0]=73;
+        \\ rows=nov_array_new(2,2,&merge_row_element);
+        \\ ((nov_array*)nov_array_data(rows))[0]=row; ((nov_array*)nov_array_data(rows))[1]=row;
+        \\ nov_array_view a={strings.object,0,1}, b={strings.object,1,2};
+        \\ nov_array_view x={rows.object,0,1}, y={rows.object,1,1};
+        \\ void *text_owner=text.owner, *row_owner=row.object;
+        \\ text.owner=NULL; row.object=NULL;
+        \\ fail_allocations=1;
+        \\ for (unsigned outer=0;outer<2;++outer) for(unsigned inner=0;inner<2;++inner) {
+        \\  nov_string s=viewmerge0_0(a,b,outer,inner,0); assert(s.owner==(outer && inner ? text_owner : NULL) && s.len==(outer && inner ? 8u : 5u));
+        \\  s=viewmerge0_1(a,b,outer,inner,-1); assert(s.owner==(!outer && inner ? text_owner : NULL) && s.len==(!outer && inner ? 8u : 5u));
+        \\  s=viewmerge0_2(a,b,outer,inner,0); assert(s.owner==(outer ? text_owner : NULL));
+        \\  assert(viewmerge0_3(a,b,outer,inner,0)==(outer && inner ? 1u : 2u));
+        \\  assert(viewmerge0_4(a,b,outer,inner,0)==(!outer && inner ? 1u : 2u));
+        \\  nov_array r=viewmerge1_0(x,y,outer,inner,0); assert(r.object==row_owner && ((intptr_t*)nov_array_data(r))[0]==73);
+        \\  r=viewmerge1_1(x,y,outer,inner,-1); assert(r.object==row_owner);
+        \\  r=viewmerge1_2(x,y,outer,inner,0); assert(r.object==row_owner);
+        \\  assert(viewmerge0_3((nov_array_view){strings.object,2,0},(nov_array_view){0},outer,inner,0)==0);
+        \\  assert(viewmerge1_3((nov_array_view){rows.object,2,0},(nov_array_view){0},outer,inner,0)==0);
+        \\  assert(viewmerge0_4((nov_array_view){strings.object,3,0},(nov_array_view){0},outer,inner,0)==0);
+        \\  assert(viewmerge1_4((nov_array_view){rows.object,2,0},(nov_array_view){0},outer,inner,0)==0);
+        \\ }
+        \\ assert(collections==44); fail_allocations=0; nov_gc_pop(&nov_rt_heap,&frame);
+        \\ nov_gc_collect(&nov_rt_heap); assert(!nov_rt_heap.live_objects);
+        \\ nov_gc_shutdown(&nov_rt_heap); return 0;
+        \\}
+    ;
+    const c = try std.mem.concat(test_gpa, u8, &.{ approved_helper_allocator, "void merge_collect(void);\n", library, harness });
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "", "", mode);
+}
+
 fn testArrayViewEmission(allocator: std.mem.Allocator) !void {
     const c = emitArrayViewTest(allocator) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else err;
     defer allocator.free(c);

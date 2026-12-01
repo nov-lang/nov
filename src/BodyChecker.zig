@@ -3460,7 +3460,9 @@ const Context = struct {
             if (expected) |want| {
                 const target = self.ir.getType(want.ty).?;
                 if (target == .array) {
-                    const slicing = self.module.source.ast.nodes.items(.tag)[argument] == .slice;
+                    const shape = try self.probeDefault(argument, depth + 1);
+                    const slicing = self.module.source.ast.nodes.items(.tag)[argument] == .slice or
+                        (shape != null and self.ir.getType(shape.?.ty).? == .array_view);
                     const ty = if (slicing)
                         try self.ir.internType(.{ .array_view = target.array.child })
                     else
@@ -4801,7 +4803,6 @@ const Context = struct {
         }
         if (try self.validateMatchPatterns(node, subjects, depth) == null) return null;
         const result = (try self.matchProngs(node, match.cases, subjects, hint, depth + 1)) orelse return null;
-        if (self.ir.getType(result.ty).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| try emitter.values.put(emitter.allocator, node, result.value.?);
         return self.fit(result.ty, expected, node);
     }
@@ -5284,7 +5285,6 @@ const Context = struct {
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
-        if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| {
             try emitter.record(node, result, location_span, .{ .loop = .{
                 .condition_start = condition_start,
@@ -5497,7 +5497,6 @@ const Context = struct {
         }
         self.terminated = rangeLoopTerminates(loop.else_expr != 0 and else_terminal, context.has_break);
         const result = if (self.terminated) unit else if (context.result) |value| value.ty else unit;
-        if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
         if (self.emitter) |emitter| {
             try emitter.record(node, result, self.irSpan(node), .{ .loop = .{
                 .condition_start = condition_start,
@@ -5808,7 +5807,6 @@ const Context = struct {
                 }
                 self.terminated = loopTerminates(condition_terminal, loop.condition == 0, loop.else_expr != 0 and else_terminal, context.has_break);
                 const result = if (self.terminated) unit else if (context.result) |known| known.ty else unit;
-                if (self.ir.getType(result).? == .array_view) return self.fail(.unsupported_borrow, node, null);
                 if (loop.else_expr == 0 and result != unit and !context.valued_break) return self.fail(.loop_missing_value_break, node, null);
                 if (self.emitter) |emitter| try emitter.record(node, result, self.irSpan(node), .{ .loop = .{
                     .unconditional = loop.condition == 0,
@@ -5945,7 +5943,6 @@ const Context = struct {
                 self.terminated = then_returns and else_returns;
                 const merged = if (self.terminated) try self.ir.internType(.void) else if (then_returns) else_ty.? else then_ty.?;
                 if (!then_returns and !else_returns and then_ty.? != else_ty.?) return self.fail(.expression_type_mismatch, branch.else_expr, self.span(branch.then_expr));
-                if (self.ir.getType(merged).? == .array_view) return self.fail(.unsupported_borrow, node, null);
                 if (try self.fit(merged, expected, node) == null) return null;
                 if (self.emitter) |emitter| {
                     try emitter.record(node, merged, self.irSpan(node), .{ .branch = .{
@@ -10421,6 +10418,44 @@ test "readonly view frontend local transport forwarding loops clone and OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyViewFrontend, .{});
 }
 
+fn testReadonlyViewMergeContext(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "view-merge-context.nov",
+        \\let choose:(flag:bool)->uint={
+        \\let selected:&[u8]=if flag {[1,2][..]}else{[3,4][..]}
+        \\let copy:[]mut u8=@clone(if flag {[1,2][..]}else{[3,4][..]})
+        \\copy[0]=9
+        \\let tail:[]u8=@clone(loop {break [1,2][..]})
+        \\@len(selected)+@len(copy)+@len(tail)}
+        \\let main:()={@assert(choose(true)==6 and choose(false)==6)}
+    );
+    defer module.deinit();
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    if (module.hasErrors()) std.debug.print("view merge context: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var clones: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions) |instruction| switch (instruction.op) {
+            .value_clone => clones += 1,
+            .array_view_slice => {
+                const child = result.ir.getType(instruction.ty).?.array_view;
+                try std.testing.expectEqual(Ir.Type.Integer{ .signedness = .unsigned, .bits = 8 }, result.ir.getType(child).?.integer);
+            },
+            .array_clone, .array_slice => return error.UnexpectedImplicitCopy,
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 2), clones);
+}
+
+test "readonly view merges retain clone operand element context under OOM" {
+    try testReadonlyViewMergeContext(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyViewMergeContext, .{});
+}
+
 fn testReadonlyViewDiagnostics(allocator: std.mem.Allocator) !void {
     for ([_][]const u8{
         "let f:(a:[]int)->[]int=a[..]",
@@ -10437,9 +10472,7 @@ fn testReadonlyViewDiagnostics(allocator: std.mem.Allocator) !void {
         "let f:(a:[]int)={let mut v=a[..]\n@clear(v)}",
         "let f:(a:[]int)={let mut v=a[..]\nv+=[1]}",
         "let f:(a:[]int)->bool={let v=a[..]\nv==v}",
-        "let f:(a:[]int,b:bool)={let v=if b {a[..]}else{a[..]}\n}",
-        "let f:(a:[]int)={let v=loop {break a[..]}\n}",
-        "let f:(a:[]int,b:bool)={let v=match b {true=>a[..]\nfalse=>a[..]}\n}",
+
         "let f:(a:[]u8)={let v:&[u16]=a\n}",
         "let f:(a:[]mut int)={let v=a[..]\na[0]=2\n@print(v[0])}",
         "let take:(v:&[int])->int=v[0]\nlet f:(a:[]mut int)->int=take({let v=a[..]\na[0]=2\nv})",

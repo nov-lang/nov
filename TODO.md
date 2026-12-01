@@ -132,8 +132,10 @@ aliases/subviews through last use, including calls and CFG slot overwrites. Sour
 rebinding does not redirect a view. Indexing, iteration/zip, `@len`, printing and
 cloning work; readonly collection inputs borrow owned arrays without copying.
 Views cannot be returned, captured, globally/aggregate-stored or passed through
-C ABI signatures. Mutable views, escaping views, view-valued control-flow merges,
-reference iteration and view equality remain unsupported. Reference bases require
+C ABI signatures. View-valued if/match and loop break/else expressions now merge
+exact view types while retaining possible source loans. CFG-edge liveness keeps
+unchosen sibling arms independent. Mutable/escaping views, reference iteration
+and view equality remain unsupported. Reference bases require
 explicit `r.*` slicing; direct literal indexing/slicing works. `@TypeOf` is effect-free.
 See `tests/array-views.nov`, `tests/array-slices.nov` and their CLI targets.
 

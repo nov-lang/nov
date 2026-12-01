@@ -2889,7 +2889,7 @@ fn addStringByteCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
 }
 
 fn addArrayViewCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
-    addArrayValueHelperCliTests(b, exe, test_step, "array-views.nov", @embedFile("tests/array-views.nov"), "View: [2, 3]\nClone: [9, 3]\nSource: [1, 2, 3, 4]\n", "PASS readonly_inputs_and_collection_helpers\nPASS subviews_and_rebinding_keep_original_owner\nPASS clones_detach_nested_arrays_and_keep_internal_aliases\nPASS mutable_binding_cfg_and_last_use\nPASS queries_callbacks_and_formatting\nPASS repeated_helpers_keep_private_builders_disjoint\nPASS clone_is_disjoint_from_captured_source\n7 passed; 0 failed; 7 total\n");
+    addArrayValueHelperCliTests(b, exe, test_step, "array-views.nov", @embedFile("tests/array-views.nov"), "View: [2, 3]\nClone: [9, 3]\nSource: [1, 2, 3, 4]\n", "PASS readonly_inputs_and_collection_helpers\nPASS subviews_and_rebinding_keep_original_owner\nPASS clones_detach_nested_arrays_and_keep_internal_aliases\nPASS mutable_binding_cfg_and_last_use\nPASS branch_match_results_and_sibling_isolation\nPASS loop_break_else_and_nested_view_results\nPASS queries_callbacks_and_formatting\nPASS repeated_helpers_keep_private_builders_disjoint\nPASS clone_is_disjoint_from_captured_source\n9 passed; 0 failed; 9 total\n");
     const fixtures = b.addWriteFiles();
     for ([_][]const u8{
         "let main:()={let mut a=[1,2]\nlet v=a[..]\na[0]=9\n@print(v)}",
@@ -2914,6 +2914,13 @@ fn addArrayViewCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: 
         "@[export]\nlet f:(v:&[int])={}\nlet main:()={}",
         "let main:()={let f:([]int)->uint=(v:&[int])->uint{@len(v)}\n}",
         "let main:()={let a:[][]mut int=[[1]]\nlet v:&[[]int]=a\n}",
+        "let f:(pick:bool)={let mut a=[1]\nlet mut b=[2]\nlet v=if pick {a[..]} else {b[..]}\na[0]=9\n@print(v)}",
+        "let f:(pick:bool)={let mut a=[1]\nlet mut b=[2]\nlet v=match pick {true=>a[..]\nfalse=>b[..]}\nb += [9]\n@print(v)}",
+        "let f:(pick:bool)={let mut a=[1]\nlet mut b=[2]\nlet v=loop {if pick {break a[..]}\nbreak b[..]}\n@clear(a)\n@print(v)}",
+        "let f:(pick:bool)={let mut a=[1]\nlet mut b=[2]\nlet v=loop pick {break a[..]} else {b[..]}\nb[0]=9\n@print(v)}",
+        "let consume:(v:&[int],n:int)->int=v[0]+n\nlet f:(pick:bool)={let mut a=[1]\nlet mut b=[2]\n@print(consume(if pick {a[..]} else {b[..]},{a[0]=9\n0}))}",
+        "let f:(pick:bool)->&[int]={let a=[1]\nlet b=[2]\nif pick {a[..]} else {b[..]}}",
+        "let f:()->&[int]={let a=[1]\nloop {break a[..]}}",
     }, 0..) |source, index| {
         const path = b.fmt("invalid-array-view-{d}.nov", .{index});
         _ = fixtures.add(path, source);
