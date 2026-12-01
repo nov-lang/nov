@@ -830,6 +830,41 @@ omitting the result in a declaration annotation still means `void`. The expressi
 form also works for module functions, methods and `@[test]` functions. See
 [`tests/inferred-closures.nov`](tests/inferred-closures.nov).
 
+At module scope, a function annotation on a declaration is treated as the
+function's own signature, not as a type context for a closure initializer. For
+example, this does **not** define the intended addition function:
+
+```nov
+let add: (int, int) -> int = (a, b) { a + b }
+
+let main: () = {
+    @println(add(27, 40))
+}
+```
+
+Here `add` is interpreted as a function taking two unnamed `int` parameters
+whose body returns the closure `(a, b) { a + b }`. Its declared result is `int`,
+so checking fails: the body produces a function rather than an integer. The
+current "exactly identical types; no implicit conversions" diagnostic can be
+misleading here; this is not a numeric conversion problem.
+
+Put the parameter names in the declaration signature instead:
+
+```nov
+let add: (a: int, b: int) -> int = a + b
+```
+
+Alternatively, omit the declaration annotation and use a typed function
+expression:
+
+```nov
+let add = (a: int, b: int) -> int { a + b }
+```
+
+Both forms define the intended addition function; calling `add(27, 40)` produces
+`67`. This module-scope distinction does not rule out contextually typed local
+callbacks such as the `callback` example above.
+
 Referenced outer bindings are captured automatically when the function expression
 is evaluated:
 
