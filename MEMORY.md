@@ -426,6 +426,24 @@ Audit checkpoint:
   `(Owner) -> str` today; `Entry` ordering hooks and array sorting callbacks
   require value operands. Reference-taking implicit hooks and reference callback
   APIs need their own approved contracts; this audit does not introduce them.
+- Indexed array-field writes/compounds and indexed child clear now work through
+  named record references, including nested fields and explicit/implicit field
+  dereference (`p.*.items[i]` / `p.items[i]`). `[]mut T` controls object mutation
+  independently of record-reference mutability; field replacement still requires
+  a mutable record reference. The existing shared handle is selected before index
+  and RHS effects; field/owner/reference rebinding cannot redirect the pending
+  operation, and no handle is written back. Indexed child clear selects its child
+  from the retained outer handle after index evaluation. No new field/element loan
+  or reference-escape support is introduced; bare `p[i]` still needs explicit `.*`.
+  Hidden alias/view/element-loan and callback conflicts remain conservative.
+  Query/inference checks match executable places without runtime effects.
+  `tests/array-fields.nov` now has eight tests. Its CLI gate and the field-borrow,
+  shared-array, slice and view gates pass. Direct ReleaseSafe frontend (3) and
+  reference-field query/inference (6) tests pass, including allocation-failure
+  sweeps. Source-free generated-C tests pass at O0/O3 with strict warnings, UBSan
+  and forced GC after dropping the target's last field reference. Full CLI passed
+  4,072/4,072 steps on its cached rerun after a cold timeout; no full unfiltered
+  unit pass is claimed (a broad generic suite also timed out).
 - Indexed borrows retain the evaluated array handle before index evaluation, so
   rebinding the source inside the index cannot redirect the target. The rooted
   SSA snapshot retains storage; the original owner still sets lexical lifetime.

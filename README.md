@@ -1281,15 +1281,18 @@ The delivered subset is deliberately bounded:
   RHS skips the pending operation/store without undoing earlier effects. This uses
   stable local field storage, not a whole-record snapshot replacement.
 - Array-valued fields support reads, exact-type replacement, `item.inner.values += rhs`,
-  indexed replacement and integer indexed compounds on nested mutable-local paths.
+  indexed replacement and integer indexed compounds on nested local/reference paths.
   Append/index updates capture the target array object before index/RHS effects
   and mutate that object, rather than writing a detached array back into the field.
   RHS rebinding of the field does not redirect the pending update; shared-object
   changes remain visible through aliases.
   Index evaluation, negative indices, bounds-check timing and terminal-control
   behavior follow the ordinary array rules below. Direct `items[index].field`
-  mutation is still unsupported. Existing whole-record/record-element loans permit
-  array-field replacement and append, but not indexed updates through such paths.
+  mutation is still unsupported. Whole-record/record-element references also permit
+  indexed updates through writable array fields (`p.items[i]` or `p.*.items[i]`).
+  Array capability controls object mutation: even `&Holder` can mutate a `[]mut T`
+  field, but replacing the field itself requires `&mut Holder`. Live views and
+  element loans still prevent conflicting writes through aliases.
   See [`tests/array-fields.nov`](tests/array-fields.nov).
 - Field replacement does not alter earlier inline record copies or immutable strings;
   mutation through shared writable array fields does affect aliases.
@@ -2354,8 +2357,10 @@ let main: () -> void = {
   without allocating. Removed elements stop retaining managed children; all aliases
   observe the empty object. Readonly array handles, unsupported temporary places,
   strings, bare references and conflicting live loans are rejected. Indexed nested
-  arrays clear the evaluated child object, not a detached copy. A field of an
-  indexed element, or an indexed field through a borrowed record, is not yet supported.
+  arrays clear the evaluated child object, not a detached copy, including
+  `@clear(p.rows[i])` through a record reference. The outer handle is retained
+  before index evaluation, then the child is selected. Clearing a field directly
+  on an indexed element remains unsupported.
   `@TypeOf(@clear(place))` validates the place without executing the mutation or index.
   See [`tests/array-clear.nov`](tests/array-clear.nov).
 - Retaining capacity does not yet make `+=` reuse it: append still allocates fresh
@@ -2576,11 +2581,12 @@ changed.*.score += 1
   remain unsupported. Ordinary struct field paths may be borrowed as
   `&record.field`, `&record.inner.field` or `&array[index].field`, including
   positional fields and fields whose value is an array handle. The whole owner
-  remains protected; no disjoint-field proof is inferred. Union payload paths,
-  indexing through a struct field (`&record.field[index]`), and indexed array-field
-  updates through a whole-record/record-element loan remain unsupported.
-  Existing loans still support array-field replacement/append and ordinary
-  shallow value reads. Nested-array elements can use existing scoped element
+  remains protected; no disjoint-field proof is inferred. Union payload paths and
+  borrowing an element through a struct field (`&record.field[index]`) remain
+  unsupported. Existing record references support array-field replacement/append,
+  indexed object updates and child clear, as well as ordinary shallow value reads.
+  These object updates retain the selected array handle; they introduce no new
+  field or element reference. Nested-array elements can use existing scoped element
   loans for replacement/append and supported indexed updates. Stable owner slots
   preserve scoped nested-array replacement; this adds no chained borrow syntax,
   reborrows or direct/computed indexed-write forms.

@@ -1435,11 +1435,29 @@ fn testReferenceFieldQueries(allocator: std.mem.Allocator) !void {
         .{ .expression = "p.inner.n=2", .mutable = false, .diagnostic = .immutable_assignment },
         .{ .expression = "p.inner.n+=2", .mutable = false, .diagnostic = .immutable_assignment },
         .{ .expression = "@clear(p.items)", .mutable = false },
-        .{ .expression = "@clear(p.rows[0])", .diagnostic = .unsupported_assignment_target },
-        .{ .expression = "p.items[0]=4", .diagnostic = .unsupported_assignment_target },
-        .{ .expression = "p.items[0]+=4", .diagnostic = .unsupported_assignment_target },
-        .{ .expression = "p.*.items[0]=4", .diagnostic = .unsupported_assignment_target },
-        .{ .expression = "p.*.items[0]+=4", .diagnostic = .unsupported_assignment_target },
+        .{ .expression = "@clear(p.rows[0])" },
+        .{ .expression = "@clear(p.*.rows[0])", .mutable = false },
+        .{ .expression = "@clear(p.inner.rows[0])", .mutable = false },
+        .{ .expression = "@clear(p.*.inner.rows[0])" },
+        .{ .expression = "p.items[0]=4" },
+        .{ .expression = "p.items[0]+=4", .mutable = false },
+        .{ .expression = "p.*.items[0]=4", .mutable = false },
+        .{ .expression = "p.*.items[0]+=4" },
+        .{ .expression = "p.inner.items[0]=4", .mutable = false },
+        .{ .expression = "p.*.inner.items[0]+=4", .mutable = false },
+        .{ .expression = "p.fixed[0]=4", .diagnostic = .immutable_assignment },
+        .{ .expression = "p.*.fixed[0]+=4", .mutable = false, .diagnostic = .immutable_assignment },
+        .{ .expression = "@clear(p.fixed)", .diagnostic = .immutable_assignment },
+        .{ .expression = "@clear(p.readonlyRows[0])", .mutable = false },
+        .{ .expression = "p.readonlyRows[0]=[4]", .diagnostic = .immutable_assignment },
+        .{ .expression = "@clear(p.fixedRows[0])", .diagnostic = .immutable_assignment },
+        .{ .expression = "{let mut a=[1]\nlet q=&a\nq[0]=4}", .diagnostic = .generic_function_conflict },
+        .{ .expression = "{let mut a=[1]\nlet q=&a\nq[0]+=4}", .diagnostic = .generic_function_conflict },
+        .{ .expression = "@clear(make().rows[0])", .diagnostic = .unsupported_assignment_target },
+        .{ .expression = "make().items[0]=4", .diagnostic = .unsupported_assignment_target },
+        .{ .expression = "get(p).*.items[0]=4", .diagnostic = .unsupported_assignment_target },
+        .{ .expression = "@clear(get(p).*.rows[0])", .diagnostic = .unsupported_assignment_target },
+        .{ .expression = "{let q=&p.items[0]\n}", .diagnostic = .unsupported_borrow },
         .{ .expression = "@clear(p)", .diagnostic = .immutable_assignment },
         .{ .expression = "@len(p)", .diagnostic = .expression_type_mismatch },
         .{ .expression = "p[0]", .diagnostic = .generic_function_conflict },
@@ -1450,9 +1468,10 @@ fn testReferenceFieldQueries(allocator: std.mem.Allocator) !void {
     for (cases) |case| {
         const source = try std.fmt.allocPrint(
             allocator,
-            "let Inner=struct{{n:int,}}\nlet R=struct{{inner:Inner,items:[]mut int,rows:[]mut []mut int,}}\n" ++
-                "let read:(p:&`T)->int=p.inner.n\n" ++
-                "let query=@TypeOf({{let {s}r=R.[inner=Inner.[n=1],items=[1],rows=[[1]]]\nlet p=&r\n{s}}})",
+            "let Inner=struct{{n:int,items:[]mut int,rows:[]mut []mut int,}}\n" ++
+                "let R=struct{{inner:Inner,items:[]mut int,rows:[]mut []mut int,fixed:[]int,readonlyRows:[][]mut int,fixedRows:[]mut []int,}}\n" ++
+                "let make:()->R=unknown\nlet get:(p:&R)->&R=p\nlet read:(p:&`T)->int=p.inner.n\n" ++
+                "let query=@TypeOf({{let {s}r=R.[inner=Inner.[n=1,items=[1],rows=[[1]]],items=[1],rows=[[1]],fixed=[1],readonlyRows=[[1]],fixedRows=[[1]]]\nlet p=&r\n{s}}})",
             .{ if (case.mutable) "mut " else "", case.expression },
         );
         defer allocator.free(source);
@@ -1467,6 +1486,7 @@ fn testReferenceFieldQueries(allocator: std.mem.Allocator) !void {
         const declaration = module.source.ast.decl(module.getDeclaration(module.lookup("query").?).?.node).ast;
         const call = module.source.ast.fullCall(declaration.init_node).?;
         const ty = try queryExpression(&module, &ir, call.ast.args[0], &.{}, &.{}, &.{});
+        errdefer std.debug.print("reference field query {s}: {any}\n", .{ case.expression, module.diagnostics.items });
         if (case.diagnostic) |diagnostic| {
             try std.testing.expectEqual(@as(?Ir.TypeId, null), ty);
             try std.testing.expect(module.diagnostics.items.len != 0);
@@ -1515,19 +1535,26 @@ test "reference field guard preserves union payload TypeOf queries under OOM" {
 }
 
 test "reference field indexed assignment storage shapes match executable access" {
-    const cases = [_]struct { params: []const u8 = "", setup: []const u8 = "", place: []const u8, supported: bool }{
-        .{ .params = "p:&mut R", .place = "p.items[0]", .supported = false },
-        .{ .params = "p:&mut R", .place = "p.*.items[0]", .supported = false },
-        .{ .params = "p:&mut R", .place = "p.inner.items[0]", .supported = false },
-        .{ .params = "p:&mut R", .place = "p.*.inner.items[0]", .supported = false },
+    const cases = [_]struct { params: []const u8 = "", setup: []const u8 = "", place: []const u8, supported: bool, diagnostic: Module.Diagnostic.Tag = .unsupported_assignment_target, query_diagnostic: ?Module.Diagnostic.Tag = null }{
+        .{ .params = "p:&mut R", .place = "p.items[0]", .supported = true },
+        .{ .params = "p:&mut R", .place = "p.*.items[0]", .supported = true },
+        .{ .params = "p:&mut R", .place = "p.inner.items[0]", .supported = true },
+        .{ .params = "p:&mut R", .place = "p.*.inner.items[0]", .supported = true },
+        .{ .params = "p:&R", .place = "p.items[0]", .supported = true },
+        .{ .params = "p:&R", .place = "p.*.items[0]", .supported = true },
+        .{ .params = "p:&R", .place = "p.inner.items[0]", .supported = true },
+        .{ .params = "p:&R", .place = "p.*.inner.items[0]", .supported = true },
+        .{ .params = "p:&mut []mut int", .place = "p[0]", .supported = false, .query_diagnostic = .generic_function_conflict },
+        .{ .params = "p:&mut R", .place = "p.fixed[0]", .supported = false, .diagnostic = .immutable_assignment },
+        .{ .params = "p:&R", .place = "p.*.fixed[0]", .supported = false, .diagnostic = .immutable_assignment },
         .{ .params = "p:&mut []mut int", .place = "p.*[0]", .supported = true },
-        .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]]]\n", .place = "r.items[0]", .supported = true },
-        .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]]]\n", .place = "r.inner.items[0]", .supported = true },
+        .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]],fixed=[1]]\n", .place = "r.items[0]", .supported = true },
+        .{ .setup = "let mut r=R.[items=[1],inner=Inner.[items=[1]],fixed=[1]]\n", .place = "r.inner.items[0]", .supported = true },
     };
     for (cases) |case| for ([_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=" }) |op| for ([_]bool{ false, true }) |query| {
         const source = try std.fmt.allocPrint(
             std.testing.allocator,
-            "let Inner=struct{{items:[]mut int,}}\nlet R=struct{{items:[]mut int,inner:Inner,}}\n" ++
+            "let Inner=struct{{items:[]mut int,}}\nlet R=struct{{items:[]mut int,inner:Inner,fixed:[]int,}}\n" ++
                 "let f:({s})={{\n{s}{s}{{{s}{s}4}}{s}\n}}\n",
             .{ case.params, case.setup, if (query) "let q:@TypeOf(" else "", case.place, op, if (query) ")={}" else "" },
         );
@@ -1542,8 +1569,8 @@ test "reference field indexed assignment storage shapes match executable access"
             try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
             const diagnostic = module.diagnostics.items[0].tag;
             if (query) {
-                try std.testing.expectEqual(Module.Diagnostic.Tag.unsupported_assignment_target, diagnostic);
-            } else try std.testing.expect(diagnostic == .unsupported_assignment_target or diagnostic == .unsupported_borrow);
+                try std.testing.expectEqual(case.query_diagnostic orelse case.diagnostic, diagnostic);
+            } else try std.testing.expect(diagnostic == case.diagnostic or diagnostic == .unsupported_borrow);
         } else {
             try std.testing.expect(!module.hasErrors());
             try std.testing.expect(result.lowering_complete);
@@ -1559,22 +1586,91 @@ test "reference field indexed assignment storage shapes match executable access"
     };
 }
 
+fn testReferenceFieldClearParity(allocator: std.mem.Allocator, case_index: usize) !void {
+    const cases = [_]struct { place: []const u8, supported: bool = true }{
+        .{ .place = "p.rows[0]" },
+        .{ .place = "p.*.rows[0]" },
+        .{ .place = "p.inner.rows[0]" },
+        .{ .place = "p.*.inner.rows[0]" },
+        .{ .place = "p.readonlyRows[0]" },
+        .{ .place = "p.*.readonlyRows[0]" },
+        .{ .place = "p.fixedRows[0]", .supported = false },
+        .{ .place = "p.*.fixedRows[0]", .supported = false },
+        .{ .place = "p.readonlyRows", .supported = false },
+    };
+    const case = cases[case_index / 4];
+    const reference = if ((case_index / 2) % 2 == 0) "&R" else "&mut R";
+    const query = case_index % 2 != 0;
+    const source = try std.fmt.allocPrint(allocator, "let Inner=struct{{rows:[]mut []mut int,}}\n" ++
+        "let R=struct{{inner:Inner,rows:[]mut []mut int,readonlyRows:[][]mut int,fixedRows:[]mut []int,}}\n" ++
+        "let f:(p:{s})={{\n{s}@clear({s}){s}\n}}\n", .{ reference, if (query) "let q:@TypeOf(" else "", case.place, if (query) ")={}" else "" });
+    defer allocator.free(source);
+    var module = try Module.init(allocator, "reference-field-clear-parity.nov", source);
+    defer module.deinit();
+
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    if (!case.supported) {
+        try std.testing.expect(!result.lowering_complete);
+        try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(Module.Diagnostic.Tag.immutable_assignment, module.diagnostics.items[0].tag);
+    } else {
+        try std.testing.expect(!module.hasErrors());
+        try std.testing.expect(result.lowering_complete);
+        try result.ir.verify();
+        var clears: usize = 0;
+        for (result.ir.functions.items) |function| {
+            const body = function.body orelse continue;
+            for (body.instructions) |instruction| switch (instruction.op) {
+                .array_clear => clears += 1,
+                .array_set, .borrow_store, .field_store, .capture_cell, .capture_value => if (query) return error.UnexpectedQueryEffect,
+                else => {},
+            };
+        }
+        try std.testing.expectEqual(@as(usize, if (query) 0 else 1), clears);
+    }
+}
+
+test "reference field child clear capabilities match executable access under OOM" {
+    for (0..9 * 2 * 2) |case_index| {
+        try testReferenceFieldClearParity(std.testing.allocator, case_index);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceFieldClearParity, .{case_index});
+    }
+}
+
 fn testReferenceFieldInference(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "reference-field-inference.nov",
-        \\let Box:(T:type)->type=struct{n:T,items:[]mut T,}
+        \\let Inner:(T:type)->type=struct{items:[]mut T,rows:[]mut []mut T,}
+        \\let Box:(T:type)->type=struct{n:T,items:[]mut T,rows:[]mut []mut T,inner:Inner(T),}
         \\let read:(p:&`R)->@TypeOf(p.n)=p.n
         \\let put:(p:&mut `R,v:@TypeOf(p.n))={p.n=v
         \\p.n+=v}
         \\let clear:(p:&mut `R)=@clear(p.items)
-        \\let main:()={let mut r=Box(int).[n=1,items=[1]]
+        \\let indexed:(p:&`R,v:@TypeOf(p.n))={p.items[0]=v
+        \\p.*.items[0]+=v
+        \\p.inner.items[0]=v
+        \\p.*.inner.items[0]+=v
+        \\@clear(p.rows[0])
+        \\@clear(p.*.inner.rows[0])}
+        \\let main:()={let mut r=Box(int).[n=1,items=[1],rows=[[1]],inner=Inner(int).[items=[1],rows=[[1]]]]
         \\let p=&r
         \\let n:int=read(p)
         \\put(p,n)
         \\clear(p)
-        \\let fixed=Box(int).[n=2,items=[2]]
+        \\let fixed=Box(int).[n=2,items=[2],rows=[[2]],inner=Inner(int).[items=[2],rows=[[2]]]]
         \\let q=&fixed
         \\let m:int=read(q)
-        \\let query:@TypeOf({p.n=3
+        \\indexed(q,m)
+        \\let query:@TypeOf({q.items[0]=m
+        \\q.*.items[0]+=m
+        \\@clear(q.rows[0])
+        \\@clear(q.*.rows[0])
+        \\q.inner.items[0]=m
+        \\q.*.inner.items[0]+=m
+        \\@clear(q.inner.rows[0])
+        \\@clear(q.*.inner.rows[0])
+        \\p.n=3
         \\p.n+=m
         \\@clear(p.items)})={}
         \\}
@@ -1583,6 +1679,7 @@ fn testReferenceFieldInference(allocator: std.mem.Allocator) !void {
     var result = try Lowering.lower(&module);
     defer result.deinit();
 
+    errdefer if (module.hasErrors()) std.debug.print("reference field inference: {any}\n", .{module.diagnostics.items});
     try std.testing.expect(!module.hasErrors());
     try std.testing.expect(result.lowering_complete);
     try result.ir.verify();
@@ -1595,12 +1692,41 @@ fn testReferenceFieldInference(allocator: std.mem.Allocator) !void {
             else => {},
         };
     }
-    try std.testing.expectEqual(@as(usize, 1), clears);
+    try std.testing.expectEqual(@as(usize, 3), clears);
 }
 
 test "reference field inference matches TypeOf and executable access under OOM" {
     try testReferenceFieldInference(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceFieldInference, .{});
+}
+
+fn testReferenceFieldInferenceCapabilities(allocator: std.mem.Allocator) !void {
+    for ([_][]const u8{
+        "p.items[0]=1",
+        "p.*.items[0]+=1",
+        "@clear(p.rows[0])",
+        "@clear(p.*.inner.rows[0])",
+        "p.inner.items[0]=1",
+    }) |expression| for ([_][]const u8{ "&`R", "&mut `R" }) |reference| {
+        const source = try std.fmt.allocPrint(allocator, "let Inner=struct{{items:[]int,rows:[]mut []int,}}\n" ++
+            "let R=struct{{items:[]int,rows:[]mut []int,inner:Inner,}}\n" ++
+            "let mutate:(p:{s})={{{s}}}\n" ++
+            "let main:()={{let mut r=R.[items=[1],rows=[[1]],inner=Inner.[items=[1],rows=[[1]]]]\nmutate(&r)}}", .{ reference, expression });
+        defer allocator.free(source);
+        var module = try Module.init(allocator, "reference-field-inference-capability.nov", source);
+        defer module.deinit();
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var result = try Lowering.lower(&module);
+        defer result.deinit();
+        try std.testing.expect(!result.lowering_complete);
+        try std.testing.expect(module.hasErrors());
+        try std.testing.expectEqual(Module.Diagnostic.Tag.immutable_assignment, module.diagnostics.items[0].tag);
+    };
+}
+
+test "reference field inference preserves readonly array capabilities under OOM" {
+    try testReferenceFieldInferenceCapabilities(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceFieldInferenceCapabilities, .{});
 }
 
 fn testOrdinaryFieldBorrowQueries(allocator: std.mem.Allocator) !void {
@@ -5206,12 +5332,21 @@ const Solver = struct {
                     while (ast.nodes.items(.tag)[owner] == .field_access) {
                         if (fields == Ir.max_record_depth) return self.fail(.record_layout_limit, span, null);
                         fields += 1;
-                        owner = ast.nodes.items(.data)[owner].lhs;
+                        const parent = ast.nodes.items(.data)[owner].lhs;
+                        const source = root(try self.expression(frame, parent, depth + 1));
+                        const implicit = source.value == .reference;
+                        if (implicit and ast.nodes.items(.tag)[parent] != .identifier)
+                            return self.fail(.unsupported_assignment_target, span, null);
+                        const record = if (implicit) root(source.value.reference.child) else source;
+                        try self.query_places.append(self.allocator, .{ .operand = record, .kind = .record, .span = span });
+                        owner = parent;
                     }
-                    // Indexed mutations write back the detached array. Borrowed
-                    // storage supports that only at its root, not through fields.
-                    if (ast.nodes.items(.tag)[owner] == .deref or
-                        (ast.nodes.items(.tag)[owner] == .identifier and root(try self.expression(frame, owner, depth + 1)).value == .reference))
+                    // Object mutation uses the array capability; supported
+                    // field places still require a named owner, not a temporary.
+                    if (ast.nodes.items(.tag)[owner] == .deref) {
+                        if (ast.nodes.items(.tag)[ast.nodes.items(.data)[owner].lhs] != .identifier)
+                            return self.fail(.unsupported_assignment_target, span, null);
+                    } else if (ast.nodes.items(.tag)[owner] != .identifier)
                         return self.fail(.unsupported_assignment_target, span, null);
                 }
                 const source = root(try self.expression(frame, data.lhs, depth + 1));

@@ -30,9 +30,11 @@ optimization work is resumed. `defer` remains explicitly postponed.
 Plain/generic acyclic struct array fields support reads, replacement, append and
 supported indexed updates. Updates retain the evaluated object before index/RHS
 effects rather than writing a detached snapshot back into the field. Existing
-whole-record/record-element loans support array-field replacement/append and shallow
-reads, but not indexed field updates. Struct field-path borrows retain whole-owner
-protection, not disjoint-field loans. Nested
+whole-record/record-element references support array-field replacement/append,
+indexed writes/compounds and indexed child clear. `[]mut T` permits object mutation
+through a readonly record reference; field replacement still requires a mutable
+record reference. Struct field-path borrows retain whole-owner protection, not
+disjoint-field loans. Nested
 arrays retain layout/depth limits. Immutable captures copy values shallowly with
 shared array handles; mutable captures share cells. See `tests/array-fields.nov`.
 

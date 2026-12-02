@@ -13035,6 +13035,111 @@ fn runApprovedHelperHarness(library: []const u8, harness: []const u8, oom: bool)
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", if (oom) 1 else 0, "", if (oom) "panic: GC allocation failed\n" else "", mode);
 }
 
+test "indexed record reference fields source free shared handle snapshots forced GC O0 O3 UBSan" {
+    const source =
+        \\let Inner=struct{items:[]mut int,}
+        \\let Holder=struct{items:[]mut int,words:[]mut str,rows:[][]mut int,inner:Inner,}
+        \\let make:()->Holder=Holder.[items=[10],words=["old"+"!"],rows=[[20]],inner=Inner.[items=[30]]]
+        \\let readonly:(p:&Holder)={
+        \\    REF.items[0]=12
+        \\    REF.items[0]+=3
+        \\    REF.items[0]-=1
+        \\    REF.items[0]*=2
+        \\    REF.items[0]/=4
+        \\    REF.items[0]%=5
+        \\    REF.words[0]="new"+"!"
+        \\    REF.words[0]=REF.words[0]+"tail"+"!"
+        \\    REF.inner.items[0]=40
+        \\    REF.inner.items[0]+=2
+        \\    REF.rows[0]+=[21,22]
+        \\}
+        \\let generic:(p:&`T)={REF.inner.items[0]+=1
+        \\    @clear(REF.rows[0])}
+        \\let fields:(p:&mut Holder)={
+        \\    let old=REF.items
+        \\    REF.items[{REF.items=[100]
+        \\        0}]+={@assert(REF.items[0]==100)
+        \\        REF.items=[200]
+        \\        5}
+        \\    @assert(old[0]==15 and REF.items[0]==200)
+        \\    let words=REF.words
+        \\    REF.words[{REF.words=["index"+"!"]
+        \\        0}]={@assert(REF.words[0]=="index!")
+        \\        REF.words=["rhs"+"!"]
+        \\        "stored"+"!"}
+        \\    @assert(words[0]=="stored!" and REF.words[0]=="rhs!")
+        \\    let rows=REF.rows
+        \\    REF.rows[{REF.rows=[[100]]
+        \\        0}]+={@assert(REF.rows[0][0]==100)
+        \\        REF.rows=[[200]]
+        \\        [21,22]}
+        \\    @assert(@len(rows[0])==3 and rows[0][2]==22 and REF.rows[0][0]==200)
+        \\    let cleared=REF.rows[0]
+        \\    @clear(REF.rows[{REF.rows=[[300]]
+        \\        0}])
+        \\    @assert(@len(cleared)==0 and @len(rows[0])==3 and REF.rows[0][0]==300)
+        \\    let nested=REF.inner.items
+        \\    REF.inner.items[{REF.inner=Inner.[items=[400]]
+        \\        0}]={REF.inner=Inner.[items=[500]]
+        \\        42}
+        \\    @assert(nested[0]==42 and REF.inner.items[0]==500)
+        \\}
+        \\let sole:(p:&mut Holder)={
+        \\    REF.items[{REF.items=[100]
+        \\        0}]+={REF.items=[200]
+        \\        5}
+        \\    REF.words[{REF.words=["index"+"!"]
+        \\        0}]={REF.words=["replacement"+"!"]
+        \\        "allocated"+"!"}
+        \\    REF.rows[{REF.rows=[[100]]
+        \\        0}]+={REF.rows=[[200]]
+        \\        [21,22]}
+        \\    @clear(REF.rows[{REF.rows=[[300]]
+        \\        0}])
+        \\    @assert(REF.items[0]==200 and REF.words[0]=="replacement!" and REF.rows[0][0]==300)
+        \\}
+        \\let main:()={
+        \\    let h=make()
+        \\    readonly(&h)
+        \\    @assert(h.items[0]==2 and h.words[0]=="new!tail!" and h.inner.items[0]==42)
+        \\    @assert(@len(h.rows[0])==3 and h.rows[0][2]==22)
+        \\    generic(&h)
+        \\    @assert(h.inner.items[0]==43 and @len(h.rows[0])==0)
+        \\    let mut changed=make()
+        \\    fields(&changed)
+        \\    let mut unaliased=make()
+        \\    sole(&unaliased)
+        \\    let mut first=make()
+        \\    let mut second=make()
+        \\    let original=first.items
+        \\    let mut p=&first
+        \\    REF.items[{p=&second
+        \\        0}]+={REF.items=[99]
+        \\        7}
+        \\    @assert(original[0]==17 and first.items[0]==17 and REF.items[0]==99)
+        \\    let words=REF.words
+        \\    REF.words[0]={p=&first
+        \\        REF.words=["replacement"+"!"]
+        \\        "target"+"!"}
+        \\    @assert(words[0]=="target!" and second.words[0]=="target!" and REF.words[0]=="replacement!")
+        \\}
+    ;
+    for ([_][]const u8{ "p", "p.*" }) |base| {
+        const program = try std.mem.replaceOwned(u8, test_gpa, source, "REF", base);
+        defer test_gpa.free(program);
+        const library = try emitApprovedHelperSourceFree(test_gpa, program);
+        defer test_gpa.free(library);
+        try runApprovedHelperHarness(library,
+            \\int main(void) {
+            \\    nov_rt_heap.collect_every_allocation = 1;
+            \\    nov_main();
+            \\    nov_gc_collect(&nov_rt_heap);
+            \\    return 0;
+            \\}
+        , false);
+    }
+}
+
 test "fn operator helpers actual stdlib source free allocation free builtin wrap div IEEE exact types O0 O3" {
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let std=@import("std")

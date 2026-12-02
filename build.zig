@@ -6693,7 +6693,7 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
             if (mode.len != 0) run.addArg(mode);
             run.expectExitCode(0);
             run.expectStdOutEqual(if (std.mem.eql(u8, command, "test"))
-                "PASS field_mutations\nPASS recursive_copies\nPASS payload_and_control_flow\nPASS closure_copies\nPASS mutation_order_and_record_loans\n5 passed; 0 failed; 5 total\n"
+                "PASS reference_field_indexed_updates\nPASS reference_field_snapshots_and_last_use\nPASS reference_field_child_extend_and_clear\nPASS field_mutations\nPASS recursive_copies\nPASS payload_and_control_flow\nPASS closure_copies\nPASS mutation_order_and_record_loans\n8 passed; 0 failed; 8 total\n"
             else
                 "Saved: 2 2\nUpdated: 12 3\n");
             run.expectStdErrEqual("");
@@ -6702,7 +6702,8 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
     }
     const unsupported_type = "this type is not supported in semantic analysis yet";
     const unsupported_borrow = "local references require";
-    const unsupported_assignment = "assignment target must be a mutable local, its struct field path, or its scalar-array element";
+    const immutable = "assignment requires a mutable local";
+    const conflict = "owner access or aliased reference arguments conflict with a live borrow";
     for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
         .{ .name = "nonstorable-field", .source = "let A=struct{a:[][]void,}\nlet main:()={}", .diagnostic = unsupported_type },
         .{ .name = "nonstorable-local", .source = "let main:()={let a:[][]type=[]\n}", .diagnostic = unsupported_type },
@@ -6712,7 +6713,12 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
         .{ .name = "recursive-generic", .source = "let A:(T:type)->type=struct{a:[]A(T),}\nlet main:(a:A(int))={}", .diagnostic = "cyclic generic container instantiation" },
 
         .{ .name = "borrow-field-element", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a.a[0]\n}", .diagnostic = unsupported_borrow },
-        .{ .name = "borrowed-field-index", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a\nr.*.a[0] = 2}", .diagnostic = unsupported_assignment },
+        .{ .name = "borrowed-field-index", .source = "let A=struct{a:[]int,}\nlet main:()={let mut a=A.[a=[1]]\nlet r=&a\nr.*.a[0] = 2}", .diagnostic = immutable },
+        .{ .name = "borrowed-child-clear", .source = "let A=struct{a:[][]int,}\nlet main:()={let mut a=A.[a=[[1]]]\nlet r=&a\n@clear(r.a[0])}", .diagnostic = immutable },
+        .{ .name = "view-alias-write", .source = "let A=struct{a:[]mut int,}\nlet main:()={let a=A.[a=[1]]\nlet alias=a.a\nlet view=alias[..]\nlet r=&a\nr.a[0]=2\n@println(view)}", .diagnostic = conflict },
+        .{ .name = "view-alias-child-clear", .source = "let A=struct{a:[][]mut int,}\nlet main:()={let a=A.[a=[[1]]]\nlet alias=a.a[0]\nlet view=alias[..]\nlet r=&a\n@clear(r.a[0])\n@println(view)}", .diagnostic = conflict },
+        .{ .name = "element-alias-write", .source = "let A=struct{a:[]mut int,}\nlet main:()={let a=A.[a=[1]]\nlet alias=a.a\nlet element=&alias[0]\nlet r=&a\nr.a[0]+=2\n@println(element.*)}", .diagnostic = conflict },
+        .{ .name = "callback-write-during-view", .source = "let A=struct{a:[]mut int,}\nlet edit:(r:&A)={r.a[0]=2}\nlet run:(f:())=f()\nlet main:()={let a=A.[a=[1]]\nlet alias=a.a\nlet view=alias[..]\nlet callback=(){edit(&a)}\nrun(callback)\n@println(view)}", .diagnostic = conflict },
     }) |case| {
         const source = b.fmt("invalid-array-field-{s}.nov", .{case.name});
         _ = fixtures.add(source, case.source);
@@ -6724,6 +6730,14 @@ fn addArrayFieldCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step:
         check.expectStdOutEqual("");
         check.expectStdErrMatch(case.diagnostic);
         test_step.dependOn(&check.step);
+        const emit = b.addRunArtifact(exe);
+        emit.step.name = b.fmt("CLI array fields: reject C emission {s}", .{case.name});
+        emit.setCwd(fixtures.getDirectory());
+        emit.addArgs(&.{ "emit-c", source });
+        emit.expectExitCode(1);
+        emit.expectStdOutEqual("");
+        emit.expectStdErrMatch(case.diagnostic);
+        test_step.dependOn(&emit.step);
     }
 }
 

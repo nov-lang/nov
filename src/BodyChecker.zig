@@ -4259,8 +4259,6 @@ const Context = struct {
             if (array != .array or self.ir.getType(array.array.child).? != .array)
                 return self.fail(.unsupported_assignment_target, operand, null);
             if (!self.ir.getType(array.array.child).?.array.mutable) return self.fail(.immutable_assignment, operand, place.binding.name_span);
-            if (place.binding.borrowed and place.len != 0)
-                return self.fail(.unsupported_assignment_target, operand, null);
             const reservation: Reservation = .{ .owner = if (place.binding.loan_owner) |loan| loan.owner else place.binding.name_span, .origin = self.irSpan(node), .parent = self.reservation };
             const parent = self.reservation;
             if (place.binding.borrowed) self.reservation = try self.borrowReservations(place.binding, &reservation);
@@ -4389,8 +4387,8 @@ const Context = struct {
             root = ast.nodes.items(.data)[root].lhs;
         }
         const dereferenced = ast.nodes.items(.tag)[root] == .deref;
-        const binding = (try self.storageBinding(root)) orelse return self.fail(if (ast.nodes.items(.tag)[root] == .identifier) .unknown_name else .unsupported_assignment_target, if (ast.nodes.items(.tag)[root] == .identifier) target.lhs else data.lhs, null);
-        if (binding.borrowed and !dereferenced) return self.fail(.unsupported_borrow, root, binding.name_span);
+        const binding = (if (path_len != 0) try self.fieldStorageBinding(root, nodes[path_len - 1]) else try self.storageBinding(root)) orelse return self.fail(if (ast.nodes.items(.tag)[root] == .identifier) .unknown_name else .unsupported_assignment_target, if (ast.nodes.items(.tag)[root] == .identifier) target.lhs else data.lhs, null);
+        if (binding.borrowed and !dereferenced and path_len == 0) return self.fail(.unsupported_borrow, root, binding.name_span);
         const reservation: Reservation = .{ .owner = if (binding.loan_owner) |loan| loan.owner else binding.name_span, .origin = if (binding.loan_owner) |loan| loan.origin else self.irSpan(node), .parent = self.reservation };
         const parent = self.reservation;
         if (binding.borrowed) self.reservation = try self.borrowReservations(binding, &reservation);
@@ -4406,8 +4404,6 @@ const Context = struct {
             path[p] = field;
             array_id = record.record.fields[field].ty;
         }
-        // Loans into array fields do not yet have a stable owner+path representation.
-        if (binding.borrowed and path_len != 0) return self.fail(.unsupported_assignment_target, data.lhs, null);
         const array = self.ir.getType(array_id).?;
         if (array != .array) return self.fail(.unsupported_assignment_target, data.lhs, null);
         const element = self.ir.getType(array.array.child).?;
@@ -7281,6 +7277,181 @@ fn testDefaultFrontendAllocations(allocator: std.mem.Allocator) !void {
 test "default frontend cleans up exhaustive focused allocation failures" {
     try testDefaultFrontendAllocations(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testDefaultFrontendAllocations, .{});
+}
+
+fn testIndexedRecordRefFields(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "indexed-record-ref-fields.nov",
+        \\let Inner=struct{items:[]mut int,rows:[][]mut int,}
+        \\let Holder=struct{inner:Inner,}
+        \\let update:(p:&mut Holder)={p.inner.items[0]=2
+        \\p.*.inner.items[0]+=3
+        \\p.inner.items[0]-=1
+        \\p.*.inner.items[0]*=2
+        \\p.inner.items[0]/=2
+        \\p.*.inner.items[0]%=3
+        \\p.inner.rows[0]+=[4]
+        \\@clear(p.*.inner.rows[0])}
+        \\let readonly:(p:&Holder)={p.*.inner.items[0]=2
+        \\p.inner.items[0]+=3
+        \\p.*.inner.rows[0]+=[4]
+        \\@clear(p.inner.rows[0])}
+        \\let local:()={let h=Holder.[inner=Inner.[items=[1],rows=[[2]]]]
+        \\let p=&h
+        \\p.inner.items[0]=5
+        \\@clear(p.inner.rows[0])}
+    );
+    defer module.deinit();
+    try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+    var result = try Lowering.lower(&module);
+    defer result.deinit();
+    if (module.hasErrors()) std.debug.print("indexed record refs: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(result.lowering_complete);
+    try result.ir.verify();
+    var sets: usize = 0;
+    var extends: usize = 0;
+    var clears: usize = 0;
+    var loans: usize = 0;
+    for (result.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions) |instruction| switch (instruction.op) {
+            .array_set => sets += 1,
+            .array_extend => extends += 1,
+            .array_clear => clears += 1,
+            .borrow_start => loans += 1,
+            .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+            .array_clone, .value_clone => return error.UnexpectedImplicitClone,
+            else => {},
+        };
+    }
+    try std.testing.expectEqual(@as(usize, 9), sets);
+    try std.testing.expectEqual(@as(usize, 2), extends);
+    try std.testing.expectEqual(@as(usize, 3), clears);
+    // Only the source-level whole-record reference creates a loan.
+    try std.testing.expectEqual(@as(usize, 1), loans);
+}
+
+test "indexed record ref fields frontend and allocation failures" {
+    try testIndexedRecordRefFields(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIndexedRecordRefFields, .{});
+}
+
+test "indexed record ref fields preserve capability loan alias and callback rejections" {
+    const prefix = "let Holder=struct{items:[]mut int,rows:[][]mut int,}\n";
+    for ([_][]const u8{
+        "let Holder=struct{items:[]int,}\nlet f:(p:&mut Holder)={p.items[0]=2}",
+        "let Holder=struct{items:[]int,}\nlet f:(p:&Holder)={p.*.items[0]+=2}",
+        "let Holder=struct{rows:[][]int,}\nlet f:(p:&mut Holder)={@clear(p.rows[0])}",
+        "let f:(p:&[]mut int)={p[0]=2}",
+        "let f:(p:&mut []mut int)={p[0]+=2}",
+        prefix ++ "let f:(p:&Holder)={p.items=[2]}",
+        prefix ++ "let f:(p:&mut Holder)={let q=&p.items[0]\nq.*=2}",
+        prefix ++ "let f:(p:&mut Holder)={let q=&p.*.items\n}",
+        prefix ++ "let f:(p:&Holder)={let escaped=p\n}",
+        prefix ++ "let f:(p:&Holder)={let callback=(){p.items[0]=2}\ncallback()}",
+        prefix ++ "let f:()={let mut h=Holder.[items=[1],rows=[[2]]]\nlet view=h.items[0..1]\nlet p=&h\np.items[0]=2\n@println(view)}",
+        prefix ++ "let f:()={let mut h=Holder.[items=[1],rows=[[2]]]\nlet element=&h.items[0]\nlet p=&h\np.*.items[0]+=2\n@println(element.*)}",
+        prefix ++ "let f:()={let mut h=Holder.[items=[1],rows=[[2]]]\nlet alias=h.items\nlet element=&alias[0]\nlet p=&h\np.items[0]=2\n@println(element.*)}",
+        prefix ++ "let f:()={let mut h=Holder.[items=[1],rows=[[2]]]\nlet alias=h.rows[0]\nlet element=&alias[0]\nlet p=&h\n@clear(p.rows[0])\n@println(element.*)}",
+        prefix ++ "let f:(p:&Holder)={let callback=(){@clear(p.rows[0])}\ncallback()}",
+    }) |source| {
+        var module = try Module.init(std.testing.allocator, "indexed-record-ref-invalid.nov", source);
+        defer module.deinit();
+        errdefer std.debug.print("indexed record ref invalid: {s}\n{any}\n", .{ source, module.diagnostics.items });
+        try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+        var result = Lowering.lower(&module) catch |err| switch (err) {
+            error.InvalidModule => {
+                try std.testing.expect(module.hasErrors());
+                continue;
+            },
+            else => return err,
+        };
+        defer result.deinit();
+        try std.testing.expect(module.hasErrors());
+        try std.testing.expect(!result.lowering_complete);
+    }
+}
+
+test "indexed record ref fields snapshot handles before index and RHS effects" {
+    for ([_][]const u8{ "p", "p.*" }) |base| {
+        for ([_][]const u8{ "=", "+=", "-=", "*=", "/=", "%=", "extend", "clear" }) |operation| {
+            const clear = std.mem.eql(u8, operation, "clear");
+            const extend = std.mem.eql(u8, operation, "extend");
+            const field = if (clear or extend) "rows" else "items";
+            const source = try std.fmt.allocPrint(std.testing.allocator,
+                \\let Inner=struct{{items:[]mut int,rows:[][]mut int,}}
+                \\let Holder=struct{{inner:Inner,}}
+                \\let update:(p:&mut Holder)={{{s}{s}.inner.{s}[{{{s}.inner.{s}=[]
+                \\0}}]{s}{s}{s}}}
+            , .{
+                if (clear) "@clear(" else "",                        base,                    field,                                                                              base, field,
+                if (clear) ")" else if (extend) "+=" else operation, if (clear) "" else "{ ", if (clear) "" else if (extend) "p.inner.rows=[]\n[3]}" else "p.inner.items=[]\n3}",
+            });
+            defer std.testing.allocator.free(source);
+            var module = try Module.init(std.testing.allocator, "indexed-record-ref-snapshot.nov", source);
+            defer module.deinit();
+            errdefer std.debug.print("indexed record snapshot: {s}\n{any}\n", .{ source, module.diagnostics.items });
+            try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
+            var result = try Lowering.lower(&module);
+            defer result.deinit();
+            try std.testing.expect(!module.hasErrors());
+            try std.testing.expect(result.lowering_complete);
+            try result.ir.verify();
+            var mutations: usize = 0;
+            for (result.ir.functions.items) |function| {
+                const body = function.body orelse continue;
+                var stores: [2]usize = undefined;
+                var store_count: usize = 0;
+                var read: ?usize = null;
+                for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+                    .borrow_start, .array_loan => return error.UnexpectedNewLoan,
+                    .array_clone, .value_clone => return error.UnexpectedImplicitClone,
+                    .field_store => return error.UnexpectedHandleWriteback,
+                    .borrow_store => {
+                        try std.testing.expect(store_count < stores.len);
+                        stores[store_count] = i;
+                        store_count += 1;
+                    },
+                    .array_index => |index| {
+                        read = i;
+                        try std.testing.expect(@backingInt(index.array) < stores[0]);
+                        try std.testing.expect(stores[0] < @backingInt(index.index));
+                    },
+                    .array_set, .array_extend, .array_clear => {
+                        mutations += 1;
+                        try std.testing.expectEqual(@as(usize, if (clear) 1 else 2), store_count);
+                        if (instruction.op == .array_set) {
+                            const set = instruction.op.array_set;
+                            try std.testing.expect(body.instructions[@backingInt(set.array)].op == .field_read);
+                            try std.testing.expect(@backingInt(set.array) < stores[0]);
+                            try std.testing.expect(stores[0] < @backingInt(set.index));
+                            try std.testing.expect(stores[1] < @backingInt(set.value));
+                            if (!std.mem.eql(u8, operation, "=")) {
+                                const old = body.instructions[read.?].op.array_index;
+                                try std.testing.expectEqual(old.array, set.array);
+                                try std.testing.expectEqual(old.index, set.index);
+                                try std.testing.expect(read.? < stores[1]);
+                            }
+                        } else if (extend) {
+                            try std.testing.expectEqual(read.?, @as(usize, @backingInt(instruction.op.array_extend.array)));
+                            try std.testing.expect(read.? < stores[1]);
+                        } else {
+                            const target = instruction.op.array_clear.target;
+                            try std.testing.expect(target == .slot);
+                            try std.testing.expectEqual(read.?, @as(usize, @backingInt(body.instructions[@backingInt(target.slot)].op.local_slot)));
+                            try std.testing.expectEqual(@as(usize, 0), instruction.op.array_clear.path.len);
+                        }
+                        for (body.instructions[i + 1 ..]) |later| switch (later.op) {
+                            .borrow_store, .field_store => return error.UnexpectedHandleWriteback,
+                            else => {},
+                        };
+                    },
+                    else => {},
+                };
+            }
+            try std.testing.expectEqual(@as(usize, 1), mutations);
+        }
+    }
 }
 
 test "field autoderef reads writes nested paths and snapshots" {

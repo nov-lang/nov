@@ -33,6 +33,94 @@ let main: () = {
     @println("Updated:", batch.items[0], @len(batch.items))
 }
 
+let updateValues: (value: &Leaf) = {
+    value.values[0] = 4
+    value.*.values[0] += 5
+    value.values[0] -= 1
+    value.*.values[0] *= 3
+    value.values[0] /= 2
+    value.*.values[0] %= 7
+}
+
+@[test]
+let reference_field_indexed_updates: () = {
+    let value = leaf(1)
+    updateValues(&value)
+    @assert(value.values == [5, 2])
+    let mut current = tree()
+    let reference = &current
+    reference.leaf.values[1] += 8
+    reference.*.leaf.values[0] = 3
+    @assert(reference.leaf.values == [3, 10])
+    let fixed = tree()
+    let readonly: &Tree = &fixed
+    readonly.leaf.values[0] += 6
+    @assert(fixed.leaf.values[0] == 7)
+    let records = [leaf(3)]
+    let element = &records[0]
+    element.values[1] += 10
+    @assert(element.values == [3, 14])
+    let field = &fixed.leaf
+    field.values[0] += 2
+    @assert(field.values[0] == 9)
+}
+
+@[test]
+let reference_field_snapshots_and_last_use: () = {
+    let mut current = tree()
+    let saved = current.leaf.values
+    let reference = &current
+    let mut events = 0
+    reference.leaf.values[{
+        events += 1
+        reference.leaf = leaf(10)
+        0
+    }] += {
+        events += 10
+        reference.leaf = leaf(20)
+        5
+    }
+    @assert(saved == [6, 2] and events == 11)
+    @assert(reference.leaf.values == [20, 21])
+    let mut other = tree()
+    let mut selected = &current
+    let before = selected.leaf.values
+    selected.leaf.values[{
+        selected = &other
+        1
+    }] = 99
+    @assert(before == [20, 99] and selected.leaf.values == [1, 2])
+    let alias = selected.leaf.values
+    let view = alias[..]
+    @assert(view[0] == 1)
+    selected.leaf.values[0] = 8
+    @assert(alias == [8, 2])
+    let query: @TypeOf({
+        selected.leaf.values[0] = 100
+        selected.*.leaf.values[1] += 100
+    }) = {}
+    @assert(alias == [8, 2])
+}
+
+@[test]
+let reference_field_child_extend_and_clear: () = {
+    let holder = .[ rows = @as([][]mut int, [[1], [2, 3]]) ]
+    let reference = &holder
+    reference.rows[0] += [4]
+    @clear(reference.*.rows[1])
+    @assert(reference.rows[0] == [1, 4] and @len(reference.rows[1]) == 0)
+    let mut selected = .[ rows = @as([][]mut int, [[5], [6]]) ]
+    let old = selected.rows
+    let target = &selected
+    @clear(target.rows[{
+        target.rows = [[7]]
+        1
+    }])
+    @assert(old[0] == [5] and @len(old[1]) == 0 and target.rows[0] == [7])
+    let query: @TypeOf(@clear(target.rows[0])) = {}
+    @assert(target.rows[0] == [7])
+}
+
 @[test]
 let field_mutations: () = {
     let mut batch = Batch(int).[ items = [] ]
