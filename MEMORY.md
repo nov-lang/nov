@@ -470,9 +470,12 @@ Audit checkpoint:
   effects. Formatting/diff checks pass. No unfiltered-unit pass is claimed:
   broader runs retain unrelated traversal/capability fixture failures and timeouts;
   unknown extern effects are not exempted to make those fixtures pass.
-- Remaining larger-value API cases: array sorting callbacks still have value
-  parameters. Reference-taking callback APIs need their own approved contracts;
-  operator support does not change ordinary function-argument borrowing.
+- Reference-taking collection callbacks are explicitly deferred by the user.
+  Do not add `std.array.sortRef` yet. Changing existing `std.array.sort` to take
+  readonly-reference comparator parameters by default is another possible future
+  choice, not an approved change. Keep its current API for now; this does not
+  block completion of the shared-array memory rework. Operator support does not
+  change ordinary function-argument borrowing.
 - Indexed array-field writes/compounds and indexed child clear now work through
   named record references, including nested fields and explicit/implicit field
   dereference (`p.*.items[i]` / `p.items[i]`). `[]mut T` controls object mutation
@@ -531,6 +534,8 @@ implicit-copy semantics, while preserving explicit-clone independence coverage.
 
 ## Deferred work
 
+- Reference-taking collection callbacks, including a separate `sortRef` versus
+  reference-by-default `sort`, are postponed; neither API change is approved.
 - Prefer stack storage for nonescaping values where possible; broader escape
   analysis and stack promotion are deferred optimizations. Scalars and inline
   aggregates already need no intrinsic heap allocation. Placement must preserve
