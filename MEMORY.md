@@ -1,6 +1,49 @@
 # Memory and value semantics implementation plan
 
-The approved shared-array value model is active in the frontend, C backend and
+## Approved replacement: owned arrays and moves
+
+This section supersedes the shared-alias language contracts below. The compiler
+still implements the previous model; this replacement is approved but not yet
+implemented. Do not remove its safety checks or change only the syntax while
+leaving implicit shared ownership active.
+
+- `[]T` is an owned growable array, not a freely copyable shared handle.
+- `let b = a` transfers a non-copyable value to `b`; using `a` afterward rejects
+  until valid reinitialization. Ordinary owned arguments and returns transfer
+  ownership too. `@clone(a)` explicitly creates independent storage.
+- Scalars, enums, ranges and immutable `str` remain cheaply copyable. Structs and
+  unions containing owned arrays follow move semantics, so copying an aggregate
+  cannot silently recreate array aliases. Do not change semantics based on size.
+- Remove `[]mut T`. Mutation of owned storage requires a mutable owner binding;
+  `let items: []T` cannot mutate elements, while `let mut items: []T` can mutate
+  elements or replace the owner. Immutable binding and referent capability are
+  no longer independent writable-array-handle permissions.
+- `&[T]` is a shared readonly borrowed view; `&mut [T]` is an exclusive mutable
+  borrowed view. Mutating through an exclusive reference/view uses its borrow
+  permission, not the mutability of the reference binding. Readonly access cannot
+  be upgraded to mutable access. Slicing borrows; cloning a slice owns a copy.
+- Multiple readonly borrows may coexist. Mutable borrowing requires exclusive
+  access, and moves/mutation must respect all still-live borrows. End loans at
+  last use or scope exit; reject accesses the compiler cannot prove safe.
+- Keep GC for reclamation and precise roots. Ownership determines permitted
+  access, not manual allocation/free. Stack promotion and capacity reuse remain
+  deferred optimizations; `@move` and COW are not introduced by this approval.
+- Migrate stdlib, examples and tests with the compiler. Existing readonly helper
+  inputs already use `&[T]`; owned `[]T` parameters will now consume values.
+  Preserve explicit readonly stringify/operator parameters and their temporary
+  lifetimes without retaining hidden owner aliases.
+
+Implementation must cover CFG moves/reinitialization, aggregate/element transfers,
+argument evaluation, temporary ownership, borrowing, defaults, pattern payloads,
+closure captures/callability, generic inference and effect-free type queries.
+Closure capture and repeated-call behavior still need a decision: shared captured
+cells must not silently bypass single ownership, and a closure cannot repeatedly
+return the same owned capture without cloning it. Do not invent capture syntax or
+silently change these contracts while migrating array syntax.
+
+## Previous implementation and validation history
+
+The previous shared-array value model is active in the frontend, C backend and
 whole-program borrow checker. Ordinary transfers share array object handles;
 recursive detachment is explicit with `@clone`. Readonly borrowed array views are
 implemented. The core implementation sequence and clear large-aggregate call-site
@@ -171,7 +214,7 @@ callbacks remain explicitly deferred. Broader validation is not yet fully clean.
   and distinguish a rebound variable from its retained store target. All focused
   array-backend and value-clone tests, plus the full CLI suite, pass.
 
-## Approved value semantics
+## Previous shared-handle value semantics (superseded)
 
 | Type | Assignment and ordinary argument passing |
 | --- | --- |
@@ -187,7 +230,7 @@ rules. Size must not silently change a type's language-level semantics.
 `str` currently has a three-word descriptor (24 bytes on a 64-bit target), so
 passing it by value remains appropriate. Sharing immutable bytes is safe.
 
-## Array capabilities and binding mutability
+## Previous array capabilities and binding mutability (superseded)
 
 - `[]T` is a readonly array handle.
 - `[]mut T` is a writable array handle.
