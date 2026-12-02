@@ -25,6 +25,49 @@ let Label = struct {
     let format: (label: Label) -> str = "Label({label.value})"
 }
 
+let mut formatCalls: uint = 0
+
+let BorrowedLabel = struct {
+    value: str,
+
+    @[stringify]
+    let format: (self: &BorrowedLabel) -> str = {
+        formatCalls += 1
+        "Ref({self.value})"
+    }
+}
+
+let BorrowedMessage = union {
+    label: BorrowedLabel,
+    none,
+
+    @[stringify]
+    let format: (self: &BorrowedMessage) -> str = match self.* {
+        .label[value] => "Message({value})"
+        .none => "empty"
+    }
+}
+
+let BorrowedColor = enum {
+    red,
+    blue,
+
+    @[stringify]
+    let format: (self: &BorrowedColor) -> str = match self.* {
+        .red => "red"
+        .blue => "blue"
+    }
+}
+
+let BorrowedBox: (T: type) -> type = struct {
+    value: T,
+
+    let Self = @This()
+
+    @[stringify]
+    let format: (self: &Self) -> str = "Box({self.value})"
+}
+
 let Ints = []int
 
 let main: () = {
@@ -43,6 +86,51 @@ let main: () = {
     @println("Custom:", label)
     ; Nested values use their user-defined converters too.
     @println("Nested custom:", [label])
+    @println("Borrowed:", BorrowedLabel.[ value = "temporary" + "!" ])
+    @println("Nested borrowed:", [BorrowedLabel.[ value = "nested" ]])
+    formatCalls = 0
+    @println("Ordered:", BorrowedLabel.[ value = "first" ], {
+        @assert(formatCalls == 1)
+        "after"
+    })
+}
+
+@[test]
+let readonly_hooks_temporaries_and_nested_values: () = {
+    let label = BorrowedLabel.[ value = "hé\0😀" ]
+    @assert("{label}" == "Ref(hé\0😀)")
+    @assert("{BorrowedLabel.[value = "temporary" + "!"]}" == "Ref(temporary!)")
+    let labels = [label, BorrowedLabel.[ value = "second" ]]
+    @assert("{labels}" == "[Ref(hé\0😀), Ref(second)]")
+    let view = labels[1..]
+    @assert("{view}" == "[Ref(second)]")
+    let holder = .[ item = label ]
+    @assert("{holder}" == ".[ item: Ref(hé\0😀) ]")
+    let messages: []BorrowedMessage = [.label[label], .none[]]
+    @assert("{messages}" == "[Message(Ref(hé\0😀)), empty]")
+    let color = BorrowedColor.blue
+    @assert("{color}" == "blue")
+    let boxed = BorrowedBox(BorrowedLabel).[ value = label ]
+    @assert("{boxed}" == "Box(Ref(hé\0😀))")
+}
+
+@[test]
+let readonly_hooks_order_and_unevaluated_queries: () = {
+    formatCalls = 0
+    let label = BorrowedLabel.[ value = "once" ]
+    let queried: @TypeOf("{label}") = "not evaluated"
+    @assert(formatCalls == 0 and queried == "not evaluated")
+    let after = () -> str {
+        @assert(formatCalls == 1)
+        formatCalls += 10
+        "after"
+    }
+    let result = "{label}:{after()}"
+    @assert(result == "Ref(once):after" and formatCalls == 11)
+    let mut source = BorrowedLabel.[ value = "before" ]
+    let snapshot = "{source}"
+    source.value = "after"
+    @assert(snapshot == "Ref(before)" and "{source}" == "Ref(after)")
 }
 
 @[test]

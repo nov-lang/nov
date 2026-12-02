@@ -50,7 +50,10 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallableFlow {
     @memset(targets, false);
     for (ir.functions.items, functions) |function, flow| {
         if (function.body) |body| {
-            for (body.instructions, 0..) |instruction, i| nodes[flow.values + i] = .{ .ty = instruction.ty };
+            for (body.instructions, 0..) |instruction, i| nodes[flow.values + i] = .{ .ty = switch (instruction.op) {
+                .reference_parameter => |parameter| parameter.ty,
+                else => instruction.ty,
+            } };
         }
         const signature = ir.getType(function.ty);
         if (signature != null and signature.? == .function) {
@@ -333,6 +336,20 @@ fn visitBody(self: *CallableFlow, f: usize, flow: Function, body: Ir.Body) void 
             },
             .parameter => |p| {
                 if (p < flow.parameter_count) self.merge(dst, flow.parameters + p) else self.makeUnknown(dst);
+            },
+            .reference_parameter => |p| {
+                if (p.index < flow.parameter_count) self.merge(dst, flow.parameters + p.index) else self.makeUnknown(dst);
+            },
+            .borrow_read => |borrow| {
+                const b = @backingInt(borrow);
+                // Immutable formal receivers carry the same flattened contents as
+                // their conceptual implicit actual. Other reference targets can
+                // be rebound or mutated and still require unknown-target safety.
+                if (b < body.instructions.len and body.instructions[b].op == .reference_parameter and
+                    !self.ir.getType(body.instructions[b].op.reference_parameter.ty).?.reference.mutable)
+                {
+                    self.forward(dst, flow, body, borrow);
+                } else self.makeUnknown(dst);
             },
             .capture_value => |c| {
                 if (c < self.ir.functions.items[f].captures.len) self.merge(dst, flow.captures + c) else self.makeUnknown(dst);

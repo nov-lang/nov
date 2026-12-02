@@ -241,7 +241,8 @@ Default formatting recurses through nested aggregates:
 Strings and runes are raw UTF-8, without quotes or escaping, even when nested.
 This is debugging output, not an unambiguous source-roundtrip format. Every nominal
 value, including nested fields, elements and union payloads, prefers its explicit
-`@[stringify]` converter with exact signature `(SelfType) -> str`. Each
+`@[stringify]` converter with exact signature `(SelfType) -> str` or
+`(&SelfType) -> str`. Each
 encountered hook runs exactly once in traversal order: array index order, struct
 declaration order, and the active union payload. A valid
 hook replaces that value's entire representation and stops structural recursion,
@@ -267,8 +268,9 @@ See [`tests/printing.nov`](tests/printing.nov), whose marked converter is named
 Place argument-free `@[stringify]` on an ordinary immutable container method with
 a body. At most one method per struct, union or enum may be marked, and the
 annotation cannot be repeated on that method. Its name is arbitrary; its exact
-signature must be `(SelfType) -> str`, with one by-value parameter of the
-containing nominal type and an immutable string result. Parameter names are
+signature must be `(SelfType) -> str` or `(&SelfType) -> str`, with one exact
+containing nominal value or readonly reference parameter and an immutable string
+result. Mutable references and references to other types reject. Parameter names are
 unrestricted, and aliases of the exact nominal type and `str` are accepted.
 An ordinary method in a generic container is allowed: its signature is checked
 against the concrete container instance. The converter cannot have its own generic
@@ -281,7 +283,7 @@ let Entry = struct {
     name: str,
 
     @[stringify]
-    let format: (entry: Entry) -> str = "entry:{entry.name}"
+    let format: (entry: &Entry) -> str = "entry:{entry.name}"
 
     let toString: (entry: Entry) -> str = "ordinary:{entry.name}"
 }
@@ -298,13 +300,24 @@ There is no magic method name: an unmarked `toString` is an ordinary callable
 method and has no effect on printing or interpolation, even if its signature
 matches. Without a marked converter, recursive default formatting applies.
 Marked methods also remain ordinary callable methods (`entry.format()` or
-`Entry.format(entry)`). Cross-file implicit conversion requires `@[public]` on
+`Entry.format(&entry)` for the readonly-reference form). Cross-file implicit
+conversion requires `@[public]` on
 the marked method itself; a public container alone does not expose it. Private or
 malformed marked converters diagnose rather than enabling structural fallback,
 including when nested. Diagnostics refer to `@[stringify]`: invalid placement,
 arguments, repetition or incompatible annotations reject at declaration collection;
 a second marked method diagnoses with a note to the first; inaccessible or
 non-exact converters reject when conversion is requested.
+
+Prefer readonly-reference receivers for large structs and unions. Implicit
+formatting borrows the already-evaluated value only for the converter call,
+including rvalue temporaries and nested elements/fields/payloads. Temporaries and
+managed owners stay alive through the call; the reference cannot be copied,
+captured, stored or returned. Existing by-value converters remain supported.
+Top-level conversion still runs once before the next print argument or placeholder
+is evaluated; nested hooks run once in traversal order. Static borrow/effect checks
+still reject mutation conflicting with live views or traversal loans. `@TypeOf`
+validates availability, exact signatures and visibility without running converters.
 
 Print contexts also recognize compile-time type syntax:
 
@@ -1162,7 +1175,7 @@ names and tags match; module aliases preserve identity.
   propagation with exact error identity. Enum leaves need no GC roots.
 - Static container methods and `@[public]` metadata follow the existing bounded
   container rules. Default printing/interpolation uses `Kind.tag`; an exact
-  container method marked `@[stringify]` with signature `(Kind) -> str`
+  container method marked `@[stringify]` with signature `(Kind) -> str` or `(&Kind) -> str`
   overrides it, including for nested enum values, and runs once per encountered value.
 - Enum instance calls such as `kind.eql(other)` use the value-receiver rules below.
   Enum arrays support exact-type element equality and membership. Explicit numbered
@@ -1338,7 +1351,7 @@ The delivered subset is deliberately bounded:
   [`tests/storable-fields.nov`](tests/storable-fields.nov).
 - Default printing/interpolation uses `MyType[ field: value, ... ]` (`MyType[]`
   when empty), recursively applying converters to nested fields/elements.
-  An explicit `@[stringify]` container method `(MyType) -> str` overrides the whole
+  An explicit `@[stringify]` container method `(MyType) -> str` or `(&MyType) -> str` overrides the whole
   value at any depth and stops recursion, allowing otherwise unprintable fields
   behind that hook. The parameter name is unrestricted, and aliases of the exact
   nominal type and `str` are accepted. Wrong signatures or inaccessible explicit
@@ -1599,7 +1612,8 @@ checked semantically through 128 bits, while reachable C layouts require
   checks the active tag in all build modes.
 - Non-generic union methods and `@[public]` use the same bounded container rules
   as structs, including default `Union.tag[payload]`/`Union.tag` printing and exact
-  `@[stringify]` overrides with exact signature `(SelfType) -> str` at any depth.
+  `@[stringify]` overrides with exact signature `(SelfType) -> str` or
+    `(&SelfType) -> str` at any depth.
   Default record payloads flatten their fields into `Union.tag[ field: value, ... ]`;
   a record payload hook instead produces
   `Union.tag[ <custom output> ]`. Visibility is metadata only.
@@ -4090,7 +4104,7 @@ same recursive default representations as print: `[a, b]`, `Entry[ field: value,
 `Color.tag`. Default record union payloads flatten to `Message.entry[ field: value, ... ]`.
 Strings/runes remain raw, not quoted or escaped. Nominal values at every depth
 prefer an explicit container method marked `@[stringify]` with exact signature
-`(SelfType) -> str`, invoked once in traversal order. A hook overrides the value
+`(SelfType) -> str` or `(&SelfType) -> str`, invoked once in traversal order. A hook overrides the value
 and stops recursion; a record
 payload hook produces `Message.entry[ <custom output> ]` rather than flattened
 fields. Malformed/inaccessible hooks reject even when nested, and only a missing
@@ -4190,7 +4204,7 @@ TODO
 - `@stringFromBytes(bytes: []u8) -> str`: Validate and copy into independently owned immutable UTF-8. Invalid UTF-8 panics in debug and release; use `std.string.fromBytes` for recoverable validation errors. Allocation failure panics normally. Neither intrinsic normalizes text or provides general casts/comptime execution.
 - `@typeInfo(...)`: Proposed type-information reflection; not implemented.
 - `@This()`: Returns the type of the current container
-- `@print(...)`: Output args separated with a space to stdout; returns void. Supports bool, fixed/native integer, f32/f64, raw rune/string and recursive default array/struct/union/enum formatting. Nominal values at any depth prefer an explicit `@[stringify]` method with exact signature `(SelfType) -> str`, called once per encountered value in traversal order and stopping structural recursion. Top-level hooks run immediately after argument evaluation; nested hooks run during traversal. Malformed/inaccessible hooks reject even when nested. Compile-time types emit canonical static name strings. Interpolated strings work like other strings. See the printing contract above.
+- `@print(...)`: Output args separated with a space to stdout; returns void. Supports bool, fixed/native integer, f32/f64, raw rune/string and recursive default array/struct/union/enum formatting. Nominal values at any depth prefer an explicit `@[stringify]` method with exact signature `(SelfType) -> str` or `(&SelfType) -> str`, called once per encountered value in traversal order and stopping structural recursion. Top-level hooks run immediately after argument evaluation; nested hooks run during traversal. Malformed/inaccessible hooks reject even when nested. Compile-time types emit canonical static name strings. Interpolated strings work like other strings. See the printing contract above.
 - `@println(...)`: Same as print with a newline at the end, including with no args.
 - `@fprint(file: File, ...)`: Same as print but output to a specific file. Returns a Result<>.
 <!-- - `@eprint(...)`: Same as print but output to stderr. -->

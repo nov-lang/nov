@@ -509,7 +509,12 @@ fn validateTypeFormatting(self: *const Ir, entry: TypeFormatting) VerifyError!vo
         const function = self.getFunction(id) orelse return error.InvalidFunctionId;
         const signature = self.getType(function.ty) orelse return error.InvalidTypeId;
         if (signature != .function or function.is_closure or function.noreturn) return error.InvalidTypeFormatting;
-        if (signature.function.params.len != 1 or signature.function.params[0] != entry.ty or (self.getType(signature.function.result) orelse return error.InvalidTypeId) != .string) return error.InvalidTypeFormatting;
+        if (signature.function.params.len != 1 or (self.getType(signature.function.result) orelse return error.InvalidTypeId) != .string) return error.InvalidTypeFormatting;
+        const receiver = signature.function.params[0];
+        if (receiver != entry.ty) {
+            const descriptor = self.getType(receiver) orelse return error.InvalidTypeId;
+            if (descriptor != .reference or descriptor.reference.mutable or descriptor.reference.child != entry.ty) return error.InvalidTypeFormatting;
+        }
     }
 }
 
@@ -3805,6 +3810,61 @@ fn testTypeFormattingOwnership(allocator: std.mem.Allocator) !void {
     ir.clearFunctions();
     try std.testing.expect(ir.getTypeFormatting(record).?.formatter == null);
     try ir.verify();
+}
+
+fn testReadonlyFormatting(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const string = try ir.internType(.string);
+    const owner = try ir.internType(.{ .record = .{ .identity = 7100, .fields = &.{} } });
+    const other = try ir.internType(.{ .record = .{ .identity = 7101, .fields = &.{} } });
+    const readonly = try ir.internType(.{ .reference = .{ .child = owner, .mutable = false } });
+    const writable = try ir.internType(.{ .reference = .{ .child = owner, .mutable = true } });
+    const wrong_child = try ir.internType(.{ .reference = .{ .child = other, .mutable = false } });
+    const literal = try ir.internConstant(.{ .ty = string, .value = .{ .string = "owner" } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{readonly}, .result = string } });
+    const formatter = try ir.addFunction("readonly_format", signature, span);
+    const code = [_]Instruction{
+        .{ .ty = unit, .span = span, .op = .{ .reference_parameter = .{ .index = 0, .ty = readonly } } },
+        .{ .ty = owner, .span = span, .op = .{ .borrow_read = @fromBackingInt(0) } },
+        .{ .ty = string, .span = span, .op = .{ .constant = literal } },
+    };
+    try ir.setFunctionBody(formatter, &code, @fromBackingInt(2));
+    try ir.setTypeFormatting(owner, "Owner", formatter);
+    try ir.verify();
+    for ([_]TypeId{ writable, wrong_child, other }) |bad| {
+        const bad_signature = try ir.internType(.{ .function = .{ .params = &.{bad}, .result = string } });
+        ir.functions.items[@backingInt(formatter)].ty = bad_signature;
+        try std.testing.expectError(error.InvalidTypeFormatting, ir.verify());
+        try std.testing.expectError(error.InvalidTypeFormatting, ir.setTypeFormatting(owner, "Owner", formatter));
+        ir.functions.items[@backingInt(formatter)].ty = signature;
+    }
+    // The implicit receiver is an ordinary call-scoped capability, not a value
+    // that a hook can return, capture, store, or upgrade to a mutable reference.
+    try std.testing.expectError(error.InvalidValueId, ir.verifyBodyStructure(formatter, .{ .instructions = &code, .result = @fromBackingInt(0) }));
+    var forged = code;
+    forged[2] = .{ .ty = unit, .span = span, .op = .{ .return_value = @fromBackingInt(0) } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(formatter, .{ .instructions = &forged, .result = @fromBackingInt(2) }));
+    forged[2] = .{ .ty = unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(0), .value = @fromBackingInt(1), .path = &.{} } } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(formatter, .{ .instructions = &forged, .result = @fromBackingInt(2) }));
+    forged[2] = .{ .ty = unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(0), .ty = writable } } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(formatter, .{ .instructions = &forged, .result = @fromBackingInt(2) }));
+    forged[2] = .{ .ty = owner, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(formatter, .{ .instructions = &forged, .result = @fromBackingInt(2) }));
+    const closure_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = string } });
+    const closure = try ir.addFunction("escaping_receiver", closure_ty, span);
+    ir.functions.items[@backingInt(closure)].is_closure = true;
+    ir.functions.items[@backingInt(closure)].captures = try allocator.dupe(Capture, &.{.{ .ty = owner, .mutable = false }});
+    try ir.setFunctionBody(closure, code[2..], @fromBackingInt(0));
+    forged[2] = .{ .ty = closure_ty, .span = span, .op = .{ .closure_init = .{ .function = closure, .captures = &.{@fromBackingInt(0)} } } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(formatter, .{ .instructions = &forged, .result = @fromBackingInt(2) }));
+    try ir.verify();
+}
+
+test "readonly reference formatting exact owner signatures and nonescaping permissions under OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyFormatting, .{});
 }
 
 fn testTypeEqualityOwnership(allocator: std.mem.Allocator) !void {

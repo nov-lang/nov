@@ -1118,7 +1118,7 @@ payload's own type name. Strings/runes are raw UTF-8 without quoting or escaping
 this is debugging output, not source-roundtrip serialization.
 
 Nominal values at every depth prefer an explicit container method marked
-`@[stringify]` with exact signature `(SelfType) -> str`, once per encountered
+`@[stringify]` with exact signature `(SelfType) -> str` or `(&SelfType) -> str`, once per encountered
 value in traversal order (array index order, struct declaration order, active union payload). A valid hook
 replaces the value's representation and stops structural recursion, so unsupported
 fields behind that hook are okay. A record payload's own hook overrides flattening:
@@ -1132,7 +1132,7 @@ No global overload lookup is added.
 with a body, with at most one marked method per struct/union/enum. The function
 name is arbitrary; an unmarked `toString` remains an ordinary callable method and
 has no effect on print/interpolation. Ordinary methods of generic containers are
-allowed and must have the exact concrete `(SelfType) -> str` signature; the
+allowed and must have the exact concrete `(SelfType) -> str` or `(&SelfType) -> str` signature; the
 method's own generic function parameters are disallowed. Parameter names are
 unrestricted, and exact type aliases are accepted. Top-level/local functions,
 fields, mutable/bodyless declarations and aliases cannot be marked. It cannot
@@ -1141,7 +1141,12 @@ Cross-file conversion requires `@[public]` on the marked method, not just the
 container, including through aliases/re-exports and for nested values. Diagnostics
 now name `@[stringify]`: invalid annotation use and duplicate converters reject
 at collection; inaccessible or non-exact converters reject when requested.
-`tests/printing.nov` uses a marked `format` method, not a magic name.
+`tests/printing.nov` uses a marked `format` method, not a magic name, and covers
+readonly-reference receivers, temporaries, nested values, generic containers,
+conversion order and unevaluated queries. Readonly implicit receiver references
+are call-scoped and cannot escape; `&mut SelfType` is not a valid signature.
+Large formatters in the types example and aggregate regression fixtures now use
+readonly references. Live view/traversal conflicts still reject through hooks.
 
 Default printability is recursive: functions/closures, ranges and void values have
 no default representation, including inside aggregates, unless a valid enclosing
@@ -1219,7 +1224,7 @@ constructors evaluate supplied fields once left-to-right, then omitted literal d
 in declaration order. Record value boundaries copy fields; strings share immutable
 storage. Field reads work in interpolation. Container methods support scoped and
 static `Type.method(...)` calls; direct print arguments with explicit
-`@[stringify]` methods of exact signature `(MyType) -> str` call them once
+`@[stringify]` methods of exact signature `(MyType) -> str` or `(&MyType) -> str` call them once
 immediately after evaluation, before the next argument. Without a hook, printable records use named default
 structural formatting; nested fields/elements recursively invoke valid hooks once
 in traversal order, stopping recursion at each override. Only

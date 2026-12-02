@@ -1242,7 +1242,7 @@ const Context = struct {
         return self.qualify(owner, method);
     }
 
-    fn nominalStringifierIncludingPrivate(self: *Context, ty: Ir.TypeId) ?Module.DeclId {
+    fn nominalStringifierIncludingPrivate(self: *Context, ty: Ir.TypeId) Error!?Module.DeclId {
         const nominal = self.ir.getType(ty).?;
         if (nominal == .record and nominal.record.anonymous != .none) return null;
         const source = switch (nominal) {
@@ -1252,7 +1252,12 @@ const Context = struct {
         };
         const identity = if (nominal == .record) nominal.record.identity else nominal.enumeration.identity;
         const owner = if (self.module.compilation) |comp| comp.getModule(source).? else self.module;
-        const method = owner.lookupConcreteStringifier(@fromBackingInt(@intCast(identity)), if (nominal == .record and nominal.record.type_args.len != 0) @backingInt(ty) else null) orelse return null;
+        const concrete = if (nominal == .record and nominal.record.type_args.len != 0) @as(?u32, @backingInt(ty)) else null;
+        if (!self.probing and concrete != null and !nominal.record.methods_published) {
+            _ = (try TypeResolver.instantiateArguments(owner, self.ir, @fromBackingInt(identity), nominal.record.type_args, 0)) orelse return null;
+        }
+        const method = owner.lookupConcreteStringifier(@fromBackingInt(identity), concrete) orelse
+            (if (self.probing and concrete != null) owner.lookupConcreteStringifier(@fromBackingInt(identity), null) else null) orelse return null;
         return self.qualify(owner, method);
     }
 
@@ -3129,7 +3134,7 @@ const Context = struct {
         }
         // Even a private hook opts out of structural printing. Never bypass an
         // owner's formatting policy, including for fields and union payloads.
-        if (self.nominalStringifierIncludingPrivate(ty)) |method| {
+        if (try self.nominalStringifierIncludingPrivate(ty)) |method| {
             const declaration = self.getDeclaration(method);
             if (self.declarationModule(method).source.id != self.module.source.id and !declaration.public) {
                 _ = try self.fail(.invalid_to_string, node, null);
@@ -3141,12 +3146,16 @@ const Context = struct {
             }
             // Demand signatures even for backend-only calls, so Sema's work
             // queue checks their bodies and Lowering allocates function IDs.
-            const signature_id = if (try self.globalType(method)) |known| known.ty else {
+            const signature_id = if (self.probing) blk: {
+                const owner = self.declarationModule(method);
+                const concrete = if (nominal == .record and nominal.record.type_args.len != 0) @as(?u32, @backingInt(ty)) else declaration.concrete_type;
+                break :blk (try TypeResolver.resolveInScopeReadOnly(owner, self.ir, owner.source.ast.declFunction(declaration.node).?.proto_node, declaration.container, concrete, declaration.function_bindings)) orelse return false;
+            } else if (try self.globalType(method)) |known| known.ty else {
                 _ = try self.fail(.invalid_to_string, node, null);
                 return false;
             };
             const signature = self.ir.getType(signature_id).?;
-            if (signature != .function or signature.function.params.len != 1 or signature.function.params[0] != ty or self.ir.getType(signature.function.result).? != .string) {
+            if (signature != .function or signature.function.params.len != 1 or !self.stringifierParameter(signature.function.params[0], ty) or self.ir.getType(signature.function.result).? != .string) {
                 _ = try self.fail(.invalid_to_string, node, self.getDeclaration(method).name_span);
                 return false;
             }
@@ -3258,11 +3267,28 @@ const Context = struct {
         return string;
     }
 
+    fn stringifierParameter(self: *Context, parameter: Ir.TypeId, owner: Ir.TypeId) bool {
+        if (parameter == owner) return true;
+        const ty = self.ir.getType(parameter).?;
+        return ty == .reference and !ty.reference.mutable and ty.reference.child == owner;
+    }
+
     fn convertPrintable(self: *Context, node: Ast.Node.Index, ty: Ir.TypeId) Error!bool {
         var visited: PrintableTypes = .empty;
         defer visited.deinit(self.module.allocator);
         if (!try self.registerPrintable(node, ty, &visited, true)) return false;
         if (visited.get(ty).?) |hook| {
+            // Convert this snapshot before evaluating later print arguments;
+            // the formatter owns the implicit call without a frontend loan.
+            if (self.ir.getType(self.ir.getType(hook.signature).?.function.params[0]).? == .reference) {
+                if (self.emitter) |emitter| {
+                    const value = try emitter.value(node);
+                    const string = try self.ir.internType(.string);
+                    _ = emitter.values.remove(node);
+                    try emitter.record(node, string, self.irSpan(node), .{ .to_string = value });
+                }
+                return true;
+            }
             if (self.emitter) |emitter| {
                 const callee = try emitter.append(hook.signature, self.irSpan(node), .{ .function_ref = emitter.functions[@backingInt(hook.method)].? });
                 const args = try emitter.allocator.alloc(Ir.ValueId, 1);
@@ -9409,6 +9435,151 @@ test "printing structural aggregates and explicit hooks lower" {
     try std.testing.expectEqual(@as(usize, 4), hooks);
 }
 
+fn testReadonlyStringifyFrontend(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "readonly-stringify.nov",
+        \\let S=struct{value:int,
+        \\@[stringify]
+        \\let format:(s:&S)->str="S:{s.value}"
+        \\}
+        \\let U=union{some:S,none,
+        \\@[stringify]
+        \\let format:(u:&U)->str="U"
+        \\}
+        \\let E=enum{one,
+        \\@[stringify]
+        \\let format:(e:&E)->str="E"
+        \\}
+        \\let Box:(T:type)->type=struct{value:T,
+        \\@[stringify]
+        \\let format:(b:&@This())->str="box:{b.value}"
+        \\}
+        \\let Alias=Box(bool)
+        \\let Outer=struct{items:[][]Alias,s:S,u:U,e:E,}
+        \\let show:(outer:Outer,s:S,u:U,e:E,b:Alias)={@println(outer,s,u,e,b)
+        \\@println("{outer}{s}{u}{e}{b}")}
+        \\let snapshot:(p:&mut S)={@println(p.*)
+        \\@println("{p.*}")}
+    );
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("readonly stringify: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+    var hooks: usize = 0;
+    for (sema.ir.formatting.items) |entry| {
+        const formatter = entry.formatter orelse continue;
+        hooks += 1;
+        const hook = sema.ir.getFunction(formatter).?;
+        try std.testing.expect(hook.body != null);
+        const parameter = sema.ir.getType(sema.ir.getType(hook.ty).?.function.params[0]).?.reference;
+        try std.testing.expect(!parameter.mutable);
+        try std.testing.expectEqual(entry.ty, parameter.child);
+    }
+    try std.testing.expectEqual(@as(usize, 4), hooks);
+    var reads: usize = 0;
+    for (sema.ir.functions.items) |function| if (function.body) |body| {
+        for (body.instructions) |instruction| switch (instruction.op) {
+            .borrow_read => reads += 1,
+            .borrow_start, .call => return error.UnexpectedFrontendStringifyLoanOrCall,
+            else => {},
+        };
+    };
+    try std.testing.expect(reads >= 2);
+}
+
+test "readonly stringify frontend preserves snapshots without loans under OOM" {
+    try testReadonlyStringifyFrontend(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyStringifyFrontend, .{});
+}
+
+fn testReadonlyStringifyOrdering(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "readonly-stringify-order.nov",
+        \\let S=struct{value:int,
+        \\@[stringify]
+        \\let format:(s:&S)->str="formatted"
+        \\}
+        \\let show:(s:S,p:&S)={@println(s,{@assert(true)
+        \\"later"})
+        \\@print(p.*,{@assert(true)
+        \\"last"})}
+    );
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+    const function = sema.entries[@backingInt(module.lookup("show").?)].function.?;
+    const instructions = sema.ir.getFunction(function).?.body.?.instructions;
+    var assertion: ?usize = null;
+    var prints: usize = 0;
+    var conversions: usize = 0;
+    for (instructions, 0..) |instruction, index| switch (instruction.op) {
+        .to_string => |operand| {
+            conversions += 1;
+            try std.testing.expect(sema.ir.getType(instruction.ty).? == .string);
+            try std.testing.expect(sema.ir.getType(instructions[@backingInt(operand)].ty).? == .record);
+            try std.testing.expect(@backingInt(operand) < index);
+            try std.testing.expect(if (conversions == 1) instructions[@backingInt(operand)].op == .parameter else instructions[@backingInt(operand)].op == .borrow_read);
+        },
+        .assertion => assertion = index,
+        .print => |print| {
+            prints += 1;
+            try std.testing.expectEqual(@as(usize, 2), print.args.len);
+            const first = @backingInt(print.args[0]);
+            try std.testing.expect(instructions[first].op == .to_string);
+            try std.testing.expect(first < assertion.?);
+            try std.testing.expect(assertion.? < @backingInt(print.args[1]));
+            try std.testing.expect(@backingInt(print.args[1]) < index);
+            try std.testing.expectEqual(prints == 1, print.newline);
+            assertion = null;
+        },
+        .borrow_start, .call => return error.UnexpectedFrontendStringifyLoanOrCall,
+        else => {},
+    };
+    try std.testing.expectEqual(@as(usize, 2), prints);
+    try std.testing.expectEqual(@as(usize, 2), conversions);
+    try std.testing.expectEqual(@as(usize, 1), sema.ir.formatting.items.len);
+    const formatter = sema.ir.formatting.items[0].formatter.?;
+    try std.testing.expect(sema.ir.getFunction(formatter).?.body != null);
+}
+
+test "readonly stringify root conversion precedes later print arguments under OOM" {
+    try testReadonlyStringifyOrdering(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyStringifyOrdering, .{});
+}
+
+test "readonly stringify rejects mutable wrong child and malformed signatures" {
+    for ([_][]const u8{
+        "(s:&mut S)->str=\"bad\"",
+        "(s:&Other)->str=\"bad\"",
+        "(s:&[]S)->str=\"bad\"",
+        "(s:&S)->&S=s",
+        "(s:&S,extra:int)->str=\"bad\"",
+        "(s:&S)->bool=true",
+        "(s:&S,x:`T)->str=\"bad\"",
+    }) |signature| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "let Other=struct{}\nlet S=struct{@[stringify]\nlet format:", signature,
+            "\n}\nlet show:(s:S)=@println(s)",
+        });
+        defer std.testing.allocator.free(source);
+        var module = try Module.init(std.testing.allocator, "invalid-readonly-stringify.nov", source);
+        defer module.deinit();
+        if (module.hasErrors()) {
+            try std.testing.expectEqual(Module.Diagnostic.Tag.invalid_stringify_declaration, module.diagnostics.items[0].tag);
+            continue;
+        }
+        var sema = try Lowering.lower(&module);
+        defer sema.deinit();
+        errdefer std.debug.print("readonly signature {s}: {any}\n", .{ signature, module.diagnostics.items });
+        try std.testing.expect(!sema.lowering_complete);
+        try std.testing.expect(module.hasErrors());
+    }
+}
+
 fn testNestedFormatting(allocator: std.mem.Allocator) !void {
     const source =
         \\let Color=enum{red,blue,}
@@ -9799,8 +9970,10 @@ test "printing imported private hooks never falls back to structural fields" {
             .{ .declaration = "", .printable = true },
             .{ .declaration = "let toString:()->bool=true\n", .printable = true },
             .{ .declaration = "@[stringify]\nlet format:(r:@This())->str=\"redacted\"\n", .printable = false },
+            .{ .declaration = "@[stringify]\nlet format:(r:&@This())->str=\"redacted\"\n", .printable = false },
             .{ .declaration = "@[stringify]\nlet toString:()->str=\"malformed\"\n", .printable = false },
             .{ .declaration = "@[public]\n@[stringify]\nlet format:(r:@This())->str=\"redacted\"\n", .printable = true },
+            .{ .declaration = "@[public]\n@[stringify]\nlet format:(r:&@This())->str=\"redacted\"\n", .printable = true },
             .{ .declaration = "@[public]\n@[stringify]\nlet toString:()->str=\"malformed\"\n", .printable = false },
         }) |hook| {
             const library_source = try std.mem.concat(std.testing.allocator, u8, &.{

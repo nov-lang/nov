@@ -17,6 +17,7 @@ allocator: std.mem.Allocator,
 ir: *const Ir,
 functions: []Function,
 types: []TypeFlags,
+hook_reachable: []bool,
 origins: []bool,
 deep_origins: []bool,
 contents: []bool,
@@ -74,6 +75,8 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
             types_changed = types_changed or !std.meta.eql(before, flags.*);
         }
     }
+    const hook_reachable = try allocator.alloc(bool, ir.types.items.len);
+    errdefer allocator.free(hook_reachable);
     const functions = try allocator.alloc(Function, ir.functions.items.len);
     errdefer allocator.free(functions);
     var count: usize = 0;
@@ -114,7 +117,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
     @memset(reads, false);
     const unsafe_functions = try allocator.dupe(bool, hazards);
     errdefer allocator.free(unsafe_functions);
-    var self: ArrayFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .types = types, .origins = origins, .deep_origins = deep_origins, .contents = contents, .contents_unknown = contents_unknown, .unknown = unknown, .writes = writes, .reads = reads, .unsafe_functions = unsafe_functions, .width = width };
+    var self: ArrayFlow = .{ .allocator = allocator, .ir = ir, .functions = functions, .types = types, .hook_reachable = hook_reachable, .origins = origins, .deep_origins = deep_origins, .contents = contents, .contents_unknown = contents_unknown, .unknown = unknown, .writes = writes, .reads = reads, .unsafe_functions = unsafe_functions, .width = width };
     // Rows cover every flow node; columns cover only fresh array-bearing sites.
     var origin: usize = 0;
     for (ir.functions.items, functions) |function, f| {
@@ -235,6 +238,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, callable: *const Callab
 pub fn deinit(self: *ArrayFlow) void {
     self.allocator.free(self.functions);
     self.allocator.free(self.types);
+    self.allocator.free(self.hook_reachable);
     self.allocator.free(self.origins);
     self.allocator.free(self.deep_origins);
     self.allocator.free(self.contents);
@@ -354,6 +358,55 @@ fn taintParameters(self: *ArrayFlow) void {
         self.mark(target.parameters + p);
     };
 }
+// Formatting has no explicit call instruction, but its readonly-reference
+// formal still receives the actual owner's array aliases. Nested structural
+// receivers lack field-sensitive origins and must not gain disjointness proof.
+fn forwardFormatting(self: *ArrayFlow, f: Function, body: Ir.Body, value: Ir.ValueId) void {
+    const root = body.instructions[@backingInt(value)].ty;
+    @memset(self.hook_reachable, false);
+    self.hook_reachable[@backingInt(root)] = true;
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (self.ir.types.items, self.hook_reachable, 0..) |ty, reachable, i| {
+            if (!reachable) continue;
+            const type_id: Ir.TypeId = @fromBackingInt(@intCast(i));
+            if (self.ir.getTypeFormatting(type_id)) |entry| if (entry.formatter) |hook| {
+                const target = self.functions[@backingInt(hook)];
+                for (0..target.params) |p| {
+                    self.forwardArrays(target.parameters + p, f, body, value);
+                    if (type_id != root and self.hasArrays(type_id)) self.mark(target.parameters + p);
+                }
+                continue;
+            };
+            switch (ty) {
+                .array => |a| {
+                    const child = @backingInt(a.child);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
+                .array_view => |element| {
+                    const child = @backingInt(element);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
+                .record => |r| for (r.fields) |field| {
+                    const child = @backingInt(field.ty);
+                    if (!self.hook_reachable[child]) {
+                        self.hook_reachable[child] = true;
+                        changed = true;
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+}
+
 fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Function, body: Ir.Body) void {
     for (body.instructions, 0..) |instruction, i| {
         const dst = f.values + i;
@@ -369,6 +422,15 @@ fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Funct
                     self.merge(dst, f.captures + c);
                     if (instruction.op == .capture_cell) self.merge(f.captures + c, dst);
                 } else self.mark(dst);
+            },
+            .to_string => |value| self.forwardFormatting(f, body, value),
+            .print => |print| for (print.args) |arg| self.forwardFormatting(f, body, arg),
+            .borrow_read => |borrow| if (self.hasArrays(instruction.ty)) {
+                // Capability instructions are unit-typed, but their flow nodes
+                // carry the actual owner. Preserve those origins without using
+                // them to prove a projected/rebound referent is disjoint.
+                self.forward(dst, f, body, borrow);
+                self.mark(dst);
             },
             .array_readonly, .local_slot, .local_load => |src| self.forward(dst, f, body, src),
             .array_view_slice => |slice| self.forward(dst, f, body, slice.base),

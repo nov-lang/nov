@@ -33,7 +33,7 @@ let Parcel = struct {
     }
 
     @[stringify]
-    let format: (self: Parcel) -> str = "{self.label}: {self.weight} ({self.service})"
+    let format: (self: &Parcel) -> str = "{self.label}: {self.weight} ({self.service})"
 }
 
 let main: () = {

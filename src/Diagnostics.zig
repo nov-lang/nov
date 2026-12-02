@@ -189,7 +189,7 @@ fn renderModuleWithSources(module: *const Module, compilation: ?*const Compilati
             .invalid_default_declaration => try writer.writeAll("@[default] takes no arguments and requires an ordinary immutable non-generic function with a body in a nominal struct, union or enum; it cannot be repeated and can only be combined with public"),
             .invalid_default_signature => try writer.writeAll("@[default] constructor must have exact signature () -> Owner"),
             .duplicate_default => try writer.writeAll("only one @[default] constructor is allowed per container"),
-            .invalid_to_string => try writer.writeAll("@[stringify] method must be accessible with exact signature (SelfType) -> str; imported methods require @[public]"),
+            .invalid_to_string => try writer.writeAll("@[stringify] method must be accessible with exact signature (SelfType) -> str or (&SelfType) -> str; imported methods require @[public]"),
             .invalid_stringify_declaration => try writer.writeAll("@[stringify] requires an ordinary immutable container method with a body, takes no arguments, cannot be repeated, and cannot be combined with test, noreturn, extern or export"),
             .duplicate_stringifier => try writer.writeAll("only one @[stringify] method is allowed per container"),
             .invalid_operator_declaration => try writer.writeAll("@[operator(Operator)] requires one literal std.builtin.Operator tag and an ordinary immutable non-generic container method with a body; cannot be repeated or combined with test, noreturn, extern or export"),

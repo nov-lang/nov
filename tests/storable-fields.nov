@@ -10,7 +10,7 @@ let Processor = struct {
     interval: @TypeOf(0..10),
 
     @[stringify]
-    let format: (self: Processor) -> str = "Processor({self.run(3)})"
+    let format: (self: &Processor) -> str = "Processor({self.run(3)})"
 
     let apply: (self: &Processor, value: int) -> int = self.run(value)
 }

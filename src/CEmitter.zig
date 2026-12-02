@@ -3200,7 +3200,7 @@ fn writeBody(allocator: std.mem.Allocator, ir: *const Ir, root_counts: []const u
                     switch (ir.getType(source_ty).?) {
                         .string => try w.print("v{d}", .{@backingInt(value)}),
                         .boolean => try w.print("(v{d} ? (nov_string){{NULL, (const unsigned char *)\"true\", 4}} : (nov_string){{NULL, (const unsigned char *)\"false\", 5}})", .{@backingInt(value)}),
-                        .integer, .float, .rune, .array, .array_view, .record, .enumeration, .range => try w.print("nov_to_string_{d}(v{d})", .{ @backingInt(source_ty), @backingInt(value) }),
+                        .integer, .float, .rune, .array, .array_view, .record, .enumeration, .range => try w.print("nov_to_string_{d}({s}v{d})", .{ @backingInt(source_ty), if (formatByReference(ir, source_ty)) "&" else "", @backingInt(value) }),
                         else => unreachable,
                     }
                 },
@@ -5575,9 +5575,34 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
         try compileAndRunExpected(bad, "typedef int nonempty;", 1, "", if (bad_enum) "panic: invalid enum tag\n" else "panic: invalid union tag\n");
     }
 
+    // Scalar Nov globals make the observer's effects known to the checker.
+    // Record both the call count and argument order without a foreign callback.
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const one = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
+    const ten = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 10 } });
+    const init_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = integer } });
+    const init = try ir.addFunction("init_observer", init_ty, span);
+    try ir.setFunctionBody(init, &.{.{ .ty = integer, .span = span, .op = .{ .constant = zero } }}, @fromBackingInt(0));
+    const calls = try ir.addGlobal("calls", integer, span, init);
+    const order = try ir.addGlobal("order", integer, span, init);
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(calls));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(order));
     const observer_ty = try ir.internType(.{ .function = .{ .params = &.{integer}, .result = integer } });
     const observer = try ir.addFunction("observe", observer_ty, span);
-    try ir.setExternName(observer, "observe");
+    try ir.setFunctionBody(observer, &.{
+        .{ .ty = integer, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = integer, .span = span, .op = .{ .global_slot = calls } },
+        .{ .ty = integer, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = one } },
+        .{ .ty = integer, .span = span, .op = .{ .binary = .{ .op = .add, .lhs = @fromBackingInt(2), .rhs = @fromBackingInt(3) } } },
+        .{ .ty = unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(1), .value = @fromBackingInt(4) } } },
+        .{ .ty = integer, .span = span, .op = .{ .global_slot = order } },
+        .{ .ty = integer, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = ten } },
+        .{ .ty = integer, .span = span, .op = .{ .binary = .{ .op = .mul, .lhs = @fromBackingInt(7), .rhs = @fromBackingInt(8) } } },
+        .{ .ty = integer, .span = span, .op = .{ .binary = .{ .op = .add, .lhs = @fromBackingInt(9), .rhs = @fromBackingInt(0) } } },
+        .{ .ty = unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(6), .value = @fromBackingInt(10) } } },
+    }, @fromBackingInt(4));
     const hook_ty = try ir.internType(.{ .function = .{ .params = &.{leaf}, .result = string } });
     const hook = try ir.addFunction("leaf_hook", hook_ty, span);
     const hook_prefix = try ir.internConstant(.{ .ty = string, .value = .{ .string = "hook" } });
@@ -5604,15 +5629,11 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
     defer test_gpa.free(more);
     const callbacks = try std.mem.concat(test_gpa, u8, &.{
         hooked,
-        \\static int calls;
-        \\int64_t observe(int64_t n) { if (n != (calls % 2 ? 8 : -7)) abort(); return ++calls; }
-        \\
-        ,
         setup,
         more,
         \\nov_show(value);
         \\nov_string result = nov_convert(value);
-        \\if (calls != 4) return 5;
+        \\if (nov_global_0 != 4 || nov_global_1 != -6262) return 5;
         \\if (fwrite(result.data, 1, (size_t)result.len, stdout) != result.len) return 6;
         \\putchar('\n');
         \\nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -5636,11 +5657,10 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
     defer test_gpa.free(overridden);
     const payload_callbacks = try std.mem.concat(test_gpa, u8, &.{
         overridden,
-        "static int calls;\nint64_t observe(int64_t n) { if (n != -7) abort(); return ++calls; }\n",
         setup,
         \\nov_show(value);
         \\nov_string result = nov_convert(value);
-        \\if (calls != 2) return 8;
+        \\if (nov_global_0 != 2 || nov_global_1 != -77) return 8;
         \\if (fwrite(result.data, 1, (size_t)result.len, stdout) != result.len) return 9;
         \\putchar('\n');
         \\nov_gc_pop(&nov_rt_heap, &frame); nov_gc_collect(&nov_rt_heap);
@@ -5650,6 +5670,104 @@ test "default aggregate formatting direct IR nested GC C11 O0 O3 and invalid tag
     });
     defer test_gpa.free(payload_callbacks);
     for ([_][]const u8{ "-O0", "-O3" }) |mode| try compileAndRunMode(payload_callbacks, "typedef int nonempty;", 0, "Message.some[ payload1 ]\n<Message.some[ payload2 ]>\n", "", mode);
+}
+
+fn testReferenceStringify(verify_metadata: bool) !void {
+    const fixture =
+        \\let Leaf=struct{text:str,
+        \\let leafFormat:(self:RECEIVERLeaf)->str={let padding="g"+"c"
+        \\padding+ACCESS.text+"!"}
+        \\}
+        \\let Kind=enum{a,b,
+        \\let kindFormat:(self:RECEIVERKind)->str={let padding="g"+"c"
+        \\if ACCESS==Kind.a {padding+"kind"} else {padding+"other"}}
+        \\}
+        \\let Tagged=union{some:str,none,
+        \\let taggedFormat:(self:RECEIVERTagged)->str={let padding="g"+"c"
+        \\match ACCESS {.some[text]=>padding+text
+        \\.none=>padding+"none"}}
+        \\}
+        \\let Choice=union{some:Leaf,none,}
+        \\let Wrapper=struct{leaf:Leaf,rows:[][]Leaf,choice:Choice,}
+        \\let make:(text:str)->Leaf=Leaf.[text=text+"?"]
+        \\let main:()={
+        \\let leaf=make("live")
+        \\@println(leaf.leafFormat())
+        \\@println(make("temp"))
+        \\@println("{make("string")}")
+        \\@println(Wrapper.[leaf=make("field"),rows=[[make("array")]],choice=Choice.some[make("union")]])
+        \\let nested=Wrapper.[leaf=make("field"),rows=[[make("array")]],choice=Choice.some[make("union")]]
+        \\@println("{nested}")
+        \\let tagged=Tagged.some["tag"+"ged"]
+        \\let kind=Kind.a
+        \\@println(tagged.taggedFormat(),kind.kindFormat())
+        \\@println(tagged,kind)
+        \\@println("{tagged}/{kind}")
+        \\@println([tagged],[kind])
+        \\}
+    ;
+    const expected = "gclive?!\ngctemp?!\ngcstring?!\nWrapper[ leaf: gcfield?!, rows: [[gcarray?!]], choice: Choice.some[ gcunion?! ] ]\nWrapper[ leaf: gcfield?!, rows: [[gcarray?!]], choice: Choice.some[ gcunion?! ] ]\ngctagged gckind\ngctagged gckind\ngctagged/gckind\n[gctagged] [gckind]\n";
+    for ([_]bool{ false, true }) |by_reference| {
+        var lowered = blk: {
+            const receiver = try std.mem.replaceOwned(u8, test_gpa, fixture, "RECEIVER", if (by_reference) "&" else "");
+            defer test_gpa.free(receiver);
+            const source = try std.mem.replaceOwned(u8, test_gpa, receiver, "ACCESS", if (by_reference) "self.*" else "self");
+            defer test_gpa.free(source);
+            var module = try Module.init(test_gpa, "reference-format.nov", source);
+            defer module.deinit();
+            var lowered = try Lowering.lower(&module);
+            errdefer lowered.deinit();
+            for (module.diagnostics.items) |err| std.debug.print("{s} at {d}\n", .{ @tagName(err.tag), err.span.start });
+            try std.testing.expect(!module.hasErrors());
+            try std.testing.expect(lowered.lowering_complete);
+            break :blk lowered;
+        };
+        defer lowered.deinit();
+        // Register after source release, independently of frontend annotation
+        // support. The explicit method call above demands the hook's body.
+        try lowered.ir.verify();
+        var registered: usize = 0;
+        for (lowered.ir.functions.items, 0..) |function, f| {
+            const display_name = if (std.mem.eql(u8, function.name, "Leaf.leafFormat")) "Leaf" else if (std.mem.eql(u8, function.name, "Kind.kindFormat")) "Kind" else if (std.mem.eql(u8, function.name, "Tagged.taggedFormat")) "Tagged" else continue;
+            const param = lowered.ir.getType(function.ty).?.function.params[0];
+            const owner = if (by_reference) lowered.ir.getType(param).?.reference.child else param;
+            if (verify_metadata) {
+                try lowered.ir.setTypeFormatting(owner, display_name, @fromBackingInt(@intCast(f)));
+            } else {
+                // Exercise the generator separately from metadata verification,
+                // so backend coverage does not depend on frontend/IR support.
+                for (lowered.ir.formatting.items) |*entry| {
+                    if (entry.ty == owner) entry.formatter = @fromBackingInt(@intCast(f));
+                }
+                try std.testing.expect(formatHook(&lowered.ir, owner) != null);
+            }
+            registered += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 3), registered);
+        const library = if (verify_metadata) try emit(test_gpa, &lowered.ir, null) else blk: {
+            const origins = try test_gpa.alloc(?Origin, lowered.ir.types.items.len);
+            defer test_gpa.free(origins);
+            @memset(origins, null);
+            try analyze(test_gpa, &lowered.ir, origins, null);
+            var out = std.Io.Writer.Allocating.init(test_gpa);
+            errdefer out.deinit();
+            try write(test_gpa, &lowered.ir, origins, &out.writer);
+            break :blk try out.toOwnedSlice();
+        };
+        defer test_gpa.free(library);
+        const c = try collectingTestProgram(library);
+        defer test_gpa.free(c);
+        for ([_][]const u8{ "-O0", "-O3" }) |mode|
+            try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, expected, "", mode);
+    }
+}
+
+test "readonly reference stringify generator temporary nested receivers forced GC C11 O0 O3" {
+    try testReferenceStringify(false);
+}
+
+test "readonly reference stringify source free verified metadata C11 O0 O3" {
+    try testReferenceStringify(true);
 }
 
 test "default aggregate printing shared type DAG empty arrays validates without expanding values" {
@@ -5809,6 +5927,16 @@ fn aggregateFormattingType(ty: Ir.Type) bool {
     return ty == .array or ty == .array_view or ty == .record or ty == .enumeration or ty == .range;
 }
 
+fn formatByReference(ir: *const Ir, id: Ir.TypeId) bool {
+    const hook = formatHook(ir, id) orelse return false;
+    const signature = ir.getType(ir.getFunction(hook).?.ty).?.function;
+    const receiver = ir.getType(signature.params[0]).?;
+    if (receiver != .reference) return false;
+    // Verification accepts only an exact, readonly owner reference.
+    std.debug.assert(!receiver.reference.mutable and receiver.reference.child == id);
+    return true;
+}
+
 fn markFormatType(ir: *const Ir, used: []bool, id: Ir.TypeId) void {
     const i = @backingInt(id);
     if (used[i]) return;
@@ -5899,21 +6027,30 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
     for (used, 0..) |needed, t| {
         if (!needed) continue;
         try w.print("static void nov_format_{d}(nov_format_sink *, ", .{t});
+        if (formatByReference(ir, @fromBackingInt(@intCast(t)))) try w.writeAll("const ");
         try writeType(ir, w, @fromBackingInt(@intCast(t)));
-        try w.writeAll(", bool);\n");
+        try w.writeAll(if (formatByReference(ir, @fromBackingInt(@intCast(t)))) " *, bool);\n" else ", bool);\n");
     }
     for (ir.types.items, used, 0..) |ty, needed, t| {
         if (!needed) continue;
-        try w.print("static void nov_format_{d}(nov_format_sink *sink, ", .{t});
-        try writeType(ir, w, @fromBackingInt(@intCast(t)));
-        try w.writeAll(" value, bool named) {\n    (void)value; (void)named;\n");
-        if (ty == .record or ty == .array) try w.print("    value = nov_check_{d}(value);\n", .{t});
         const id: Ir.TypeId = @fromBackingInt(@intCast(t));
+        const by_reference = formatByReference(ir, id);
+        try w.print("static void nov_format_{d}(nov_format_sink *sink, ", .{t});
+        if (by_reference) try w.writeAll("const ");
+        try writeType(ir, w, id);
+        try w.writeAll(if (by_reference) " *value, bool named) {\n    (void)value; (void)named;\n" else " value, bool named) {\n    (void)value; (void)named;\n");
+        if (ty == .record or ty == .array) {
+            if (by_reference) try w.print("    (void)nov_check_{d}(*value);\n", .{t}) else try w.print("    value = nov_check_{d}(value);\n", .{t});
+        }
         if (formatHook(ir, id)) |hook| {
             // Validate tags before calling user code, including overriding hooks.
-            if (ty == .enumeration) try w.print("    if (value >= {d}) nov_rt_panic(\"invalid enum tag\");\n", .{ty.enumeration.tags.len});
-            if (ty == .record and ty.record.tagged) try w.print("    if (value.tag >= {d}) nov_rt_panic(\"invalid union tag\");\n", .{ty.record.fields.len});
-            const rooted = counts[t] != 0;
+            if (ty == .enumeration) try w.print("    if ({s}value >= {d}) nov_rt_panic(\"invalid enum tag\");\n", .{ if (by_reference) "*" else "", ty.enumeration.tags.len });
+            if (ty == .record and ty.record.tagged) try w.print("    if (value{s}tag >= {d}) nov_rt_panic(\"invalid union tag\");\n", .{ if (by_reference) "->" else ".", ty.record.fields.len });
+            // Borrowed receivers point into caller-rooted values. In particular,
+            // an array element's backing owner (not just its fields) stays rooted
+            // in the emitting Nov frame until formatting and sink appends finish.
+            // Do not copy aggregates or cast away const to register their slots.
+            const rooted = !by_reference and counts[t] != 0;
             if (rooted) {
                 try w.writeAll("    ");
                 try writeType(ir, w, id);
@@ -5959,7 +6096,7 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                 try writeFormatLiteral(w, ", ");
                 // The signed indexing API cannot represent the upper half of
                 // uintptr_t. A one-element subview keeps the read index zero.
-                try w.print("    }}\n    nov_format_{d}(sink, *(const ", .{@backingInt(element)});
+                try w.print("    }}\n    nov_format_{d}(sink, {s}(const ", .{ @backingInt(element), if (formatByReference(ir, element)) "" else "*" });
                 try writeType(ir, w, element);
                 try w.writeAll(" *)nov_array_view_at((nov_array_view){value.object, value.start + i, 1}, 0, sizeof(");
                 try writeType(ir, w, element);
@@ -5972,7 +6109,7 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                 try writeFormatLiteral(w, "[");
                 try w.writeAll("    for (uintptr_t i = 0; i < nov_array_len(value); ++i) {\n    if (i) {\n");
                 try writeFormatLiteral(w, ", ");
-                try w.print("    }}\n    nov_format_{d}(sink, ((const ", .{@backingInt(element)});
+                try w.print("    }}\n    nov_format_{d}(sink, {s}((const ", .{ @backingInt(element), if (formatByReference(ir, element)) "&" else "" });
                 try writeType(ir, w, element);
                 try w.writeAll(" *)nov_array_data(value))[i], true);\n    }\n");
                 try writeFormatLiteral(w, "]");
@@ -6001,7 +6138,7 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                             const flatten = payload == .record and !payload.record.tagged and payload.record.anonymous == .none and formatHook(ir, field.ty) == null;
                             const hooked_record = payload == .record and !payload.record.tagged and !flatten;
                             if (!flatten) try writeFormatLiteral(w, if (hooked_record) "[ " else "[");
-                            try w.print("    nov_format_{d}(sink, value.f{d}, {s});\n", .{ @backingInt(field.ty), f, if (flatten) "false" else "true" });
+                            try w.print("    nov_format_{d}(sink, {s}value.f{d}, {s});\n", .{ @backingInt(field.ty), if (formatByReference(ir, field.ty)) "&" else "", f, if (flatten) "false" else "true" });
                             if (!flatten) try writeFormatLiteral(w, if (hooked_record) " ]" else "]");
                         }
                         try w.writeAll("    break;\n");
@@ -6022,7 +6159,7 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
                             try writeFormatLiteral(w, field.name);
                             try writeFormatLiteral(w, ": ");
                         }
-                        try w.print("    nov_format_{d}(sink, value.f{d}, true);\n", .{ @backingInt(field.ty), f });
+                        try w.print("    nov_format_{d}(sink, {s}value.f{d}, true);\n", .{ @backingInt(field.ty), if (formatByReference(ir, field.ty)) "&" else "", f });
                     }
                     try writeFormatLiteral(w, if (record.fields.len == 0 or record.anonymous == .positional) "]" else " ]");
                 }
@@ -6032,8 +6169,9 @@ fn writeAggregateFormatting(allocator: std.mem.Allocator, ir: *const Ir, counts:
         try w.writeAll("}\n");
         if (converted[t]) {
             try w.print("static nov_string nov_to_string_{d}(", .{t});
+            if (by_reference) try w.writeAll("const ");
             try writeType(ir, w, @fromBackingInt(@intCast(t)));
-            try w.print(" value) {{\n    nov_format_sink sink = {{0}};\n    void **roots[] = {{&sink.output.owner}};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, 1);\n    nov_format_{d}(&sink, value, true);\n", .{t});
+            try w.print("{s} value) {{\n    nov_format_sink sink = {{0}};\n    void **roots[] = {{&sink.output.owner}};\n    nov_gc_roots frame = {{0}};\n    nov_gc_push(&nov_rt_heap, &frame, roots, 1);\n    nov_format_{d}(&sink, value, true);\n", .{ if (by_reference) " *" else "", t });
             try w.writeAll("    nov_string result = sink.output;\n    nov_gc_pop(&nov_rt_heap, &frame);\n    return result;\n}\n");
         }
     }
@@ -6048,7 +6186,7 @@ fn writePrint(ir: *const Ir, w: *std.Io.Writer, body: Ir.Body, print: anytype) W
         if (i != 0) try w.writeAll("    nov_rt_check(fputc(' ', stdout));\n");
         const ty = ir.types.items[@backingInt(body.instructions[@backingInt(arg)].ty)];
         switch (ty) {
-            .array, .array_view, .record, .enumeration, .range => try w.print("    {{ nov_format_sink sink = {{0}}; sink.streaming = true; nov_format_{d}(&sink, v{d}, true); }}\n", .{ @backingInt(body.instructions[@backingInt(arg)].ty), @backingInt(arg) }),
+            .array, .array_view, .record, .enumeration, .range => try w.print("    {{ nov_format_sink sink = {{0}}; sink.streaming = true; nov_format_{d}(&sink, {s}v{d}, true); }}\n", .{ @backingInt(body.instructions[@backingInt(arg)].ty), if (formatByReference(ir, body.instructions[@backingInt(arg)].ty)) "&" else "", @backingInt(arg) }),
             .float => |bits| try w.print("    {{ char bytes[32]; int len = nov_rt_float_format_{d}(bytes, v{d}); if (fwrite(bytes, 1, (size_t)len, stdout) != (size_t)len) nov_rt_panic(\"stdout write failed\"); }}\n", .{ bits, @backingInt(arg) }),
             .rune => try w.print("    nov_rt_print_rune(v{d});\n", .{@backingInt(arg)}),
             .string => try w.print("    if (v{d}.len && fwrite(v{d}.data, 1, (size_t)v{d}.len, stdout) != (size_t)v{d}.len) nov_rt_panic(\"stdout write failed\");\n", .{ @backingInt(arg), @backingInt(arg), @backingInt(arg), @backingInt(arg) }),

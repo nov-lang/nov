@@ -1136,6 +1136,117 @@ test "generic range type printing queries remain readonly under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGenericRangePrintQuery, .{});
 }
 
+fn testReadonlyStringifyQueries(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "readonly-stringify-query.nov",
+        \\let Box:(T:type)->type=struct{value:T,
+        \\@[stringify]
+        \\let format:(b:&@This())->str=missing
+        \\}
+        \\let Alias=Box(bool)
+        \\let Outer=struct{items:[][]Alias,}
+        \\let show:(x:`T)->@TypeOf("{x}")="{x}"
+        \\let print:(x:`T)->@TypeOf(@println(x))=@println(x)
+        \\let query:@TypeOf(show(Outer.[items=[[Alias.[value=true]]]]))
+        \\let printed:@TypeOf(print(Alias.[value=true]))
+        \\let ordered:@TypeOf(@println(Alias.[value=true],{@assert(true)
+        \\"later"}))
+    );
+    defer module.deinit();
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    ir.source_len = @intCast(module.source.ast.source.len);
+    const declarations = module.declarations.items.len;
+    for ([_][]const u8{ "query", "printed", "ordered" }) |name| {
+        const node = module.source.ast.decl(module.getDeclaration(module.lookup(name).?).?.node).ast.type_node;
+        const ty = TypeResolver.resolve(&module, &ir, node) catch |err| {
+            try std.testing.expectEqual(declarations, module.declarations.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.constants.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.formatting.items.len);
+            try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+            try std.testing.expectEqual(@as(usize, 0), module.expression_query_depth);
+            return err;
+        };
+        try std.testing.expectEqual(@as(?Ir.TypeId, try ir.internType(if (std.mem.eql(u8, name, "query")) .string else .void)), ty);
+        try std.testing.expect(!module.hasErrors());
+        try std.testing.expectEqual(declarations, module.declarations.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.constants.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.formatting.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.local_generic_instances.items.len);
+        try std.testing.expectEqual(@as(usize, 0), module.expression_query_depth);
+    }
+}
+
+test "readonly stringify generic queries stay effect free under OOM" {
+    try testReadonlyStringifyQueries(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyStringifyQueries, .{});
+}
+
+test "readonly stringify query rejects mutable and wrong concrete owner" {
+    for ([_][]const u8{ "&mut @This()", "&Box(int)" }) |parameter| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "let Box:(T:type)->type=struct{value:T,@[stringify]\nlet format:(b:", parameter,
+            ")->str=\"bad\"\n}\nlet query:@TypeOf(\"{Box(bool).[value=true]}\")",
+        });
+        defer std.testing.allocator.free(source);
+        var module = try Module.init(std.testing.allocator, "invalid-readonly-stringify-query.nov", source);
+        defer module.deinit();
+        var ir = Ir.init(std.testing.allocator);
+        defer ir.deinit();
+        ir.source_len = @intCast(module.source.ast.source.len);
+        const declarations = module.declarations.items.len;
+        const node = module.source.ast.decl(module.getDeclaration(module.lookup("query").?).?.node).ast.type_node;
+        try std.testing.expectEqual(@as(?Ir.TypeId, null), try TypeResolver.resolve(&module, &ir, node));
+        try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(Module.Diagnostic.Tag.invalid_to_string, module.diagnostics.items[0].tag);
+        try std.testing.expectEqual(declarations, module.declarations.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.formatting.items.len);
+    }
+}
+
+test "readonly stringify imported generic queries respect private hooks" {
+    for ([_]bool{ false, true }) |public| {
+        var comp = Compilation.init(std.testing.allocator);
+        defer comp.deinit();
+        const root = try comp.addSource("main.nov",
+            \\let lib=@import("lib.nov")
+            \\let Outer=struct{items:[][]lib.Box(bool),}
+            \\let query:@TypeOf("{Outer.[items=[[lib.Box(bool).[value=true]]]]}")
+        );
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{
+            "@[public]\nlet Box:(T:type)->type=struct{value:T,\n",
+            if (public) "@[public]\n" else "",
+            "@[stringify]\nlet format:(b:&@This())->str=missing\n}",
+        });
+        defer std.testing.allocator.free(source);
+        const library = try comp.addSource("lib.nov", source);
+        const module = comp.getModule(root).?;
+        const local = module.lookup("lib").?;
+        try comp.imports.append(std.testing.allocator, .{ .declaration = comp.declaration_ids.get(.{ .source = root, .local = local }).?, .target = library, .named = false, .span = module.getDeclaration(local).?.name_span });
+        var ir = Ir.init(std.testing.allocator);
+        defer ir.deinit();
+        try ir.source_lengths.appendSlice(std.testing.allocator, &.{ @intCast(module.source.ast.source.len), @intCast(source.len) });
+        try comp.prepareSemantics();
+        const declarations = comp.getModule(library).?.declarations.items.len;
+        const node = module.source.ast.decl(module.getDeclaration(module.lookup("query").?).?.node).ast.type_node;
+        const ty = try TypeResolver.resolve(module, &ir, node);
+        if (public) {
+            try std.testing.expectEqual(@as(?Ir.TypeId, try ir.internType(.string)), ty);
+            try std.testing.expect(!comp.hasErrors());
+        } else {
+            try std.testing.expectEqual(@as(?Ir.TypeId, null), ty);
+            try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+            try std.testing.expectEqual(Module.Diagnostic.Tag.invalid_to_string, module.diagnostics.items[0].tag);
+        }
+        try std.testing.expectEqual(declarations, comp.getModule(library).?.declarations.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.functions.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.constants.items.len);
+        try std.testing.expectEqual(@as(usize, 0), ir.formatting.items.len);
+    }
+}
+
 fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "array-capabilities.nov",
         \\let id:(x:`T)->@TypeOf(x)=x

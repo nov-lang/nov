@@ -26,7 +26,7 @@ let Custom = union {
     none,
 
     @[stringify]
-    let format: (value: Custom) -> str = match value {
+    let format: (value: &Custom) -> str = match value.* {
         .function[callback] => "callback:{callback(4)}"
         .range[range] => {
             let mut count = 0

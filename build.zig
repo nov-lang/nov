@@ -4849,12 +4849,38 @@ fn addGlobalCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *st
 fn addPrintingCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
     const fixtures = b.addWriteFiles();
     _ = fixtures.add("printing.nov", @embedFile("tests/printing.nov"));
+    _ = fixtures.add("formatters.nov",
+        \\@[public]
+        \\let Borrowed=struct{text:str,
+        \\@[public]
+        \\@[stringify]
+        \\let format:(self:&Borrowed)->str="borrowed:{self.text}"
+        \\}
+        \\@[public]
+        \\let Hidden=struct{text:str,
+        \\@[stringify]
+        \\let format:(self:&Hidden)->str=self.text
+        \\}
+    );
+    _ = fixtures.add("imported-formatting.nov",
+        \\let formatters=@import("formatters.nov")
+        \\let verify:()={let item=formatters.Borrowed.[text="é"+"😀"]
+        \\@assert("{item}"=="borrowed:é😀")
+        \\let nested=[item]
+        \\@assert("{nested}"=="[borrowed:é😀]")
+        \\let queried:@TypeOf("{item}")="not evaluated"
+        \\@assert(queried=="not evaluated")}
+        \\@[test]
+        \\let imported_readonly_hook:()=verify()
+        \\let main:()=verify()
+    );
     const output = b.fmt(
         "Types: bool []rune Entry Message (i{d}) -> bool\nArray type: []i{d}\n" ++
             "Array: [1, 2, 3]\nNested: [[true, false], []]\n" ++
             "Struct: Entry[ name: Ada, scores: [1, 2, 3], color: Color.blue ]\n" ++
             "Unions: [Message.entry[ name: Ada, scores: [1, 2, 3], color: Color.blue ], Message.none]\n" ++
-            "Enum: Color.red\nCustom: Label(custom)\nNested custom: [Label(custom)]\n",
+            "Enum: Color.red\nCustom: Label(custom)\nNested custom: [Label(custom)]\n" ++
+            "Borrowed: Ref(temporary!)\nNested borrowed: [Ref(nested)]\nOrdered: Ref(first) after\n",
         .{ @bitSizeOf(usize), @bitSizeOf(usize) },
     );
     for ([_][]const u8{ "", "--debug", "--release" }) |mode| {
@@ -4868,9 +4894,45 @@ fn addPrintingCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *
             run.addArgs(&.{ command, "printing.nov" });
             if (mode.len != 0) run.addArg(mode);
             run.expectExitCode(0);
-            run.expectStdOutEqual(if (std.mem.eql(u8, command, "run")) output else "PASS aggregate_interpolation\nPASS hooks_and_types\n2 passed; 0 failed; 2 total\n");
+            run.expectStdOutEqual(if (std.mem.eql(u8, command, "run")) output else "PASS readonly_hooks_temporaries_and_nested_values\nPASS readonly_hooks_order_and_unevaluated_queries\nPASS aggregate_interpolation\nPASS hooks_and_types\n4 passed; 0 failed; 4 total\n");
             run.expectStdErrEqual("");
             test_step.dependOn(&run.step);
+            const imported = b.addRunArtifact(exe);
+            imported.step.name = b.fmt("CLI readonly stringify: imports {s} {s}", .{ command, mode });
+            imported.setCwd(fixtures.getDirectory());
+            imported.setEnvironmentVariable("PATH", std.fs.path.dirname(b.graph.zig_exe).?);
+            imported.setEnvironmentVariable("NOV_CC", "");
+            imported.setEnvironmentVariable("CC", "");
+            imported.addArgs(&.{ command, "imported-formatting.nov" });
+            if (mode.len != 0) imported.addArg(mode);
+            imported.expectExitCode(0);
+            imported.expectStdOutEqual(if (std.mem.eql(u8, command, "test")) "PASS imported_readonly_hook\n1 passed; 0 failed; 1 total\n" else "");
+            imported.expectStdErrEqual("");
+            test_step.dependOn(&imported.step);
+        }
+    }
+    for ([_]struct { name: []const u8, source: []const u8, diagnostic: []const u8 }{
+        .{ .name = "mutable", .source = "let R=struct{n:int,\n@[stringify]\nlet format:(self:&mut R)->str=\"bad\"\n}\nlet main:()=@println(R.[n=1])", .diagnostic = "@[stringify] method" },
+        .{ .name = "wrong-owner", .source = "let Other=struct{n:int,}\nlet R=struct{n:int,\n@[stringify]\nlet format:(self:&Other)->str=\"bad\"\n}\nlet main:()=@println(R.[n=1])", .diagnostic = "@[stringify] method" },
+        .{ .name = "reference-copy", .source = "let R=struct{n:int,\n@[stringify]\nlet format:(self:&R)->str={let copy=self\n\"bad\"}\n}\nlet main:()=@println(R.[n=1])", .diagnostic = "local references require" },
+        .{ .name = "reference-capture", .source = "let R=struct{n:int,\n@[stringify]\nlet format:(self:&R)->str={let read=()->int{self.n}\n\"{read()}\"}\n}\nlet main:()=@println(R.[n=1])", .diagnostic = "local references require" },
+        .{ .name = "private", .source = "let f=@import(\"formatters.nov\")\nlet main:()=@println(f.Hidden.[text=\"hidden\"])", .diagnostic = "@[stringify] method" },
+        .{ .name = "view-write", .source = "let R=struct{items:[]mut int,\n@[stringify]\nlet format:(self:&R)->str={self.items[0]=2\n\"changed\"}\n}\nlet main:()={let r=R.[items=[1]]\nlet alias=r.items\nlet view=alias[..]\n@println(r)\n@println(view)}", .diagnostic = "conflict with a live borrow" },
+        .{ .name = "nested-view-write", .source = "let R=struct{items:[]mut int,\n@[stringify]\nlet format:(self:&R)->str={self.items[0]=2\n\"changed\"}\n}\nlet main:()={let r=R.[items=[1]]\nlet alias=r.items\nlet view=alias[..]\n@println([r])\n@println(view)}", .diagnostic = "conflict with a live borrow" },
+    }) |case| {
+        const source = b.fmt("invalid-readonly-stringify-{s}.nov", .{case.name});
+        _ = fixtures.add(source, case.source);
+        for ([_][]const u8{ "check", "emit-c" }) |command| {
+            const reject = b.addRunArtifact(exe);
+            reject.step.name = b.fmt("CLI readonly stringify: reject {s} {s}", .{ case.name, command });
+            reject.setCwd(fixtures.getDirectory());
+            reject.addArg(command);
+            if (std.mem.eql(u8, command, "check")) reject.addArg("--semantic");
+            reject.addArg(source);
+            reject.expectExitCode(1);
+            reject.expectStdOutEqual("");
+            reject.expectStdErrMatch(case.diagnostic);
+            test_step.dependOn(&reject.step);
         }
     }
 }

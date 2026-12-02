@@ -88,7 +88,8 @@ follow-up work.
   variable that RHS evaluation may have rebound.
 - Ordinary assignments, arguments, returns, captures and aggregate construction
   have no implicit recursive copy boundaries. Defaults are materialized per
-  constructor. Equality/stringify/extrema hooks receive ordinary shallow values.
+  constructor. Equality/extrema hooks receive ordinary shallow values; stringify
+  hooks may instead accept an exact readonly reference to the evaluated value.
 - Lowering publishes structurally valid bodies before inferring whole-program
   effects. Final proof failures emit qualified source diagnostics and roll back
   function publication instead of leaking partial executable IR. `Ir.verify`
@@ -421,11 +422,32 @@ Audit checkpoint:
   and the `Result(int, str)` reader in `tests/match-payloads.nov` to readonly
   references. Their CLI suites pass in all configured modes. Echo/identity,
   aggregate-copy assertions and generic Result/Option contracts stay by value.
-- Remaining clear larger-value cases are protocol/API work, not call-site-only
-  edits: `Parcel`/`Processor`/`Profile`/`Custom` stringify hooks require exact
-  `(Owner) -> str` today; `Entry` ordering hooks and array sorting callbacks
-  require value operands. Reference-taking implicit hooks and reference callback
-  APIs need their own approved contracts; this audit does not introduce them.
+- Readonly-reference stringify receivers are approved and implemented:
+  exact `(Owner) -> str` and `(&Owner) -> str` remain the only hook signatures;
+  mutable references and different referent types reject. Implicit calls borrow
+  already-evaluated values, including temporaries and nested fields/elements/active
+  payloads, only for the call. Receiver storage and managed owners remain live;
+  existing rules prevent copying/capturing/storing/returning the reference.
+  Top-level hooks convert before the next print argument/placeholder; nested hooks
+  execute once in traversal order. Queries check signatures/visibility without
+  effects, method publication or body demands. Implicit reference contents feed
+  callable/array effects so receiver writes or hidden callbacks cannot evade live
+  view/traversal protections. `Parcel`, `Processor`, `Profile` and `Custom`
+  formatters now take readonly references. Existing value formatters still work.
+  Validation: full CLI passes 4,092/4,092 steps after a cached rerun (cold run
+  exceeded 240 seconds). Focused ReleaseSafe frontend/query tests pass 6 each;
+  IR signature/escape and source-free borrow/callback tests pass, including OOM
+  sweeps. Strict generated C passes O0/O3 with UBSan and forced GC for nested and
+  temporary receivers; the aggregate-formatting regression now uses known scalar
+  Nov instrumentation rather than an unsafe unknown extern callback. Formatting
+  and diff checks pass. No unfiltered-unit pass is claimed: a broader printing
+  selection retains unrelated stale capability/range/equality expectations and
+  an existing `@max(true)` diagnostic-path failure; a broad readonly IR selection
+  timed out. Narrow IR/borrow runs pass.
+- Remaining larger-value protocol/API cases: `Entry` ordering hooks and array
+  sorting callbacks require value operands. Reference-taking operator hooks and
+  reference callback APIs still need their own approved contracts; readonly
+  stringify support does not implicitly approve those changes.
 - Indexed array-field writes/compounds and indexed child clear now work through
   named record references, including nested fields and explicit/implicit field
   dereference (`p.*.items[i]` / `p.items[i]`). `[]mut T` controls object mutation

@@ -2451,7 +2451,7 @@ test "IR-derived views retain indexed callable targets and captured owner proven
     for ([_]bool{ false, true }) |same| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewCallableElements, .{same});
 }
 
-fn testViewFormatting(allocator: std.mem.Allocator, writes: bool, print: bool) !void {
+fn testViewFormatting(allocator: std.mem.Allocator, writes: bool, print: bool, reference: bool, traversal: bool, root_hook: bool) !void {
     var t = try ViewTests.init(allocator);
     defer t.ir.deinit();
     const id = ViewTests.id;
@@ -2463,24 +2463,26 @@ fn testViewFormatting(allocator: std.mem.Allocator, writes: bool, print: bool) !
     const view = try t.ir.internType(.{ .array_view = record });
     const text = try t.ir.internType(.string);
     const text_value = try t.ir.internConstant(.{ .ty = text, .value = .{ .string = "entry" } });
-    const format_ty = try t.ir.internType(.{ .function = .{ .params = &.{record}, .result = text } });
+    const receiver = if (reference) try t.ir.internType(.{ .reference = .{ .child = record, .mutable = false } }) else record;
+    const format_ty = try t.ir.internType(.{ .function = .{ .params = &.{receiver}, .result = text } });
     const formatter = try t.ir.addFunction("view_formatter", format_ty, span);
     try t.publish(formatter, &.{
-        ins(record, .{ .parameter = 0 }),
-        if (writes) ins(t.array, .{ .field_read = .{ .base = id(0), .index = 0 } }) else ins(t.array, .{ .array_literal = &.{} }),
-        ins(t.unit, .{ .array_extend = .{ .array = id(1), .rhs = id(1) } }),
+        if (reference) ins(t.unit, .{ .reference_parameter = .{ .index = 0, .ty = receiver } }) else ins(record, .{ .parameter = 0 }),
+        if (reference) ins(record, .{ .borrow_read = id(0) }) else ins(record, .{ .parameter = 0 }),
+        if (writes) ins(t.array, .{ .field_read = .{ .base = id(1), .index = 0 } }) else ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(2), .rhs = id(2) } }),
         ins(text, .{ .constant = text_value }),
     });
     try t.ir.setTypeFormatting(record, "ViewEntry", formatter);
     const entry = try t.function(&.{});
     const code = [_]Ir.Instruction{
         ins(t.array, .{ .array_literal = &.{} }),
-        t.slice(0),
+        if (traversal) ins(t.unit, .{ .array_loan = .{ .array = id(0), .mutable = false } }) else t.slice(0),
         ins(record, .{ .record_init = &.{id(0)} }),
         ins(array, .{ .array_literal = &.{id(2)} }),
         ins(view, .{ .array_view_slice = .{ .base = id(3), .start = null, .end = null } }),
-        if (print) ins(t.unit, .{ .print = .{ .args = &.{id(4)}, .newline = false } }) else ins(text, .{ .to_string = id(4) }),
-        ins(t.unsigned, .{ .array_len = id(1) }),
+        if (print) ins(t.unit, .{ .print = .{ .args = &.{id(if (root_hook) 2 else 4)}, .newline = false } }) else ins(text, .{ .to_string = id(if (root_hook) 2 else 4) }),
+        if (traversal) ins(t.unit, .{ .loan_use = id(1) }) else ins(t.unsigned, .{ .array_len = id(1) }),
         t.unitValue(),
     };
     try t.publish(entry, &code);
@@ -2489,7 +2491,73 @@ fn testViewFormatting(allocator: std.mem.Allocator, writes: bool, print: bool) !
 
 test "IR-derived views formatting hooks are checked for printing and conversion under OOM" {
     for ([_]bool{ false, true }) |writes| for ([_]bool{ false, true }) |print| {
-        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, print });
+        for ([_]bool{ false, true }) |reference| for ([_]bool{ false, true }) |traversal| {
+            for ([_]bool{ false, true }) |root_hook| {
+                try testViewFormatting(std.testing.allocator, writes, print, reference, traversal, root_hook);
+            }
+        };
+    };
+    // Exercise every behavior above once; allocation cleanup only needs a small
+    // representative set rather than another sweep for each consumer/loan pair.
+    for ([_]bool{ false, true }) |writes| {
+        for ([_]bool{ false, true }) |print| {
+            try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, print, false, false, false });
+        }
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, false, true, false, false });
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, true, true, true, true });
+    }
+}
+
+fn testReferenceFormattingCallback(allocator: std.mem.Allocator, writes: bool, traversal: bool) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const callback_ty = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const callback = try t.ir.addFunction("format_callback", callback_ty, span);
+    t.ir.functions.items[@backingInt(callback)].is_closure = true;
+    t.ir.functions.items[@backingInt(callback)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.publish(callback, &.{
+        if (writes) ins(t.array, .{ .capture_value = 0 }) else ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(0), .rhs = id(0) } }),
+        t.unitValue(),
+    });
+    const record = try t.ir.internType(.{ .record = .{ .identity = 7001, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{.{ .name = "callback", .ty = callback_ty, .span = span }});
+    const reference = try t.ir.internType(.{ .reference = .{ .child = record, .mutable = false } });
+    const text = try t.ir.internType(.string);
+    const literal = try t.ir.internConstant(.{ .ty = text, .value = .{ .string = "callback" } });
+    const formatter_ty = try t.ir.internType(.{ .function = .{ .params = &.{reference}, .result = text } });
+    const formatter = try t.ir.addFunction("reference_callback_formatter", formatter_ty, span);
+    try t.publish(formatter, &.{
+        ins(t.unit, .{ .reference_parameter = .{ .index = 0, .ty = reference } }),
+        ins(record, .{ .borrow_read = id(0) }),
+        ins(callback_ty, .{ .field_read = .{ .base = id(1), .index = 0 } }),
+        ins(t.unit, .{ .call = .{ .callee = id(2), .args = &.{} } }),
+        ins(text, .{ .constant = literal }),
+    });
+    try t.ir.setTypeFormatting(record, "CallbackEntry", formatter);
+    const entry = try t.function(&.{});
+    try t.publish(entry, &.{
+        ins(t.array, .{ .array_literal = &.{} }),
+        if (traversal) ins(t.unit, .{ .array_loan = .{ .array = id(0), .mutable = false } }) else t.slice(0),
+        ins(callback_ty, .{ .closure_init = .{ .function = callback, .captures = &.{id(0)} } }),
+        ins(record, .{ .record_init = &.{id(2)} }),
+        ins(text, .{ .to_string = id(3) }),
+        if (traversal) ins(t.unit, .{ .loan_use = id(1) }) else ins(t.unsigned, .{ .array_len = id(1) }),
+        t.unitValue(),
+    });
+    var effects = try CallEffects.init(allocator, &t.ir);
+    defer effects.deinit();
+    const targets = effects.flow.possibleCallees(t.ir.getFunction(formatter).?.body.?, id(2)) orelse return error.TestExpectedEqual;
+    try std.testing.expect(targets[@backingInt(callback)]);
+    try t.expect(writes);
+}
+
+test "readonly reference formatting preserves hidden callback aliases across live views and traversal under OOM" {
+    for ([_]bool{ false, true }) |writes| for ([_]bool{ false, true }) |traversal| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReferenceFormattingCallback, .{ writes, traversal });
     };
 }
 

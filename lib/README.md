@@ -1112,7 +1112,12 @@ not automatically expose their methods. Aliases/re-exports and implicit
 be `@[public]` for cross-file printing/interpolation, including nested values.
 Private or malformed marked converters reject rather than falling back to
 structural formatting. The converter may have any name and must be an ordinary
-immutable container method with a body and exact `(SelfType) -> str` signature.
+immutable container method with a body and exact `(SelfType) -> str` or
+`(&SelfType) -> str` signature. Prefer readonly-reference receivers for large
+structs/unions; implicit conversion borrows the evaluated value, including
+nested values and temporaries, only for the call. Mutable-reference receivers
+reject, and references cannot escape. Top-level conversion precedes the next
+argument; nested hooks retain traversal order and static alias protections.
 At most one argument-free `@[stringify]` is allowed per struct/union/enum; ordinary
 methods in generic containers are allowed, but the converter's own generic
 function parameters and `@[noreturn]`/`@[test]`/`@[export]`/`@[extern]` are not.
