@@ -37,7 +37,7 @@ let Entry = struct {
 
     @[public]
     @[operator(.less_than)]
-    let lessThan: (left: Entry, right: Entry) -> bool = left.key < right.key
+    let lessThan: (left: &Entry, right: &Entry) -> bool = left.key < right.key
 }
 
 @[test]

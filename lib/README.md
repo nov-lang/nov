@@ -207,7 +207,8 @@ otherwise noncomparable contents. Imported matching hooks need `@[public]`:
 a matching private hook diagnoses rather than being ignored. Invalid concrete
 signatures and inaccessible matching nested hooks diagnose rather than falling
 back. Within an owner, one hook per operator and ordered parameter signature is
-allowed; return types cannot distinguish duplicates. Method names are arbitrary
+allowed after stripping one top-level readonly `&` from each parameter;
+value/reference spelling and return types cannot distinguish duplicates. Method names are arbitrary
 but must be distinct because ordinary function names are not overloaded. The
 attribute takes one literal tag, cannot repeat, and excludes test/noreturn/extern/export.
 Enum match patterns always use raw tag identity, not the hook.
@@ -222,12 +223,17 @@ Mixed operand/result hooks are supported: `equal`/`less_than` take `(A, B)` and
 return `bool`; `add`/`sub`/`mul`/`div`/`rem` and `bit_and`/`bit_or`/`bit_xor` take
 `(A, B)` and return any ordinary non-reference type, including `void`. Unary
 `neg(Self)` allows the same return types. These use the same method, canonical-tag
-and visibility rules as equality, with at least one exact owner parameter.
-Reference operands and returns are unsupported in this batch; lifetime support
-is deferred. Invalid concrete signatures reject even when unused.
+and visibility rules as equality, with at least one exact owner value or readonly
+reference parameter. Each parameter can independently be `T` or `&T`. Operator
+syntax borrows evaluated value snapshots only for the call, including temporaries;
+source references still require explicit `.*`. Mutable-reference parameters and
+reference returns remain unsupported. Invalid concrete signatures reject even
+when unused. Nested equality/membership and extrema accept the same readonly/mixed
+comparators while preserving alias/traversal checks. Ordinary calls to these
+methods retain their declared parameter types.
 
-Binary lookup searches both nominal operand owners for exact ordered parameter
-matches, selecting a unique hook or diagnosing ambiguity without an owner
+Binary lookup searches both nominal operand owners for exact ordered underlying
+value-type matches, selecting a unique hook or diagnosing ambiguity without an owner
 preference. No implicit conversions are used. Untyped literals receive unique
 hook parameter context where possible; expected return types never dispatch.
 

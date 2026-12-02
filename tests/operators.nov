@@ -61,6 +61,90 @@ let derived_ordering_and_sort: () = {
     @assert(sorted == [a, b])
 }
 
+let Borrowed = struct {
+    value: int,
+    label: str,
+    data: []uint,
+
+    @[operator(.add)]
+    let add: (a: &Borrowed, b: &Borrowed) -> Borrowed = .[
+        value = a.value + b.value,
+        label = a.label,
+        data = a.data,
+    ]
+    @[operator(.mul)]
+    let scale: (a: &Borrowed, factor: &int) -> Borrowed = .[
+        value = a.value * factor.*,
+        label = a.label,
+        data = a.data,
+    ]
+    @[operator(.neg)]
+    let negative: (a: &Borrowed) -> Borrowed = .[ value = -a.value, label = a.label, data = a.data ]
+    @[operator(.equal)]
+    let equal: (a: &Borrowed, b: Borrowed) -> bool = a.value == b.value
+    @[operator(.less_than)]
+    let less: (a: Borrowed, b: &Borrowed) -> bool = a.value < b.value
+}
+
+let borrowed: (value: int) -> Borrowed = .[ value, label = "entry", data = [1, 2] ]
+
+@[test]
+let readonly_operands_temporaries_and_compounds: () = {
+    let first = borrowed(2)
+    let second = borrowed(3)
+    @assert(first + second == borrowed(5) and -second == borrowed(-3))
+    @assert(first * 4 == borrowed(8))
+    let mut total = first
+    total += {
+        total = borrowed(99)
+        second
+    }
+    total *= 2
+    @assert(total == borrowed(10) and first == borrowed(2))
+    let mut items = [first]
+    items[0] += second
+    @assert(items[0] == borrowed(5))
+    let reference = &total
+    reference.* += first
+    @assert(total == borrowed(12))
+}
+
+@[test]
+let readonly_comparison_nested_values_and_queries: () = {
+    let first = borrowed(1)
+    let tied = Borrowed.[ value = 1, label = "different", data = [] ]
+    let higher = borrowed(3)
+    @assert(first == tied and first != higher)
+    @assert(first < higher and higher > first and first <= tied and tied >= first)
+    let wrapped = .[ item = first ]
+    let matching = .[ item = tied ]
+    @assert(wrapped == matching and [first, higher] == [tied, borrowed(3)])
+    @assert(tied in [first, higher])
+    let items = [first, higher]
+    @assert(@min(items) == first and @max(items[..]) == higher)
+    @assert(@max(first, tied).label == "entry")
+    let mut calls = 0
+    let make = (value: int) -> Borrowed {
+        calls += 1
+        borrowed(value)
+    }
+    let query: @TypeOf(make(1) + make(2)) = first
+    let compared: @TypeOf(@max([make(1), make(2)])) = first
+    @assert(calls == 0 and query == first and compared == first)
+    let mut seen: []mut int = []
+    let operand = (value: int) -> Borrowed {
+        seen += [value]
+        borrowed(value)
+    }
+    @assert(operand(2) > operand(1) and seen == [2, 1])
+    let mut source = first
+    let result = source + {
+        source = higher
+        borrowed(2)
+    }
+    @assert(result == borrowed(3) and source == higher)
+}
+
 let Holder = struct {
     number: Number,
 }

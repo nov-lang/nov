@@ -3729,21 +3729,25 @@ Operator overloading supports mixed operand and result types in this subset:
 
 Attach `@[operator(.tag)]` to an ordinary immutable, non-generic method with a
 body on a nominal struct, union or enum. At least one parameter must be the exact
-owner type, including concrete generic arguments; the other binary parameter
-may have a different type. Generic containers may use `@This()` for their
-concrete hooks. Operands and returns cannot be references in this batch;
-reference/lifetime support is deferred. `R` may be any ordinary non-reference
-return type, including `void`; `equal` and `less_than` must return `bool`.
+owner type or a readonly reference to it, including concrete generic arguments;
+the other binary parameter may have a different type. Each parameter can be a
+value `T` or exact readonly `&T`, independently. Generic containers may use
+`@This()` for their concrete hooks. Mutable-reference parameters and reference
+returns remain unsupported. `R` may be any ordinary non-reference return type,
+including `void`; `equal` and `less_than` must return `bool`.
 Invalid concrete hook signatures reject even when unused.
 
 Within an owner, there is at most one hook per operator and ordered parameter
-signature. Return types cannot distinguish duplicates. Method names are arbitrary
+signature after removing one top-level readonly `&` from parameters. For example,
+`(Entry, Entry)` and `(&Entry, &Entry)` conflict rather than forming separate
+overloads; return types cannot distinguish duplicates either. Method names are arbitrary
 but must be distinct: ordinary function names are not overloaded. The attribute
 takes exactly one literal tag, cannot be repeated, and cannot be combined with
 `test`, `noreturn`, `extern` or `export`.
 
 Binary lookup searches both nominal operand owners for the operator and exact
-ordered parameter types. A unique matching hook is selected; multiple matches
+ordered underlying value types, ignoring the readonly-reference parameter spelling.
+A unique matching hook is selected; multiple matches
 are an ambiguity error, with no preference for either owner. No implicit
 conversions are used. Untyped literals receive a unique hook parameter's context
 where possible. An expected result type never participates in dispatch.
@@ -3756,7 +3760,7 @@ let Key = struct {
 
     @[public]
     @[operator(std.builtin.Operator.equal)]
-    let same: (a: Key, b: Key) -> bool = a.value == b.value
+    let same: (a: &Key, b: &Key) -> bool = a.value == b.value
 }
 let main: () = {
     let a = Key.[value = 1, ignored = "first"]
@@ -3779,6 +3783,17 @@ comparison for the whole nominal value; unrelated mixed signatures leave
 same-type structural equality intact. Hooks remain callable as ordinary methods.
 Unmarked `eql` or `equal` methods have no automatic effect, and there is no global
 overload lookup.
+
+Prefer readonly-reference parameters for large structs/unions. Operator syntax
+still takes values: operands evaluate once in source order before any temporary
+borrow is created. Hooks borrow those evaluated snapshots only for the call,
+including rvalue operands. References cannot escape, and GC retains managed
+owners throughout. Shared array fields remain shared; this is not a deep copy.
+Nested structural equality, membership and extrema also support readonly/mixed
+comparators while retaining existing traversal and alias checks. A source
+reference is not implicitly dereferenced: use `p.* + value`, not `p + value`.
+Direct method/function calls still require arguments matching the declared
+reference types; this does not add general implicit argument borrowing.
 
 Only `less_than` is required for ordering: `a > b` calls `less_than(b, a)`,
 `a <= b` is `!less_than(b, a)`, and `a >= b` is `!less_than(a, b)`. There are no
@@ -4272,7 +4287,8 @@ See [`tests/clone.nov`](tests/clone.nov) and `zig build test-cli-clone`.
 same type `T`, and return `T`. Numeric literals use ordinary contextual inference;
 there is no implicit conversion between differently typed values. Builtin ordering
 supports integers and floats. Structs, unions and enums require an accessible
-`@[operator(.less_than)]` hook with exact `(T, T) -> bool` signature; a mixed-type
+`@[operator(.less_than)]` hook whose underlying operand signature is exactly
+`(T, T) -> bool` (each parameter may independently be `&T`); a mixed-type
 hook alone is insufficient. Other types, including rune, bool and `str`, have no
 ordering for these builtins.
 

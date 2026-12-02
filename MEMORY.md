@@ -88,8 +88,9 @@ follow-up work.
   variable that RHS evaluation may have rebound.
 - Ordinary assignments, arguments, returns, captures and aggregate construction
   have no implicit recursive copy boundaries. Defaults are materialized per
-  constructor. Equality/extrema hooks receive ordinary shallow values; stringify
-  hooks may instead accept an exact readonly reference to the evaluated value.
+  constructor. Operator and stringify hooks may accept shallow values or exact
+  readonly references to evaluated snapshots; implicit equality/extrema support
+  those readonly comparator parameters too.
 - Lowering publishes structurally valid bodies before inferring whole-program
   effects. Final proof failures emit qualified source diagnostics and roll back
   function publication instead of leaking partial executable IR. `Ir.verify`
@@ -444,10 +445,34 @@ Audit checkpoint:
   selection retains unrelated stale capability/range/equality expectations and
   an existing `@max(true)` diagnostic-path failure; a broad readonly IR selection
   timed out. Narrow IR/borrow runs pass.
-- Remaining larger-value protocol/API cases: `Entry` ordering hooks and array
-  sorting callbacks require value operands. Reference-taking operator hooks and
-  reference callback APIs still need their own approved contracts; readonly
-  stringify support does not implicitly approve those changes.
+- Readonly-reference operator parameters are approved and implemented. Each
+  parameter independently accepts `T` or `&T`; operator lookup and duplicate
+  identity strip one readonly reference. `(Entry, Entry)` and `(&Entry, &Entry)`
+  therefore conflict, with no reference/value precedence. Mutable-reference
+  parameters, source reference operands, borrowed views and reference returns
+  remain unsupported. Operators borrow already-evaluated snapshots for the call
+  only, after both operands execute in source order and before any comparison
+  argument reversal. Temporary storage and managed owners remain rooted; existing
+  reference escape rules remain enforced. Implicit structural equality/membership
+  and extrema handle value/readonly parameter combinations and propagate actual
+  array/callback aliases into hook effects, preserving view/traversal protection.
+  Concrete generics, contextual literals, public visibility and effect-free
+  queries use the same normalized rules. Large `Entry` ordering hooks in both
+  extrema suites now take readonly references. Intentional by-value hooks remain.
+  Validation: full CLI passes 4,106/4,106 steps on its cached rerun after the cold
+  run exceeded 240 seconds. `tests/operators.nov` passes 9 tests and mixed operators
+  7; operator/mixed/equality/extrema/array-extrema CLI gates all pass. Direct
+  ReleaseSafe frontend, query, declaration, IR and borrow tests pass, including
+  normalized duplicates, contextual literals and OOM sweeps. The readonly-operator
+  unit group passes 8 tests and structural equality 15; generated C covers all
+  four value/reference comparator combinations at O0/O3 with UBSan and forced GC.
+  Source-free view/traversal tests retain hidden callback and nested-array alias
+  effects. Formatting/diff checks pass. No unfiltered-unit pass is claimed:
+  broader runs retain unrelated traversal/capability fixture failures and timeouts;
+  unknown extern effects are not exempted to make those fixtures pass.
+- Remaining larger-value API cases: array sorting callbacks still have value
+  parameters. Reference-taking callback APIs need their own approved contracts;
+  operator support does not change ordinary function-argument borrowing.
 - Indexed array-field writes/compounds and indexed child clear now work through
   named record references, including nested fields and explicit/implicit field
   dereference (`p.*.items[i]` / `p.items[i]`). `[]mut T` controls object mutation

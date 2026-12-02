@@ -2306,18 +2306,18 @@ fn addMixedOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_st
         \\let Value=struct{n:int,
         \\@[public]
         \\@[operator(.add)]
-        \\let plus:(a:Value,b:int)->Value=.[n=a.n+b]
+        \\let plus:(a:&Value,b:&int)->Value=.[n=a.n+b.*]
         \\@[public]
         \\@[operator(.add)]
-        \\let text:(a:int,b:Value)->str="{a}:{b.n}"
+        \\let text:(a:int,b:&Value)->str="{a}:{b.n}"
         \\@[public]
         \\@[operator(.mul)]
-        \\let product:(a:Value,b:Value)->int=a.n*b.n
+        \\let product:(a:&Value,b:Value)->int=a.n*b.n
         \\}
         \\@[public]
         \\let Secret=struct{n:int,
         \\@[operator(.mul)]
-        \\let product:(a:int,b:Secret)->int=a*b.n
+        \\let product:(a:&int,b:&Secret)->int=a.* * b.n
         \\}
         \\
     );
@@ -2348,6 +2348,13 @@ fn addMixedOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_st
     }
     for ([_]struct { source: []const u8, diagnostic: []const u8 }{
         .{ .source = "let S=struct{\n@[operator(.add)]\nlet first:(a:S,b:int)->S=a\n@[operator(.add)]\nlet second:(a:S,b:int)->int=1\n}\nlet main:()={}", .diagnostic = "duplicate" },
+        .{ .source = "let S=struct{\n@[operator(.add)]\nlet first:(a:S,b:int)->int=b\n@[operator(.add)]\nlet second:(a:&S,b:&int)->int=b.*\n}\nlet main:()={}", .diagnostic = "duplicate" },
+        .{ .source = "let S=struct{\n@[operator(.neg)]\nlet first:(a:S)->int=1\n@[operator(.neg)]\nlet second:(a:&S)->int=2\n}\nlet main:()={}", .diagnostic = "duplicate" },
+        .{ .source = "let S=struct{\n@[operator(.add)]\nlet bad:(a:&mut S,b:int)->int=b\n}\nlet main:()={}", .diagnostic = "mutable references" },
+        .{ .source = "let S=struct{n:int,\n@[operator(.add)]\nlet bad:(a:&S,b:int)->int={let escaped=()->int{a.n}\nescaped()}\n}\nlet main:()={let value=S.[n=1]+2\n}", .diagnostic = "local references require" },
+        .{ .source = "let S=struct{n:int,\n@[operator(.add)]\nlet add:(a:&S,b:&S)->int=a.n+b.n\n}\nlet main:()={let value=S.[n=1]\nlet reference=&value\n@println(reference+value)}", .diagnostic = "not supported" },
+        .{ .source = "let S=struct{items:[]mut int,\n@[operator(.equal)]\nlet equal:(a:&S,b:&S)->bool={a.items[0]=2\ntrue}\n}\nlet main:()={let value=S.[items=[1]]\nlet alias=value.items\nlet view=alias[..]\n@println(value==value)\n@println(view)}", .diagnostic = "conflict with a live borrow" },
+        .{ .source = "let S=struct{items:[]mut int,\n@[operator(.less_than)]\nlet less:(a:&S,b:&S)->bool={a.items[0]=2\ntrue}\n}\nlet main:()={let value=S.[items=[1]]\nlet alias=value.items\nlet view=alias[..]\n@println(@max([value,value]))\n@println(view)}", .diagnostic = "conflict with a live borrow" },
         .{ .source = "let Alias=int\nlet S=struct{\n@[operator(.add)]\nlet first:(a:S,b:Alias)->int=1\n@[operator(.add)]\nlet second:(a:S,b:int)->int=2\n}\nlet main:()={}", .diagnostic = "duplicate" },
         .{ .source = "let A=struct{\n@[operator(.add)]\nlet first:(a:A,b:B)->int=1\n}\nlet B=struct{\n@[operator(.add)]\nlet second:(a:A,b:B)->bool=true\n}\nlet main:()={let value:int=A.[]+B.[]\n}", .diagnostic = "ambiguous" },
         .{ .source = "let S=struct{\n@[operator(.mul)]\nlet dot:(a:S,b:S)->int=1\n}\nlet main:()={let mut value=S.[]\nvalue*=S.[]\n}", .diagnostic = "expected type" },
@@ -2375,7 +2382,7 @@ fn addMixedOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_st
 }
 
 fn addOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
-    addArrayValueHelperCliTests(b, exe, test_step, "operators.nov", @embedFile("tests/operators.nov"), "Sum: 17\nNegative: -5\nOrdering: true false\nCompound: 17\n", "PASS arithmetic_negation_and_bitwise\nPASS derived_ordering_and_sort\nPASS compound_local_field_element_and_reference_targets\nPASS snapshots_and_compound_rhs_replacement\nPASS generic_hooks_inferred_callbacks_and_queries\nPASS enum_union_and_contextual_literals\nPASS operand_evaluation_precedes_reversed_ordering\n7 passed; 0 failed; 7 total\n");
+    addArrayValueHelperCliTests(b, exe, test_step, "operators.nov", @embedFile("tests/operators.nov"), "Sum: 17\nNegative: -5\nOrdering: true false\nCompound: 17\n", "PASS arithmetic_negation_and_bitwise\nPASS derived_ordering_and_sort\nPASS readonly_operands_temporaries_and_compounds\nPASS readonly_comparison_nested_values_and_queries\nPASS compound_local_field_element_and_reference_targets\nPASS snapshots_and_compound_rhs_replacement\nPASS generic_hooks_inferred_callbacks_and_queries\nPASS enum_union_and_contextual_literals\nPASS operand_evaluation_precedes_reversed_ordering\n9 passed; 0 failed; 9 total\n");
     const fixtures = b.addWriteFiles();
     const library = fixtures.addCopyDirectory(b.path("lib"), "lib", .{});
     _ = fixtures.add("models.nov",

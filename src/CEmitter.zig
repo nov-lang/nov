@@ -2337,10 +2337,13 @@ fn emitStructuralEqualityTest(allocator: std.mem.Allocator) ![]u8 {
         const f = try ir.addFunction(name, sig, span);
         try ir.setFunctionBody(f, &.{ V.ins(ty, .{ .parameter = 0 }), V.ins(ty, .{ .parameter = 1 }), V.ins(boolean, .{ .binary = .{ .op = .eq, .lhs = V.id(0), .rhs = V.id(1) } }) }, V.id(2));
     }
-    const array = try ir.internType(.{ .array = .{ .child = hooked } });
-    const contains_sig = try ir.internType(.{ .function = .{ .params = &.{ hooked, array }, .result = boolean } });
-    const contains = try ir.addFunction("containshooked", contains_sig, span);
-    try ir.setFunctionBody(contains, &.{ V.ins(hooked, .{ .parameter = 0 }), V.ins(array, .{ .parameter = 1 }), V.ins(boolean, .{ .array_contains = .{ .value = V.id(0), .array = V.id(1) } }) }, V.id(2));
+    // A host-supplied callback has unknown effects and cannot run under the
+    // membership traversal loan. Exercise it through root equality above;
+    // membership traverses rows with a provably readonly structural comparator.
+    const array = try ir.internType(.{ .array = .{ .child = rows } });
+    const contains_sig = try ir.internType(.{ .function = .{ .params = &.{ rows, array }, .result = boolean } });
+    const contains = try ir.addFunction("containsrows", contains_sig, span);
+    try ir.setFunctionBody(contains, &.{ V.ins(rows, .{ .parameter = 0 }), V.ins(array, .{ .parameter = 1 }), V.ins(boolean, .{ .array_contains = .{ .value = V.id(0), .array = V.id(1) } }) }, V.id(2));
     var aliases = std.Io.Writer.Allocating.init(allocator);
     defer aliases.deinit();
     for ([_]Ir.TypeId{ record, tagged, hooked }, [_][]const u8{ "EqualRecord", "EqualTagged", "EqualHooked" }) |ty, name| {
@@ -2476,7 +2479,7 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
         \\ return true;
         \\}
         \\int main(void) {
-        \\ nov_rt_heap.collect_every_allocation=1;(void)nov_bytes_to_string;
+        \\ nov_rt_heap.collect_every_allocation=1;
         \\ EqualRecord a={0},b={0}; nov_array values={0};
         \\ void **roots[]={&a.f1.object,&a.f3.f0.object,&b.f1.object,&b.f3.f0.object,&values.object};
         \\ nov_gc_roots frame={0};nov_gc_push(&nov_rt_heap,&frame,roots,5);
@@ -2499,11 +2502,10 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
         \\ EqualTagged u={.tag=0},v={.tag=0};memset(&u.f1,0xff,sizeof u.f1);memset(&v.f1,0xff,sizeof v.f1);
         \\ if(!nov_equaltagged(u,v))return 14;
         \\ v.tag=1;v.f1=a;if(nov_equaltagged(u,v))return 15;
-        \\ const size_t offsets[]={offsetof(EqualHooked,f0)+offsetof(nov_array,object)};
-        \\ const nov_gc_descriptor element={sizeof(EqualHooked),_Alignof(EqualHooked),1,offsets};
-        \\ values=nov_array_new(2,2,&element);((EqualHooked*)nov_array_data(values))[0]=a.f3;((EqualHooked*)nov_array_data(values))[1]=a.f3;
-        \\ unsigned before=equal_calls;if(!nov_containshooked(a.f3,values) || equal_calls!=before+1)return 16;
-        \\ blocked=1;nov_shared_array_header_of(values)->len=0;if(nov_containshooked(a.f3,values))return 17;blocked=0;
+        \\ unsigned before=equal_calls;if(!nov_equalhooked(a.f3,b.f3) || equal_calls!=before+1)return 16;
+        \\ values=nov_array_new(2,2,&EQUAL_ROW);((nov_array*)nov_array_data(values))[0]=a.f1;((nov_array*)nov_array_data(values))[1]=a.f1;
+        \\ blocked=1;if(!nov_containsrows(a.f1,values))return 21;
+        \\ nov_shared_array_header_of(values)->len=0;if(nov_containsrows(a.f1,values))return 17;blocked=0;
     ;
     const cleanup = "nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);if(nov_rt_heap.live_objects || nov_rt_heap.frames)return 18;nov_gc_shutdown(&nov_rt_heap);return 0;}\n";
     const c = try std.mem.concat(test_gpa, u8, &.{ prefix, library, setup, cleanup });
@@ -2516,6 +2518,24 @@ test "structural equality source free recursive arrays hooks short circuit IEEE 
 
 fn equalityHook(ir: *const Ir, id: Ir.TypeId) ?Ir.FunctionId {
     return if (ir.getTypeEquality(id)) |entry| entry.comparator else null;
+}
+
+// Implicit hooks borrow only already evaluated, rooted local operands. Decide
+// independently for each parameter so mixed value/readonly signatures work too.
+fn writeComparatorArguments(ir: *const Ir, w: *std.Io.Writer, function: Ir.FunctionId, operand: Ir.TypeId, prefix: []const u8, first: usize) WriteError!void {
+    const params = ir.getType(ir.getFunction(function).?.ty).?.function.params;
+    std.debug.assert(params.len == 2);
+    try w.writeAll("(");
+    for (params, 0..) |param, i| {
+        if (i != 0) try w.writeAll(", ");
+        const ty = ir.getType(param).?;
+        if (ty == .reference) {
+            std.debug.assert(!ty.reference.mutable and ty.reference.child == operand);
+            try w.writeAll("&");
+        } else std.debug.assert(param == operand);
+        try w.print("{s}{d}", .{ prefix, first + i });
+    }
+    try w.writeAll(")");
 }
 
 fn markEqualityTypes(ir: *const Ir, used: []bool) void {
@@ -2586,7 +2606,8 @@ fn writeEquality(ir: *const Ir, used: []const bool, counts: []const usize, w: *s
             if (ty == .enumeration) try w.print("    if (p0 >= {d} || p1 >= {d}) nov_rt_panic(\"invalid enum tag\");\n", .{ ty.enumeration.tags.len, ty.enumeration.tags.len });
             try w.writeAll("    result = ");
             try writeScopedFunctionName(w, ir.getFunction(function).?);
-            try w.writeAll("(p0, p1);\n");
+            try writeComparatorArguments(ir, w, function, id, "p", 0);
+            try w.writeAll(";\n");
         } else switch (ty) {
             .boolean, .integer, .float, .rune, .enumeration => try w.writeAll("    result = p0 == p1;\n"),
             .string => try w.writeAll("    result = nov_string_equal(p0, p1);\n"),
@@ -3621,7 +3642,8 @@ fn writeExtremumStep(ir: *const Ir, w: *std.Io.Writer, instruction: Ir.Instructi
         }
         try w.writeAll("    if (");
         try writeScopedFunctionName(w, ir.getFunction(id).?);
-        try w.writeAll("(nov_ext_2, nov_ext_3)) nov_ext_0 = nov_ext_1;\n");
+        try writeComparatorArguments(ir, w, id, instruction.ty, "nov_ext_", 2);
+        try w.writeAll(") nov_ext_0 = nov_ext_1;\n");
     } else try w.print("    if (nov_ext_{d} < nov_ext_{d}) nov_ext_0 = nov_ext_1;\n", .{ lhs, rhs });
 }
 
@@ -13973,26 +13995,24 @@ test "array extrema actual stdlib source free snapshots independent nested stora
     , false);
 }
 
-test "extremum source free managed snapshots copies callbacks and forced GC O0 O3" {
+test "extremum source free readonly managed snapshots explicit clones callbacks and forced GC O0 O3" {
     const library = try emitApprovedHelperSourceFree(test_gpa,
-        \\let S=struct{key:int,name:str,items:[]int,run:()->bool,
+        \\let S=struct{key:int,name:str,items:[]mut int,run:()->bool,
         \\@[operator(.less_than)]
-        \\let less:(a:S,b:S)->bool=a.run() and a.key<b.key
+        \\let less:(a:&S,b:S)->bool=a.run() and a.key<b.key
         \\}
-        \\let main:()={let mut source:[]S=[]
-        \\let mut calls:uint=0
+        \\let main:()={let mut calls:uint=0
         \\let run=()->bool{calls+=1
-        \\@clear(source)
         \\let garbage:[][]int=[[1],[2]]
         \\@assert(garbage[1][0]==2)
         \\true}
         \\let a=S.[key=3,name="a",items=[3],run]
         \\let b=S.[key=1,name="b",items=[1],run]
         \\let c=S.[key=2,name="c",items=[2],run]
-        \\source=[a,b,c]
+        \\let source=[a,b,c]
         \\let chosen=@min(source)
-        \\@assert(chosen.name=="b" and chosen.items[0]==1 and @len(source)==0 and calls==2)
-        \\let mut changed=chosen
+        \\@assert(chosen.name=="b" and chosen.items[0]==1 and @len(source)==3 and calls==2)
+        \\let changed=@clone(chosen)
         \\changed.items[0]=9
         \\@assert(chosen.items[0]==1 and b.items[0]==1)
         \\@assert(@max(a,a).name=="a" and calls==3)
@@ -14004,6 +14024,164 @@ test "extremum source free managed snapshots copies callbacks and forced GC O0 O
     defer test_gpa.free(program);
     for ([_][]const u8{ "-O0", "-O3" }) |mode|
         try compileAndRunMode(program, "typedef int nonempty_translation_unit;", 0, "extrema\n", "", mode);
+}
+
+fn emitReadonlyOperatorTest(allocator: std.mem.Allocator, mode: usize) ![]u8 {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const V = struct {
+        fn id(i: u32) Ir.ValueId {
+            return @fromBackingInt(i);
+        }
+        fn ins(ty: Ir.TypeId, op: Ir.Operation) Ir.Instruction {
+            return .{ .ty = ty, .span = .{ .start = 0, .end = 0 }, .op = op };
+        }
+    };
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const integer = try ir.internType(.{ .integer = .{ .bits = 32, .signedness = .signed } });
+    const string = try ir.internType(.string);
+    const byte = try ir.internType(.{ .integer = .{ .bits = 8, .signedness = .unsigned } });
+    const bytes = try ir.internType(.{ .array = .{ .child = byte } });
+    const strings = try ir.internType(.{ .array = .{ .child = string } });
+    const rows = try ir.internType(.{ .array = .{ .child = strings } });
+    const owner = try ir.internType(.{ .record = .{ .identity = 7400, .fields = &.{} } });
+    try ir.setRecordFields(owner, &.{ .{ .name = "key", .ty = integer, .span = span }, .{ .name = "rows", .ty = rows, .span = span } });
+    const readonly = try ir.internType(.{ .reference = .{ .child = owner, .mutable = false } });
+    const params = [_]Ir.TypeId{ if (mode & 1 != 0) readonly else owner, if (mode & 2 != 0) readonly else owner };
+    const signature = try ir.internType(.{ .function = .{ .params = &params, .result = boolean } });
+    const text = try ir.internConstant(.{ .ty = string, .value = .{ .string = "allocate" } });
+    var hooks: [2]Ir.FunctionId = undefined;
+    for (&hooks, 0..) |*hook, h| {
+        hook.* = try ir.addFunction(if (h == 0) "readonly_equal" else "readonly_less", signature, span);
+        try ir.setFunctionBody(hook.*, &.{
+            V.ins(if (params[0] == readonly) unit else owner, if (params[0] == readonly) .{ .reference_parameter = .{ .index = 0, .ty = readonly } } else .{ .parameter = 0 }),
+            V.ins(owner, if (params[0] == readonly) .{ .borrow_read = V.id(0) } else .{ .parameter = 0 }),
+            V.ins(if (params[1] == readonly) unit else owner, if (params[1] == readonly) .{ .reference_parameter = .{ .index = 1, .ty = readonly } } else .{ .parameter = 1 }),
+            V.ins(owner, if (params[1] == readonly) .{ .borrow_read = V.id(2) } else .{ .parameter = 1 }),
+            V.ins(string, .{ .constant = text }),
+            V.ins(bytes, .{ .string_to_bytes = V.id(4) }),
+            V.ins(integer, .{ .field_read = .{ .base = V.id(1), .index = 0 } }),
+            V.ins(integer, .{ .field_read = .{ .base = V.id(3), .index = 0 } }),
+            V.ins(boolean, .{ .binary = .{ .op = if (h == 0) .eq else .lt, .lhs = V.id(6), .rhs = V.id(7) } }),
+            V.ins(rows, .{ .field_read = .{ .base = V.id(1), .index = 1 } }),
+            V.ins(rows, .{ .field_read = .{ .base = V.id(3), .index = 1 } }),
+            V.ins(boolean, .{ .binary = .{ .op = .eq, .lhs = V.id(9), .rhs = V.id(10) } }),
+            V.ins(boolean, .{ .short_circuit = .{ .kind = .@"and", .lhs = V.id(8), .rhs_start = 9, .rhs = V.id(11) } }),
+        }, V.id(12));
+    }
+    try ir.setTypeEquality(owner, hooks[0]);
+    const owners = try ir.internType(.{ .array = .{ .child = owner } });
+    const view = try ir.internType(.{ .array_view = owner });
+    const wrapper = try ir.internType(.{ .record = .{ .identity = 7401, .tagged = true, .fields = &.{} } });
+    try ir.setRecordFields(wrapper, &.{ .{ .name = "none", .ty = unit, .span = span }, .{ .name = "some", .ty = owner, .span = span } });
+    for ([_]Ir.TypeId{ owner, owners, wrapper }, [_][]const u8{ "ref_equal", "ref_arrays", "ref_union" }) |ty, name| {
+        const sig = try ir.internType(.{ .function = .{ .params = &.{ ty, ty }, .result = boolean } });
+        const f = try ir.addFunction(name, sig, span);
+        try ir.setFunctionBody(f, &.{ V.ins(ty, .{ .parameter = 0 }), V.ins(ty, .{ .parameter = 1 }), V.ins(boolean, .{ .binary = .{ .op = .eq, .lhs = V.id(0), .rhs = V.id(1) } }) }, V.id(2));
+    }
+    const member_sig = try ir.internType(.{ .function = .{ .params = &.{ owner, owners }, .result = boolean } });
+    const member = try ir.addFunction("ref_member", member_sig, span);
+    try ir.setFunctionBody(member, &.{ V.ins(owner, .{ .parameter = 0 }), V.ins(owners, .{ .parameter = 1 }), V.ins(boolean, .{ .array_contains = .{ .value = V.id(0), .array = V.id(1) } }) }, V.id(2));
+    for ([_]Ir.TypeId{ owner, owners, view }, [_][]const u8{ "ref_values", "ref_min", "ref_max_view" }, 0..) |ty, name, i| {
+        const sig = try ir.internType(.{ .function = .{ .params = if (i == 0) &.{ owner, owner } else &.{ty}, .result = owner } });
+        const f = try ir.addFunction(name, sig, span);
+        try ir.setFunctionBody(f, &.{
+            V.ins(ty, .{ .parameter = 0 }),
+            V.ins(ty, .{ .parameter = if (i == 0) 1 else 0 }),
+            V.ins(owner, .{ .extremum = .{ .maximum = i == 2, .array = i != 0, .args = if (i == 0) &.{ V.id(0), V.id(1) } else &.{V.id(0)}, .comparator = hooks[1] } }),
+        }, V.id(2));
+    }
+    const library = try emit(allocator, &ir, null);
+    defer allocator.free(library);
+    var aliases = std.Io.Writer.Allocating.init(allocator);
+    defer aliases.deinit();
+    for ([_]Ir.TypeId{ owner, wrapper }, [_][]const u8{ "RefOwner", "RefUnion" }) |ty, name| {
+        try aliases.writer.writeAll("typedef ");
+        try writeType(&ir, &aliases.writer, ty);
+        try aliases.writer.print(" {s};\n", .{name});
+    }
+    return std.mem.concat(allocator, u8, &.{ library, aliases.written() });
+}
+
+test "readonly operator source free all comparator modes structural membership extrema view nested roots forced GC O0 O3 UBSan" {
+    for (0..4) |mode| {
+        const library = try emitReadonlyOperatorTest(test_gpa, mode);
+        defer test_gpa.free(library);
+        const harness =
+            \\#include <assert.h>
+            \\int main(void) {
+            \\ RefOwner a={0},b={0},selected={0}; nov_array values={0};
+            \\ void **roots[]={&a.f1.object,&b.f1.object,&selected.f1.object,&values.object};
+            \\ nov_gc_roots frame={0}; nov_gc_push(&nov_rt_heap,&frame,roots,4);
+            \\ nov_rt_heap.collect_every_allocation=1;
+            \\ const size_t array_offsets[]={offsetof(nov_array,object)},string_offsets[]={offsetof(nov_string,owner)},owner_offsets[]={offsetof(RefOwner,f1)+offsetof(nov_array,object)};
+            \\ const nov_gc_descriptor row={sizeof(nov_array),_Alignof(nov_array),1,array_offsets},text={sizeof(nov_string),_Alignof(nov_string),1,string_offsets},owner={sizeof(RefOwner),_Alignof(RefOwner),1,owner_offsets};
+            \\ a.f1=nov_array_new(1,1,&row);
+            \\ ((nov_array*)nov_array_data(a.f1))[0]=nov_array_new(1,1,&text);
+            \\ const nov_gc_descriptor data={5,1,0,NULL};nov_string *s=nov_array_data(((nov_array*)nov_array_data(a.f1))[0]);s[0].owner=nov_gc_alloc(&nov_rt_heap,&data);s[0].data=s[0].owner;s[0].len=5;memcpy(s[0].owner,"kept!",5);
+            \\ a.f0=1;b=a;b.f0=2;
+            \\ assert(nov_ref__equal(a,a) && !nov_ref__equal(a,b));
+            \\ values=nov_array_new(2,2,&owner);((RefOwner*)nov_array_data(values))[0]=b;((RefOwner*)nov_array_data(values))[1]=a;
+            \\ assert(nov_ref__arrays(values,values) && nov_ref__member(a,values));
+            \\ RefUnion u={.tag=1,.f1=a}; assert(nov_ref__union(u,u));
+            \\ selected=nov_ref__values(b,a);assert(selected.f0==1 && selected.f1.object==a.f1.object);
+            \\ selected=nov_ref__min(values);assert(selected.f0==1 && selected.f1.object==a.f1.object);
+            \\ selected=nov_ref__max__view(nov_array_view_of(values));assert(selected.f0==2 && selected.f1.object==a.f1.object);
+            \\ a.f1.object=NULL;b.f1.object=NULL;values.object=NULL;nov_gc_collect(&nov_rt_heap);
+            \\ nov_string kept=((nov_string*)nov_array_data(((nov_array*)nov_array_data(selected.f1))[0]))[0];assert(kept.len==5 && !memcmp(kept.data,"kept!",5));
+            \\ nov_gc_pop(&nov_rt_heap,&frame);nov_gc_collect(&nov_rt_heap);assert(!nov_rt_heap.frames && !nov_rt_heap.live_objects);nov_gc_shutdown(&nov_rt_heap);return 0;
+            \\}
+        ;
+        const program = try std.mem.concat(test_gpa, u8, &.{ library, harness });
+        defer test_gpa.free(program);
+        for ([_][]const u8{ "-O0", "-O3" }) |optimization|
+            try compileAndRunMode(program, "typedef int nonempty_translation_unit;", 0, "", "", optimization);
+    }
+}
+
+test "readonly operator lowered mixed direct unary compound structural membership extrema forced GC O0 O3" {
+    const library = try emitApprovedHelperSourceFree(test_gpa,
+        \\let S=struct{key:int,items:[][]str,
+        \\@[operator(.equal)]
+        \\let equal:(a:&S,b:&S)->bool={let garbage:[][]str=[["allocated"+"!"]]
+        \\@assert(garbage[0][0]=="allocated!")
+        \\a.key==b.key and a.items==b.items}
+        \\@[operator(.less_than)]
+        \\let less:(a:S,b:&S)->bool={let garbage:[][]str=[["less"+"!"]]
+        \\@assert(garbage[0][0]=="less!")
+        \\a.key<b.key}
+        \\@[operator(.add)]
+        \\let add:(a:&S,b:S)->S=S.[key=a.key+b.key,items=a.items]
+        \\@[operator(.neg)]
+        \\let negative:(a:&S)->S=S.[key=-a.key,items=a.items]
+        \\}
+        \\let P=struct{one:S,many:[]S,}
+        \\let make:(key:int)->S={@print(key)
+        \\S.[key,items=[["owner"+"!"]]]}
+        \\let main:()={let a=make(1)
+        \\let b=make(2)
+        \\@assert(a==a and a!=b and a<b and b>a and a<=b and b>=a)
+        \\@assert(make(3)<make(4) and make(6)>make(5))
+        \\@assert([a,[a][0]]==[a,a] and [[a]]==[[a]])
+        \\let pair=P.[one=a,many=[a]]
+        \\@assert(pair==P.[one=a,many=[a]] and a in [b,a])
+        \\@assert(@min([b,a]).key==1 and @max([a,b]).key==2)
+        \\@assert(@min(b,a,b).key==1 and @max(a,b,a).key==2)
+        \\let sum=a+b
+        \\let negative= -b
+        \\@assert(sum.key==3 and negative.key == -2)
+        \\let mut c=a
+        \\c+=b
+        \\@assert(c.key==3 and a.key==1 and c.items[0][0]=="owner!")
+        \\@println("readonly")}
+    );
+    defer test_gpa.free(library);
+    const program = try collectingTestProgram(library);
+    defer test_gpa.free(program);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(program, "typedef int nonempty_translation_unit;", 0, "123465readonly\n", "", mode);
 }
 
 test "extremum scalar only nominal values compile as strict C11 O0 O3" {
@@ -14092,9 +14270,11 @@ test "extremum empty arrays panic and comparator allocation failures propagate O
         \\let S=struct{key:int,items:[]int,
         \\@[operator(.less_than)]
         \\let less:(a:S,b:S)->bool={enableFailure()
+        \\let garbage:[][]str=[["allocated"+"!"]]
+        \\@assert(garbage[0][0]=="allocated!")
         \\a.key<b.key}
         \\}
-        \\let select:()->S=@min([S.[key=1,items=[1]],S.[key=2,items=[2]]])
+        \\let select:()->S=@min(S.[key=1,items=[1]],S.[key=2,items=[2]])
     );
     defer test_gpa.free(library);
     try runApprovedHelperHarness(library,

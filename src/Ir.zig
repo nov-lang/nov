@@ -448,6 +448,33 @@ pub fn deinit(self: *Ir) void {
     self.* = undefined;
 }
 
+/// Operators accept values or a single readonly capability to the exact value.
+/// Views and nested capabilities are never operator operands.
+pub fn operatorOperandType(self: *const Ir, id: TypeId) ?TypeId {
+    const ty = self.getType(id) orelse return null;
+    switch (ty) {
+        .array_view => return null,
+        .reference => |reference| {
+            if (reference.mutable) return null;
+            const child = self.getType(reference.child) orelse return null;
+            if (!isArrayElement(child)) return null;
+            return reference.child;
+        },
+        else => return id,
+    }
+}
+
+/// Parameter order and canonical underlying types remain significant.
+pub fn operatorParametersEqual(self: *const Ir, lhs: []const TypeId, rhs: []const TypeId) bool {
+    if (lhs.len != rhs.len) return false;
+    for (lhs, rhs) |a, b| {
+        const normalized_a = self.operatorOperandType(a) orelse return false;
+        const normalized_b = self.operatorOperandType(b) orelse return false;
+        if (normalized_a != normalized_b) return false;
+    }
+    return true;
+}
+
 /// Registration may precede comparator body publication. Replacement is atomic.
 pub fn setTypeEquality(self: *Ir, ty: TypeId, comparator: ?FunctionId) BuildError!void {
     const entry: TypeEquality = .{ .ty = ty, .comparator = comparator };
@@ -474,7 +501,7 @@ fn validateTypeEquality(self: *const Ir, entry: TypeEquality) VerifyError!void {
         const function = self.getFunction(id) orelse return error.InvalidFunctionId;
         const signature = self.getType(function.ty) orelse return error.InvalidTypeId;
         if (signature != .function or function.is_closure or function.is_test or function.noreturn) return error.InvalidTypeEquality;
-        if (signature.function.params.len != 2 or signature.function.params[0] != entry.ty or signature.function.params[1] != entry.ty or (self.getType(signature.function.result) orelse return error.InvalidTypeId) != .boolean) return error.InvalidTypeEquality;
+        if (!self.operatorParametersEqual(signature.function.params, &.{ entry.ty, entry.ty }) or (self.getType(signature.function.result) orelse return error.InvalidTypeId) != .boolean) return error.InvalidTypeEquality;
     }
 }
 
@@ -1805,7 +1832,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                     const comparator_type = self.getType(comparator.ty) orelse return error.InvalidTypeId;
                     if (comparator_type != .function or comparator.is_closure or comparator.is_test or comparator.noreturn) return error.InvalidOperation;
                     const sig = comparator_type.function;
-                    if (sig.params.len != 2 or sig.params[0] != instruction.ty or sig.params[1] != instruction.ty or (self.getType(sig.result) orelse return error.InvalidTypeId) != .boolean) return error.OperandTypeMismatch;
+                    if (!self.operatorParametersEqual(sig.params, &.{ instruction.ty, instruction.ty }) or (self.getType(sig.result) orelse return error.InvalidTypeId) != .boolean) return error.OperandTypeMismatch;
                 } else if (ty != .integer and ty != .float) return error.InvalidOperation;
             },
             .binary => |binary| {
@@ -3865,6 +3892,88 @@ fn testReadonlyFormatting(allocator: std.mem.Allocator) !void {
 
 test "readonly reference formatting exact owner signatures and nonescaping permissions under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyFormatting, .{});
+}
+
+fn testReadonlyOperators(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const owner = try ir.internType(.{ .record = .{ .identity = 7200, .fields = &.{} } });
+    const other = try ir.internType(.{ .record = .{ .identity = 7201, .fields = &.{} } });
+    const readonly = try ir.internType(.{ .reference = .{ .child = owner, .mutable = false } });
+    const writable = try ir.internType(.{ .reference = .{ .child = owner, .mutable = true } });
+    const wrong = try ir.internType(.{ .reference = .{ .child = other, .mutable = false } });
+    const view = try ir.internType(.{ .array_view = owner });
+    const array = try ir.internType(.{ .array = .{ .child = owner } });
+    try std.testing.expectEqual(owner, ir.operatorOperandType(owner).?);
+    try std.testing.expectEqual(owner, ir.operatorOperandType(readonly).?);
+    try std.testing.expectEqual(array, ir.operatorOperandType(array).?);
+    try std.testing.expect(ir.operatorOperandType(writable) == null);
+    try std.testing.expect(ir.operatorOperandType(view) == null);
+    try std.testing.expect(ir.operatorOperandType(@fromBackingInt(999)) == null);
+    try std.testing.expect(ir.operatorParametersEqual(&.{ readonly, other }, &.{ owner, wrong }));
+    try std.testing.expect(!ir.operatorParametersEqual(&.{ owner, other }, &.{ other, owner }));
+    try std.testing.expect(!ir.operatorParametersEqual(&.{readonly}, &.{ owner, owner }));
+    try std.testing.expect(!ir.operatorParametersEqual(&.{writable}, &.{writable}));
+    try std.testing.expect(!ir.operatorParametersEqual(&.{view}, &.{view}));
+    // Forged descriptors must not recursively normalize capabilities or views.
+    const saved_reference = ir.types.items[@backingInt(readonly)];
+    for ([_]TypeId{ readonly, view, unit, @fromBackingInt(999) }) |child| {
+        ir.types.items[@backingInt(readonly)].reference.child = child;
+        try std.testing.expect(ir.operatorOperandType(readonly) == null);
+    }
+    ir.types.items[@backingInt(readonly)] = saved_reference;
+    try std.testing.expectError(error.InvalidTypeId, ir.internType(.{ .function = .{ .params = &.{owner}, .result = readonly } }));
+
+    const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ readonly, readonly }, .result = boolean } });
+    const hook = try ir.addFunction("readonly_compare", signature, span);
+    try ir.setFunctionBody(hook, &.{
+        .{ .ty = unit, .span = span, .op = .{ .reference_parameter = .{ .index = 0, .ty = readonly } } },
+        .{ .ty = owner, .span = span, .op = .{ .borrow_read = @fromBackingInt(0) } },
+        .{ .ty = boolean, .span = span, .op = .{ .constant = yes } },
+    }, @fromBackingInt(2));
+    try ir.setTypeEquality(owner, hook);
+    const select_ty = try ir.internType(.{ .function = .{ .params = &.{ owner, owner }, .result = owner } });
+    const select = try ir.addFunction("readonly_extremum", select_ty, span);
+    const code = [_]Instruction{
+        .{ .ty = owner, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = owner, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = owner, .span = span, .op = .{ .extremum = .{ .maximum = false, .array = false, .args = &.{ @fromBackingInt(0), @fromBackingInt(1) }, .comparator = hook } } },
+    };
+    try ir.setFunctionBody(select, &code, @fromBackingInt(2));
+    try ir.verify();
+    // Signature-only checks must accept mixed value/readonly forms while rejecting
+    // mutable receivers, wrong children, arity, and non-value boolean returns.
+    for ([_][]const TypeId{ &.{ owner, readonly }, &.{ readonly, owner }, &.{ owner, owner }, &.{ writable, owner }, &.{ readonly, wrong }, &.{readonly} }, 0..) |params, i| {
+        const candidate = try ir.internType(.{ .function = .{ .params = params, .result = boolean } });
+        ir.functions.items[@backingInt(hook)].ty = candidate;
+        if (i < 3) {
+            try ir.setTypeEquality(owner, hook);
+            try ir.verifyBodyStructure(select, .{ .instructions = &code, .result = @fromBackingInt(2) });
+        } else {
+            try std.testing.expectError(error.InvalidTypeEquality, ir.setTypeEquality(owner, hook));
+            try std.testing.expectError(error.OperandTypeMismatch, ir.verifyBodyStructure(select, .{ .instructions = &code, .result = @fromBackingInt(2) }));
+        }
+    }
+    ir.functions.items[@backingInt(hook)].ty = signature;
+    ir.types.items[@backingInt(signature)].function.result = readonly;
+    try std.testing.expectError(error.InvalidTypeEquality, ir.setTypeEquality(owner, hook));
+    ir.types.items[@backingInt(signature)].function.result = boolean;
+    var forged = [_]Instruction{
+        .{ .ty = unit, .span = span, .op = .{ .reference_parameter = .{ .index = 0, .ty = readonly } } },
+        .{ .ty = owner, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+    };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(hook, .{ .instructions = &forged, .result = @fromBackingInt(1) }));
+    forged[1] = .{ .ty = unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(0), .ty = writable } } };
+    try std.testing.expectError(error.InvalidOperation, ir.verifyBodyStructure(hook, .{ .instructions = &forged, .result = @fromBackingInt(1) }));
+    try ir.verify();
+}
+
+test "readonly operators normalize exact signatures reject escapes and every OOM" {
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyOperators, .{});
 }
 
 fn testTypeEqualityOwnership(allocator: std.mem.Allocator) !void {

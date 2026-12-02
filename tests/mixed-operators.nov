@@ -93,9 +93,9 @@ let Box: (T: type) -> type = struct {
     value: T,
 
     @[operator(.add)]
-    let add: (box: @This(), value: T) -> T = box.value + value
+    let add: (box: &@This(), value: T) -> T = box.value + value
     @[operator(.add)]
-    let addLeft: (value: T, box: @This()) -> T = value + box.value
+    let addLeft: (value: T, box: &@This()) -> T = value + box.value
 }
 
 @[test]

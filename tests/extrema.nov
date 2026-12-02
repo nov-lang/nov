@@ -6,7 +6,7 @@ let Entry = struct {
     values: []mut int,
 
     @[operator(.less_than)]
-    let lessThan: (left: Entry, right: Entry) -> bool = left.key < right.key
+    let lessThan: (left: &Entry, right: &Entry) -> bool = left.key < right.key
 }
 
 let main: () = {

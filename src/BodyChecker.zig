@@ -1278,6 +1278,10 @@ const Context = struct {
     }
 
     fn findOperator(self: *Context, node: Ast.Node.Index, params: []const Ir.TypeId, op: Module.Operator) Error!?PrintableHook {
+        // Only hook parameters normalize references; source operands stay values.
+        for (params) |param| {
+            if ((self.ir.operatorOperandType(param) orelse return null) != param) return null;
+        }
         var selected: ?PrintableHook = null;
         for (params, 0..) |ty, operand_index| {
             if (std.mem.indexOfScalar(Ir.TypeId, params[0..operand_index], ty) != null) continue;
@@ -1314,8 +1318,8 @@ const Context = struct {
                 const valid_signature = signature == .function and signature.function.params.len == op.arity().? and blk: {
                     var has_owner = false;
                     for (signature.function.params) |param| {
-                        if (self.ir.getType(param).? == .reference) break :blk false;
-                        has_owner = has_owner or param == ty;
+                        const operand = self.ir.operatorOperandType(param) orelse break :blk false;
+                        has_owner = has_owner or operand == ty;
                     }
                     break :blk has_owner and self.ir.getType(signature.function.result).? != .reference and
                         (!op.returnsBool() or self.ir.getType(signature.function.result).? == .boolean);
@@ -1324,7 +1328,7 @@ const Context = struct {
                     _ = try self.fail(.invalid_operator_signature, node, declaration.name_span);
                     return null;
                 }
-                if (!std.mem.eql(Ir.TypeId, signature.function.params, params)) continue;
+                if (!self.ir.operatorParametersEqual(signature.function.params, params)) continue;
                 const method = self.qualify(owner, @fromBackingInt(@intCast(index)));
                 if (selected != null and selected.?.method == method) continue;
                 if (selected) |previous| {
@@ -1425,8 +1429,10 @@ const Context = struct {
                     const function = owner.source.ast.declFunction(declaration.node) orelse continue;
                     const signature_id = (try TypeResolver.resolveInScopeReadOnly(owner, self.ir, function.proto_node, declaration.container, concrete, declaration.function_bindings)) orelse continue;
                     const signature = self.ir.getType(signature_id).?;
-                    if (signature != .function or signature.function.params.len != 2 or signature.function.params[index] != lhs.ty) continue;
-                    const param = signature.function.params[1 - index];
+                    if (signature != .function or signature.function.params.len != 2) continue;
+                    const known_param = self.ir.operatorOperandType(signature.function.params[index]) orelse continue;
+                    if (known_param != lhs.ty) continue;
+                    const param = self.ir.operatorOperandType(signature.function.params[1 - index]) orelse continue;
                     if (candidate) |previous| {
                         if (previous != param) multiple = true;
                     } else candidate = param;
@@ -1457,7 +1463,19 @@ const Context = struct {
         const reverse = tag == .greater_than or tag == .less_or_equal;
         args[0] = if (reverse) rhs.? else lhs;
         if (rhs) |right| args[1] = if (reverse) lhs else right;
-        const result = self.ir.getType(hook.signature).?.function.result;
+        const signature = self.ir.getType(hook.signature).?.function;
+        for (signature.params, args) |param, *arg| {
+            const ty = self.ir.getType(param).?;
+            if (ty != .reference) continue;
+            // Borrow the already evaluated snapshot, never the operand's place.
+            // All operands have executed before any temporary loan is created.
+            const unit = try self.ir.internType(.void);
+            const slot = try emitter.append(ty.reference.child, self.irSpan(node), .{ .local_slot = arg.* });
+            const reservation = try emitter.append(unit, self.irSpan(node), .{ .borrow_reserve = slot });
+            const borrow = try emitter.append(unit, self.irSpan(node), .{ .borrow_start = .{ .reservation = reservation, .index = null, .mutable = false } });
+            arg.* = try emitter.append(unit, self.irSpan(node), .{ .reference_argument = .{ .borrow = borrow, .ty = param } });
+        }
+        const result = signature.result;
         var value = try emitter.append(result, self.irSpan(node), .{ .call = .{ .callee = callee, .args = args } });
         if (tag == .less_or_equal or tag == .greater_or_equal or tag == .bang_equal)
             value = try emitter.append(result, self.irSpan(node), .{ .unary = .{ .op = .bool_not, .operand = value } });
@@ -12772,13 +12790,16 @@ test "nominal operators imported concrete owners enforce hook visibility" {
     }
 }
 
-test "nominal operators reject inexact hooks references and unsupported operators" {
+test "nominal operators reject inexact hooks mutable references and unsupported operators" {
     for ([_]struct { source: []const u8, tag: Module.Diagnostic.Tag }{
         .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:N,b:N)->bool=true\n}\nlet f:(a:N,b:N)->N=a+b", .tag = .expression_type_mismatch },
         .{ .source = "let N=struct{@[operator(.less_than)]\nlet hook:(a:N,b:N)->N=a\n}\nlet f:(a:N,b:N)->bool=a<=b", .tag = .invalid_operator_signature },
         .{ .source = "let N=struct{@[operator(.neg)]\nlet hook:(a:N,b:N)->N=a\n}\nlet f:(a:N)->N= -a", .tag = .invalid_operator_signature },
-        .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:&N,b:&N)->N=N.[]\n}\nlet f:(a:N,b:N)->N=a+b", .tag = .invalid_operator_signature },
+        .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:&mut N,b:&N)->N=N.[]\n}\nlet f:(a:N,b:N)->N=a+b", .tag = .invalid_operator_signature },
         .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:N,b:N)->N=a\n}\nlet f:()={let n=N.[]\nlet r=&n\n@print(r+r)}", .tag = .operator_not_supported },
+        .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:&N,b:&int)->N=a.*\n}\nlet f:(a:N,b:&int)->N=a+b", .tag = .operator_not_supported },
+        .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:&int,b:&N)->N=b.*\n}\nlet f:(a:&int,b:N)->N=a+b", .tag = .operator_not_supported },
+        .{ .source = "let N=struct{@[operator(.add)]\nlet hook:(a:&N,b:&N)->N=a.*\n}\nlet f:(a:N,b:&N)->N=a+b", .tag = .operator_not_supported },
         .{ .source = "let N=struct{}\nlet f:(a:N,b:N)->N=a+b", .tag = .operator_not_supported },
         .{ .source = "let N=struct{}\nlet f:(a:N)->N=~a", .tag = .operator_not_supported },
     }) |case| {
@@ -12793,49 +12814,128 @@ test "nominal operators reject inexact hooks references and unsupported operator
 
 test "nominal operators order calls preserve evaluation order before reversing snapshots" {
     for ([_][]const u8{ "<", ">", "<=", ">=" }) |op| {
-        const source = try std.fmt.allocPrint(std.testing.allocator, "let N=struct{{value:[]int,@[operator(.less_than)]\nlet before:(a:N,b:N)->bool=true\n}}\nlet left:()->N=N.[value=[1]]\nlet right:()->N=N.[value=[2]]\nlet f:()->bool=left() {s} right()", .{op});
-        defer std.testing.allocator.free(source);
-        var module = try Module.init(std.testing.allocator, "nominal-order.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
-        defer sema.deinit();
-        try std.testing.expect(!module.hasErrors());
-        try std.testing.expect(sema.lowering_complete);
-        try sema.ir.verify();
-        var found = false;
-        for (sema.ir.functions.items) |function| {
-            if (!std.mem.eql(u8, function.name, "f")) continue;
-            found = true;
-            const body = function.body.?;
-            var calls: [3]Ir.ValueId = undefined;
-            var count: usize = 0;
-            for (body.instructions, 0..) |instruction, index| {
-                if (instruction.op != .call) continue;
-                try std.testing.expect(count < calls.len);
-                calls[count] = @fromBackingInt(@intCast(index));
-                const call = instruction.op.call;
-                const callee = body.instructions[@backingInt(call.callee)].op.function_ref;
-                const target = sema.ir.getFunction(callee).?;
-                if (count < 2) {
-                    try std.testing.expectEqualStrings(if (count == 0) "left" else "right", target.name);
-                } else {
-                    const reversed = std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, "<=");
-                    try std.testing.expectEqual(reversed, @backingInt(call.args[0]) > @backingInt(call.args[1]));
-                    try std.testing.expect(@backingInt(call.args[0]) >= @backingInt(calls[0]));
-                    try std.testing.expect(@backingInt(call.args[1]) >= @backingInt(calls[0]));
+        for ([_][]const u8{ "a:N,b:N", "a:&N,b:&N", "a:N,b:&N", "a:&N,b:N" }) |params| {
+            const source = try std.fmt.allocPrint(std.testing.allocator, "let N=struct{{value:[]int,@[operator(.less_than)]\nlet before:({s})->bool=true\n}}\nlet left:()->N=N.[value=[1]]\nlet right:()->N=N.[value=[2]]\nlet f:()->bool=left() {s} right()", .{ params, op });
+            defer std.testing.allocator.free(source);
+            var module = try Module.init(std.testing.allocator, "nominal-order.nov", source);
+            defer module.deinit();
+            var sema = try Lowering.lower(&module);
+            defer sema.deinit();
+            try std.testing.expect(!module.hasErrors());
+            try std.testing.expect(sema.lowering_complete);
+            try sema.ir.verify();
+            var found = false;
+            for (sema.ir.functions.items) |function| {
+                if (!std.mem.eql(u8, function.name, "f")) continue;
+                found = true;
+                const body = function.body.?;
+                var calls: [3]Ir.ValueId = undefined;
+                var count: usize = 0;
+                for (body.instructions, 0..) |instruction, index| {
+                    if (instruction.op != .call) continue;
+                    try std.testing.expect(count < calls.len);
+                    calls[count] = @fromBackingInt(@intCast(index));
+                    const call = instruction.op.call;
+                    const callee = body.instructions[@backingInt(call.callee)].op.function_ref;
+                    const target = sema.ir.getFunction(callee).?;
+                    if (count < 2) {
+                        try std.testing.expectEqualStrings(if (count == 0) "left" else "right", target.name);
+                    } else {
+                        const reversed = std.mem.eql(u8, op, ">") or std.mem.eql(u8, op, "<=");
+                        var snapshots: [2]Ir.ValueId = undefined;
+                        for (call.args, 0..) |arg, i| {
+                            snapshots[i] = arg;
+                            const argument = body.instructions[@backingInt(arg)];
+                            if (argument.op == .reference_argument) {
+                                const borrow = body.instructions[@backingInt(argument.op.reference_argument.borrow)].op.borrow_start;
+                                try std.testing.expect(!borrow.mutable);
+                                const reservation = body.instructions[@backingInt(borrow.reservation)].op.borrow_reserve;
+                                try std.testing.expect(@backingInt(reservation) > @backingInt(calls[1]));
+                                snapshots[i] = body.instructions[@backingInt(reservation)].op.local_slot;
+                            }
+                        }
+                        try std.testing.expectEqual(reversed, @backingInt(snapshots[0]) > @backingInt(snapshots[1]));
+                        try std.testing.expect(@backingInt(snapshots[0]) >= @backingInt(calls[0]));
+                        try std.testing.expect(@backingInt(snapshots[1]) >= @backingInt(calls[0]));
+                    }
+                    count += 1;
                 }
-                count += 1;
+                try std.testing.expectEqual(@as(usize, 3), count);
+                const result = body.instructions[@backingInt(body.result)].op;
+                try std.testing.expectEqual(op.len == 2, result == .unary and result.unary.op == .bool_not);
             }
-            try std.testing.expectEqual(@as(usize, 3), count);
-            const result = body.instructions[@backingInt(body.result)].op;
-            try std.testing.expectEqual(op.len == 2, result == .unary and result.unary.op == .bool_not);
+            try std.testing.expect(found);
         }
-        try std.testing.expect(found);
     }
 }
 
 test "nominal operators lower direct demanded calls and compound storage paths" {
     try testNominalOperators(std.testing.allocator);
+}
+
+fn testReadonlyOperators(allocator: std.mem.Allocator) !void {
+    var module = try Module.init(allocator, "readonly-operators.nov",
+        \\let N=struct{value:int,
+        \\@[operator(.add)]
+        \\let add:(a:&N,b:&u8)->N=N.[value=a.*.value+if b.*==0 {0} else {1}]
+        \\@[operator(.sub)]
+        \\let sub:(a:N,b:&N)->N=a
+        \\@[operator(.mul)]
+        \\let mul:(a:&u8,b:N)->int=b.value+if a.*==0 {0} else {1}
+        \\@[operator(.equal)]
+        \\let equal:(a:&N,b:&N)->bool=a.*.value==b.*.value
+        \\@[operator(.neg)]
+        \\let neg:(a:&N)->int= -a.*.value
+        \\}
+        \\let Holder=struct{n:N,}
+        \\let Box:(T:type)->type=struct{value:T,@[operator(.add)]
+        \\let add:(a:&@This(),b:&T)->T=a.*.value+b.*
+        \\}
+        \\let f:(a:N,b:u8)={
+        \\let sum:N=a+b
+        \\let literal:N=a+2
+        \\let mixed:N=a-a
+        \\let reverse:int=2*a
+        \\let negative:int= -a
+        \\let equal:bool=a==a
+        \\let queried:@TypeOf(a+2)=sum
+        \\let generic:int=Box(int).[value=1]+2
+        \\let mut n=a
+        \\n+=2
+        \\let mut h=Holder.[n=a]
+        \\h.n+=2
+        \\let mut xs=[a]
+        \\xs[0]+=2
+        \\let r=&n
+        \\r.*+=2
+        \\}
+    );
+    defer module.deinit();
+    try std.testing.expect(!module.hasErrors());
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    if (module.hasErrors()) std.debug.print("readonly operator diagnostics: {any}\n", .{module.diagnostics.items});
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+    const f = module.lookup("f").?;
+    const params = sema.ir.getType(sema.entries[@backingInt(f)].type_id.?).?.function.params;
+    const node = module.source.ast.declFunction(module.getDeclaration(f).?.node).?.body;
+    const declarations = module.declarations.items.len;
+    const types = sema.ir.types.items.len;
+    const functions = sema.ir.functions.items.len;
+    var query = try QueryValidation.init(&sema.ir);
+    defer query.deinit();
+    try std.testing.expectEqual(params[0], (try query.operatorOperands(&module, node, params, .add)).?);
+    try std.testing.expectEqual(try defaultIntegerType(&query.ir), (try query.operatorOperands(&module, node, params[0..1], .neg)).?);
+    try std.testing.expectEqual(declarations, module.declarations.items.len);
+    try std.testing.expectEqual(types, sema.ir.types.items.len);
+    try std.testing.expectEqual(functions, sema.ir.functions.items.len);
+}
+
+test "readonly operators lower snapshot loans mixed literals compounds and queries under OOM" {
+    try testReadonlyOperators(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyOperators, .{});
 }
 
 fn testMixedOperators(allocator: std.mem.Allocator) !void {
@@ -13222,7 +13322,13 @@ fn testReadonlyEqualityDeclaration(allocator: std.mem.Allocator, signature: []co
 
 test "readonly equality validates declarations before exact matching under OOM" {
     for ([_]struct { signature: []const u8, valid: bool = false }{
-        .{ .signature = "(a:&N,b:&N)->bool" },
+        .{ .signature = "(a:&N,b:&N)->bool", .valid = true },
+        .{ .signature = "(a:&N,b:N)->bool", .valid = true },
+        .{ .signature = "(a:N,b:&N)->bool", .valid = true },
+        .{ .signature = "(a:&N,b:&int)->bool", .valid = true },
+        .{ .signature = "(a:&int,b:N)->bool", .valid = true },
+        .{ .signature = "(a:&mut N,b:&N)->bool" },
+
         .{ .signature = "(a:N)->bool" },
         .{ .signature = "(a:N,b:int)->int" },
         .{ .signature = "(a:int,b:int)->bool" },

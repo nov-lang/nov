@@ -266,8 +266,8 @@ fn validateOperatorSignatures(self: *Sema, module: *Module) Error!void {
         const valid_signature = signature == .function and signature.function.params.len == arity and blk: {
             var has_owner = false;
             for (signature.function.params) |param| {
-                if (self.ir.getType(param).? == .reference or self.ir.getType(param).? == .array_view) break :blk false;
-                has_owner = has_owner or param == receiver;
+                const operand = self.ir.operatorOperandType(param) orelse break :blk false;
+                has_owner = has_owner or operand == receiver;
             }
             break :blk has_owner and self.ir.getType(signature.function.result).? != .reference and
                 (!operator.returnsBool() or self.ir.getType(signature.function.result).? == .boolean);
@@ -294,7 +294,7 @@ fn validateOperatorSignatures(self: *Sema, module: *Module) Error!void {
             const prior_index = self.entryIndex(module, @fromBackingInt(@intCast(prior)));
             if (self.entries[prior_index].status == .failed) continue;
             const prior_ty = self.entries[prior_index].type_id orelse continue;
-            if (!std.mem.eql(Ir.TypeId, params, self.ir.getType(prior_ty).?.function.params)) continue;
+            if (!self.ir.operatorParametersEqual(params, self.ir.getType(prior_ty).?.function.params)) continue;
             try module.diagnostics.append(module.allocator, .{ .tag = .duplicate_operator, .span = declaration.name_span, .related = previous.name_span });
             self.entries[index].status = .failed;
             break;
@@ -368,12 +368,17 @@ test "unused operator signatures require an exact owner operand and ordinary res
                 .{ .params = "", .result = result },
                 .{ .params = if (unary) "a:S,b:S" else "a:S", .result = result },
                 .{ .params = "a:S,b:S,c:S", .result = result },
-                .{ .params = if (unary) "a:&S" else "a:&S,b:&S", .result = result },
+                .{ .params = if (unary) "a:&S" else "a:&S,b:&S", .result = result, .valid = true },
+                .{ .params = if (unary) "a:&Alias" else "a:S,b:&Alias", .result = result, .valid = true },
+                .{ .params = if (unary) "a:&S" else "a:&S,b:S", .result = result, .valid = true },
+                .{ .params = if (unary) "a:&mut S" else "a:S,b:&mut S", .result = result },
+                .{ .params = if (unary) "a:&Other" else "a:&Other,b:&Other", .result = result },
+                .{ .params = params, .result = "&S" },
                 .{ .params = if (unary) "a:Other" else "a:Other,b:S", .result = result, .valid = !unary },
                 .{ .params = if (unary) "a:Other" else "a:S,b:Other", .result = result, .valid = !unary },
                 .{ .params = if (unary) "a:S" else "a:float,b:S", .result = result, .valid = true },
                 .{ .params = if (unary) "a:Other" else "a:Other,b:Other", .result = result },
-                .{ .params = if (unary) "a:&S" else "a:S,b:&Other", .result = result },
+                .{ .params = if (unary) "a:&S" else "a:S,b:&Other", .result = result, .valid = true },
                 .{ .params = params, .result = "int", .valid = !operator.returnsBool() },
                 .{ .params = params, .result = "Other", .valid = !operator.returnsBool() },
                 .{ .params = params, .result = "void", .valid = !operator.returnsBool() },
@@ -387,6 +392,22 @@ test "unused operator signatures require an exact owner operand and ordinary res
                 try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testUnusedOperatorSignature, .{ source, case.valid });
             }
         }
+    }
+}
+
+test "readonly operator overload identity erases one top reference without demanding bodies under OOM" {
+    for ([_]struct { source: []const u8, duplicate: bool }{
+        .{ .source = "let S=struct{\n@[operator(.add)]\nlet first:(a:S,b:int)->S=unresolved_body\n@[operator(.add)]\nlet second:(a:&S,b:&int)->bool=unresolved_body\n}", .duplicate = true },
+        .{ .source = "let Alias=S\nlet Number=int\nlet S=struct{\n@[operator(.add)]\nlet first:(a:&Alias,b:Number)->S=unresolved_body\n@[operator(.add)]\nlet second:(a:S,b:&int)->void=unresolved_body\n}", .duplicate = true },
+        .{ .source = "let S=enum{one,\n@[operator(.neg)]\nlet first:(a:&S)->int=unresolved_body\n@[operator(.neg)]\nlet second:(a:@This())->bool=unresolved_body\n}", .duplicate = true },
+        .{ .source = "let Box:(T:type)->type=struct{value:T,\n@[operator(.add)]\nlet first:(a:&@This(),b:T)->T=unresolved_body\n@[operator(.add)]\nlet second:(a:@This(),b:&int)->bool=unresolved_body\n}\nlet f:(b:Box(int))={}", .duplicate = true },
+        .{ .source = "let Box:(T:type)->type=struct{value:T,}\nlet Alias=Box(int)\nlet S=struct{\n@[operator(.add)]\nlet first:(a:&S,b:Box(int))->int=unresolved_body\n@[operator(.add)]\nlet second:(a:S,b:&Alias)->bool=unresolved_body\n}", .duplicate = true },
+        .{ .source = "let Box:(T:type)->type=struct{value:T,}\nlet S=struct{\n@[operator(.add)]\nlet first:(a:&S,b:&Box(int))->int=unresolved_body\n@[operator(.add)]\nlet second:(a:S,b:Box(bool))->bool=unresolved_body\n}", .duplicate = false },
+        .{ .source = "let S=struct{\n@[operator(.add)]\nlet first:(a:&S,b:int)->S=unresolved_body\n@[operator(.add)]\nlet second:(a:&int,b:S)->void=unresolved_body\n}", .duplicate = false },
+        .{ .source = "let S=struct{\n@[operator(.add)]\nlet first:(a:&S,b:&int)->S=unresolved_body\n@[operator(.sub)]\nlet second:(a:S,b:int)->void=unresolved_body\n}", .duplicate = false },
+    }) |case| {
+        try testOperatorOverloadSignatures(std.testing.allocator, case.source, case.duplicate);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOperatorOverloadSignatures, .{ case.source, case.duplicate });
     }
 }
 

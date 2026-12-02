@@ -266,8 +266,9 @@ traversal before noncomparable contents.
 method with a body and exact `(A, B) -> bool` signature. At least one parameter
 must be the exact nominal owner type, including concrete generic arguments;
 generic containers may use `@This()` methods. Within each owner, one hook per
-operator and ordered parameter signature is allowed; return types cannot
-distinguish duplicates. Methods need distinct names because ordinary function
+operator and ordered underlying operand signature is allowed; stripping one
+readonly `&` makes value/reference spellings duplicates, and return types cannot
+distinguish them either. Methods need distinct names because ordinary function
 names are not overloaded. Duplicate/malformed attributes and
 test/noreturn/extern/export combinations reject.
 Qualified arguments must resolve to the canonical builtin enum, not another enum
@@ -287,9 +288,13 @@ Mixed operand/result operator hooks are delivered for:
 These hooks follow the same ordinary immutable non-generic method-with-body,
 canonical-tag and public-visibility rules. At least one parameter is the exact
 owning nominal struct/union/enum; the other binary parameter may differ. `R` may
-be any ordinary non-reference return type, including `void`. Reference operands
-and returns are unsupported in this batch; lifetime support is deferred.
-Invalid concrete signatures reject even when unused.
+be any ordinary non-reference return type, including `void`. Each parameter may
+independently be a value or exact readonly reference. Operator syntax borrows
+already-evaluated snapshots only for the call, including temporaries; source
+references still require explicit `.*`. Mutable-reference parameters and reference
+returns remain unsupported. Nested equality, membership and extrema support these
+readonly/mixed comparators with existing alias/effect checks. Invalid concrete
+signatures reject even when unused.
 
 Both nominal operand owners are searched for exact ordered parameter matches.
 A unique hook is selected; multiple matches diagnose ambiguity with no owner
@@ -314,7 +319,7 @@ Direct mixed equality and exact-element-type membership follow the rules above.
 
 `shl`, `shr`, `try`, `deref`, `deref_mut`, `index` and `index_mut` remain reserved
 and unsupported as overloads; no shifts are implemented.
-`tests/operators.nov` has seven tests covering a scalar `Number`, generic
+`tests/operators.nov` has nine tests covering a scalar `Number`, generic
 containers, compound targets, evaluation/snapshots, and enum/union hooks.
 `test-cli-operators` checks all three C modes, relocated stdlib imports and
 semantic/emit-C rejection cases. See `tests/mixed-operators.nov` for mixed

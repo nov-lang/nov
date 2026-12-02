@@ -358,10 +358,10 @@ fn taintParameters(self: *ArrayFlow) void {
         self.mark(target.parameters + p);
     };
 }
-// Formatting has no explicit call instruction, but its readonly-reference
-// formal still receives the actual owner's array aliases. Nested structural
+// Implicit hooks have no call instruction, but their value/readonly-reference
+// formals still receive the actual owner's array aliases. Nested structural
 // receivers lack field-sensitive origins and must not gain disjointness proof.
-fn forwardFormatting(self: *ArrayFlow, f: Function, body: Ir.Body, value: Ir.ValueId) void {
+fn forwardHooks(self: *ArrayFlow, f: Function, body: Ir.Body, value: Ir.ValueId, formatting: bool) void {
     const root = body.instructions[@backingInt(value)].ty;
     @memset(self.hook_reachable, false);
     self.hook_reachable[@backingInt(root)] = true;
@@ -371,14 +371,18 @@ fn forwardFormatting(self: *ArrayFlow, f: Function, body: Ir.Body, value: Ir.Val
         for (self.ir.types.items, self.hook_reachable, 0..) |ty, reachable, i| {
             if (!reachable) continue;
             const type_id: Ir.TypeId = @fromBackingInt(@intCast(i));
-            if (self.ir.getTypeFormatting(type_id)) |entry| if (entry.formatter) |hook| {
-                const target = self.functions[@backingInt(hook)];
+            const hook: ?Ir.FunctionId = if (formatting)
+                (if (self.ir.getTypeFormatting(type_id)) |entry| entry.formatter else null)
+            else
+                (if (self.ir.getTypeEquality(type_id)) |entry| entry.comparator else null);
+            if (hook) |function| {
+                const target = self.functions[@backingInt(function)];
                 for (0..target.params) |p| {
                     self.forwardArrays(target.parameters + p, f, body, value);
                     if (type_id != root and self.hasArrays(type_id)) self.mark(target.parameters + p);
                 }
                 continue;
-            };
+            }
             switch (ty) {
                 .array => |a| {
                     const child = @backingInt(a.child);
@@ -423,8 +427,34 @@ fn visit(self: *ArrayFlow, callable: *const CallableFlow, index: usize, f: Funct
                     if (instruction.op == .capture_cell) self.merge(f.captures + c, dst);
                 } else self.mark(dst);
             },
-            .to_string => |value| self.forwardFormatting(f, body, value),
-            .print => |print| for (print.args) |arg| self.forwardFormatting(f, body, arg),
+            .to_string => |value| self.forwardHooks(f, body, value, true),
+            .print => |print| for (print.args) |arg| self.forwardHooks(f, body, arg, true),
+            .binary => |binary| {
+                if (!binary.enum_tag and (binary.op == .eq or binary.op == .ne)) {
+                    self.forwardHooks(f, body, binary.lhs, false);
+                    self.forwardHooks(f, body, binary.rhs, false);
+                }
+            },
+            .array_contains => |contains| {
+                self.forwardHooks(f, body, contains.value, false);
+                self.forwardHooks(f, body, contains.array, false);
+            },
+            .extremum => |extremum| {
+                for (extremum.args) |arg| {
+                    if (extremum.array) {
+                        self.projectClone(dst, f, body, arg, instruction.ty);
+                    } else self.forwardArrays(dst, f, body, arg);
+                }
+                if (extremum.comparator) |hook| {
+                    const target = self.functions[@backingInt(hook)];
+                    for (0..target.params) |p| for (extremum.args) |arg| {
+                        self.forwardArrays(target.parameters + p, f, body, arg);
+                        // Array candidates are projected elements, not the outer
+                        // object's identity. Their nested arrays may alias freely.
+                        if (extremum.array and self.hasArrays(instruction.ty)) self.mark(target.parameters + p);
+                    };
+                }
+            },
             .borrow_read => |borrow| if (self.hasArrays(instruction.ty)) {
                 // Capability instructions are unit-typed, but their flow nodes
                 // carry the actual owner. Preserve those origins without using

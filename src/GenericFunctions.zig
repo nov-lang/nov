@@ -1976,6 +1976,7 @@ fn testStructuralEqualityQuery(allocator: std.mem.Allocator, source: [:0]const u
 
 test "structural equality solver readonly aggregate inference and hooks under OOM" {
     for ([_][:0]const u8{
+        "let S=struct{x:int,\n@[operator(.equal)]\nlet eq:(a:&S,b:&S)->bool=true\n}\nlet query=[] == @as([]S,[])",
         "let query=[[1.0]] == [[1.0]]",
         "let query=[] != [[1]]",
         "let query=[] == @as([][]int,[])",
@@ -2013,7 +2014,7 @@ test "structural equality solver rejects invalid nested equality and ordering un
         "let query=[] == @as([][]()->int,[])",
         "let S=struct{callback:()->int,}\nlet query=[] == @as([]S,[])",
         "let U=union{none,some:()->int,}\nlet query=.none == @as(U,.none)",
-        "let S=struct{x:int,\n@[operator(.equal)]\nlet eq:(a:&S,b:&S)->bool=true\n}\nlet query=[] == @as([]S,[])",
+        "let S=struct{x:int,\n@[operator(.equal)]\nlet eq:(a:&mut S,b:&S)->bool=true\n}\nlet query=[] == @as([]S,[])",
         "let Other=enum{equal,}\nlet S=struct{x:int,\n@[operator(Other.equal)]\nlet eq:(a:S,b:S)->bool=true\n}\nlet query=[] == @as([]S,[])",
         "let f:()->int=1\nlet query=[f] == [f]",
         "let f:()->int=1\nlet query=f in [f]",
@@ -2301,17 +2302,76 @@ test "nominal operator solver readonly hooks and compound assignments under OOM"
         .{ .hook = "div", .expression = "x/=x", .result = .unit },
         .{ .hook = "rem", .expression = "x%=x", .result = .unit },
     }) |case| {
-        const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "let Box:(T:type)->type=struct{{value:T,\n@[operator(.{s})]\nlet hook:(a:@This(){s})->{s}=unresolved_body\n}}\nlet query={{let mut x=Box(int).[value=1]\n{s}}}", .{ case.hook, if (std.mem.eql(u8, case.hook, "neg")) "" else ",b:@This()", if (case.result == .boolean) "bool" else "@This()", case.expression }, 0);
+        const source = try std.fmt.allocPrintSentinel(std.testing.allocator, "let Box:(T:type)->type=struct{{value:T,\n@[operator(.{s})]\nlet hook:(a:&@This(){s})->{s}=unresolved_body\n}}\nlet query={{let mut x=Box(int).[value=1]\n{s}}}", .{ case.hook, if (std.mem.eql(u8, case.hook, "neg")) "" else ",b:&@This()", if (case.result == .boolean) "bool" else "@This()", case.expression }, 0);
         defer std.testing.allocator.free(source);
         try testNominalOperatorQuery(std.testing.allocator, source, case.result);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNominalOperatorQuery, .{ source, case.result });
     }
 }
 
+test "readonly ref operator solver normalized signatures and contextual operands" {
+    for ([_]struct { source: [:0]const u8, result: OperatorQueryResult }{
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&S,b:&u8)->str=unresolved\n}\nlet query=S.[x=1]+2", .result = .string },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&u8,b:&S)->str=unresolved\n}\nlet query=2+S.[x=1]", .result = .string },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:S,b:&bool)->int=unresolved\n}\nlet query=S.[x=1]+true", .result = .integer },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&S,b:int)->S=unresolved\n}\nlet query={let mut s=S.[x=1]\ns+=2}", .result = .unit },
+        .{ .source = "let E=enum{one,two,@[operator(.add)]\nlet hook:(a:&E,b:&E)->E=unresolved\n}\nlet query=.one+E.two", .result = .nominal },
+        .{ .source = "let E=enum{one,two,@[operator(.less_than)]\nlet hook:(a:&u8,b:&E)->bool=unresolved\n}\nlet query=E.one<=2", .result = .boolean },
+        .{ .source = "let S=struct{x:int,@[operator(.equal)]\nlet hook:(a:&S,b:&u8)->bool=unresolved\n}\nlet query=S.[x=1]!=2", .result = .boolean },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&S,b:&u8)->str=unresolved\n}\nlet combine:(a:`T,b:`U)->`R=a+b\nlet query=combine(S.[x=1],@as(u8,2))", .result = .string },
+        .{ .source = "let Box:(T:type)->type=struct{x:T,@[operator(.add)]\nlet hook:(a:&@This(),b:&@This())->@This()=unresolved\n}\nlet query=Box(int).[x=1]+Box(bool).[x=true]", .result = .invalid },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&mut S,b:S)->S=unresolved\n}\nlet query=S.[x=1]+S.[x=2]", .result = .invalid },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:S,b:&mut int)->S=unresolved\n}\nlet query=S.[x=1]+2", .result = .invalid },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet hook:(a:&S,b:S)->&S=unresolved\n}\nlet query=S.[x=1]+S.[x=2]", .result = .invalid },
+        .{ .source = "let S=struct{x:int,@[operator(.add)]\nlet value:(a:S,b:int)->str=unresolved\n@[operator(.add)]\nlet ref:(a:&S,b:&int)->str=unresolved\n}\nlet query=S.[x=1]+2", .result = .invalid },
+    }) |case| try testNominalOperatorQuery(std.testing.allocator, case.source, case.result);
+}
+
+test "readonly ref operator frontend TypeOf snapshots stay effect free under OOM" {
+    const source =
+        "let Box:(T:type)->type=struct{x:T,@[operator(.add)]\nlet hook:(a:&@This(),b:&u8)->str=unresolved_body\n}\n" ++
+        "let touch:()->Box(int)=@panic(\"TypeOf must not demand this body\")\n" ++
+        "let query=@as(@TypeOf(touch()+2),\"ok\")\n" ++
+        "let main:()->str=@as(@TypeOf(touch()+2),\"ok\")";
+    try testNominalOperatorQuery(std.testing.allocator, source, .string);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNominalOperatorQuery, .{ source, OperatorQueryResult.string });
+    try testOperatorReviewLowering(std.testing.allocator, source);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOperatorReviewLowering, .{source});
+}
+
+test "readonly ref operator frontend rejects normalized duplicates and reference source operands under OOM" {
+    for ([_][:0]const u8{
+        "let S=struct{@[operator(.add)]\nlet first:(a:S,b:int)->str=unresolved\n@[operator(.add)]\nlet second:(a:&S,b:&int)->bool=unresolved\n}\nlet query=@as(@TypeOf(S.[]+2),\"bad\")",
+        "let Box:(T:type)->type=struct{x:T,@[operator(.add)]\nlet first:(a:&@This(),b:T)->str=unresolved\n@[operator(.add)]\nlet second:(a:@This(),b:&T)->bool=unresolved\n}\nlet query=Box(int).[x=1]+2",
+        "let S=struct{@[operator(.add)]\nlet hook:(a:&S,b:&S)->S=unresolved\n}\nlet query={let s=S.[]\nlet r=&s\nr+r}",
+        "let S=struct{@[operator(.add)]\nlet hook:(a:&S,b:&int)->S=unresolved\n}\nlet query={let n=1\nS.[]+(&n)}",
+        "let S=struct{@[operator(.add)]\nlet hook:(a:&int,b:&S)->S=unresolved\n}\nlet query={let n=1\n(&n)+S.[]}",
+        "let S=struct{@[operator(.add)]\nlet hook:(a:&S,b:&S)->S=unresolved\n}\nlet query={let s=S.[]\ns+(&s)}",
+    }) |source| {
+        try testNominalOperatorQuery(std.testing.allocator, source, .invalid);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNominalOperatorQuery, .{ source, OperatorQueryResult.invalid });
+    }
+}
+
+test "readonly ref operator solver contextual callbacks and literal inference under OOM" {
+    const source = "let Box:(T:type)->type=struct{x:T,@[operator(.add)]\nlet hook:(a:&@This(),b:&u8)->str=unresolved\n}\nlet apply:(f:(`T)->`U,x:`T)->`U=unresolved\nlet query=apply((a){a+2},Box(int).[x=1])";
+    try testNominalOperatorQuery(std.testing.allocator, source, .string);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNominalOperatorQuery, .{ source, OperatorQueryResult.string });
+}
+
+test "readonly ref operator solver nested membership and extrema queries under OOM" {
+    const membership = "let Box:(T:type)->type=struct{callback:T,@[operator(.equal)]\nlet eq:(a:&@This(),b:&@This())->bool=unresolved\n}\nlet query=@as([]Box(()->int),[]) in [[]]";
+    try testStructuralEqualityQuery(std.testing.allocator, membership, true);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testStructuralEqualityQuery, .{ membership, true });
+    const extrema = "let Box:(T:type)->type=struct{x:T,@[operator(.less_than)]\nlet less:(a:&@This(),b:@This())->bool=unresolved\n}\nlet expected:Box(u8)\nlet query=@max([.[x=1],Box(u8).[x=2]])";
+    try testMinMaxQuery(std.testing.allocator, extrema, true);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMinMaxQuery, .{ extrema, true });
+}
+
 test "nominal operator solver exact signatures unsupported protocols and scalar constraints under OOM" {
     for ([_]struct { source: [:0]const u8, result: OperatorQueryResult = .invalid }{
         .{ .source = "let S=struct{x:int,}\nlet query=S.[x=1]+S.[x=2]" },
-        .{ .source = "let S=struct{x:int,\n@[operator(.add)]\nlet hook:(a:&S,b:&S)->S=unresolved\n}\nlet query=S.[x=1]+S.[x=2]" },
+        .{ .source = "let S=struct{x:int,\n@[operator(.add)]\nlet hook:(a:&S,b:&S)->S=unresolved\n}\nlet query=S.[x=1]+S.[x=2]", .result = .nominal },
         .{ .source = "let S=struct{x:int,\n@[operator(.add)]\nlet hook:(a:S,b:S)->int=unresolved\n}\nlet query=S.[x=1]+S.[x=2]", .result = .integer },
         .{ .source = "let S=struct{x:int,\n@[operator(.less_than)]\nlet hook:(a:S,b:S)->S=unresolved\n}\nlet query=S.[x=1]<S.[x=2]" },
         .{ .source = "let S=struct{x:int,\n@[operator(.neg)]\nlet hook:(a:S,b:S)->S=unresolved\n}\nlet query=-S.[x=1]" },
@@ -3921,8 +3981,13 @@ const Solver = struct {
             const signature_id = (try TypeResolver.resolveInScopeReadOnly(owner, self.ir, function.proto_node, decl.container, concrete orelse decl.concrete_type, decl.function_bindings)) orelse continue;
             const hook_type = self.ir.getType(signature_id).?;
             if (warm_only) continue;
-            if (hook_type != .function or hook_type.function.params.len != 2 or hook_type.function.params[index] != ty) continue;
-            const param = hook_type.function.params[1 - index];
+            if (hook_type != .function or hook_type.function.params.len != 2) continue;
+            const hook = hook_type.function;
+            if (self.ir.getType(hook.result).? == .reference) continue;
+            if (op.returnsBool() and self.ir.getType(hook.result).? != .boolean) continue;
+            const owner_param = self.ir.operatorOperandType(hook.params[index]) orelse continue;
+            if (owner_param != ty) continue;
+            const param = self.ir.operatorOperandType(hook.params[1 - index]) orelse continue;
             if (candidate) |previous| {
                 if (previous != param) return null;
             } else candidate = param;

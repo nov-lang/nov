@@ -1682,6 +1682,83 @@ test "traversal implicit formatting equality membership nested structs unions an
     }
 }
 
+fn testReadonlyOperatorCallbacks(allocator: std.mem.Allocator, writes: bool) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = true } });
+    const callback_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = boolean } });
+    const record = try ir.internType(.{ .record = .{ .identity = 7300, .fields = &.{} } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    try ir.setRecordFields(record, &.{.{ .name = "run", .ty = callback_ty, .span = span }});
+    const readonly = try ir.internType(.{ .reference = .{ .child = record, .mutable = false } });
+    const records = try ir.internType(.{ .array = .{ .child = record } });
+    const view = try ir.internType(.{ .array_view = record });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{ readonly, record }, .result = boolean } });
+    const comparator = try ir.addFunction("readonly_callback_compare", signature, span);
+    try ir.setFunctionBody(comparator, &.{
+        readonlyInstruction(unit, .{ .reference_parameter = .{ .index = 0, .ty = readonly } }),
+        readonlyInstruction(record, .{ .borrow_read = sharedTestId(0) }),
+        readonlyInstruction(callback_ty, .{ .field_read = .{ .base = sharedTestId(1), .index = 0 } }),
+        readonlyInstruction(boolean, .{ .call = .{ .callee = sharedTestId(2), .args = &.{} } }),
+    }, sharedTestId(3));
+    try ir.setTypeEquality(record, comparator);
+    const callback = try ir.addFunction("readonly_hidden_callback", callback_ty, span);
+    ir.functions.items[@backingInt(callback)].is_closure = true;
+    ir.functions.items[@backingInt(callback)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = array, .mutable = false }});
+    const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    try ir.setFunctionBody(callback, &.{
+        readonlyInstruction(array, .{ .capture_value = 0 }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(0) }),
+        readonlyInstruction(unit, if (writes) .{ .array_clear = .{ .target = .{ .slot = sharedTestId(1) } } } else .{ .constant = empty }),
+        readonlyInstruction(boolean, .{ .constant = yes }),
+    }, sharedTestId(3));
+    const entry_ty = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    var entries: [6]Ir.FunctionId = undefined;
+    for (&entries, 0..) |*entry, mode| {
+        const name = try std.fmt.allocPrint(allocator, "readonly_callback_entry_{d}", .{mode});
+        defer allocator.free(name);
+        entry.* = try ir.addFunction(name, entry_ty, span);
+        try ir.setFunctionBody(entry.*, &.{
+            readonlyInstruction(array, .{ .array_literal = &.{} }),
+            readonlyInstruction(callback_ty, .{ .closure_init = .{ .function = callback, .captures = &.{sharedTestId(0)} } }),
+            readonlyInstruction(record, .{ .record_init = &.{sharedTestId(1)} }),
+            readonlyInstruction(records, .{ .array_literal = &.{sharedTestId(2)} }),
+            readonlyInstruction(view, .{ .array_view_slice = .{ .base = sharedTestId(3), .start = null, .end = null } }),
+            readonlyInstruction(unit, .{ .array_loan = .{ .array = sharedTestId(0), .mutable = false } }),
+            readonlyInstruction(if (mode >= 3) record else boolean, switch (mode) {
+                0 => .{ .binary = .{ .op = .eq, .lhs = sharedTestId(2), .rhs = sharedTestId(2) } },
+                1 => .{ .binary = .{ .op = .eq, .lhs = sharedTestId(3), .rhs = sharedTestId(3) } },
+                2 => .{ .array_contains = .{ .array = sharedTestId(3), .value = sharedTestId(2) } },
+                else => .{ .extremum = .{ .maximum = false, .array = mode != 3, .args = if (mode == 3) &.{ sharedTestId(2), sharedTestId(2) } else if (mode == 4) &.{sharedTestId(3)} else &.{sharedTestId(4)}, .comparator = comparator } },
+            }),
+            readonlyInstruction(unit, .{ .loan_use = sharedTestId(5) }),
+            readonlyInstruction(unit, .{ .constant = empty }),
+        }, sharedTestId(8));
+    }
+    for (ir.functions.items, 0..) |function, i|
+        try ir.verifyBodyStructure(@fromBackingInt(@intCast(i)), function.body.?);
+    var effects = try CallEffects.init(allocator, &ir);
+    defer effects.deinit();
+    const hook_body = ir.getFunction(comparator).?.body.?;
+    try std.testing.expect(effects.flow.possibleCallees(hook_body, sharedTestId(2)) != null);
+    try std.testing.expectEqual(!writes, effects.arrayReadLoanSafe(hook_body, 3));
+    for (entries) |entry| {
+        const body = ir.getFunction(entry).?.body.?;
+        try std.testing.expectEqual(writes, try checkSharedArraysWithEffects(allocator, body, &effects) != null);
+    }
+}
+
+test "readonly operator source free hidden callbacks retain equality membership extrema view loan effects under OOM" {
+    inline for (.{ false, true }) |writes| {
+        try testReadonlyOperatorCallbacks(std.testing.allocator, writes);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyOperatorCallbacks, .{writes});
+    }
+}
+
 fn testSharedProgram(allocator: std.mem.Allocator, writes: bool, helper_first: bool) !void {
     var ir = Ir.init(allocator);
     defer ir.deinit();
@@ -2505,6 +2582,58 @@ test "IR-derived views formatting hooks are checked for printing and conversion 
         }
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, false, true, false, false });
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewFormatting, .{ writes, true, true, true, true });
+    }
+}
+
+fn testReadonlyOperatorArrayAliases(allocator: std.mem.Allocator, writes: bool, traversal: bool, mode: usize) !void {
+    var t = try ViewTests.init(allocator);
+    defer t.ir.deinit();
+    const id = ViewTests.id;
+    const ins = ViewTests.ins;
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const boolean = try t.ir.internType(.boolean);
+    const yes = try t.ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    const record = try t.ir.internType(.{ .record = .{ .identity = 7301, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{.{ .name = "items", .ty = t.array, .span = span }});
+    const receiver = try t.ir.internType(.{ .reference = .{ .child = record, .mutable = false } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ receiver, receiver }, .result = boolean } });
+    const comparator = try t.ir.addFunction("readonly_array_compare", signature, span);
+    try t.publish(comparator, &.{
+        ins(t.unit, .{ .reference_parameter = .{ .index = 0, .ty = receiver } }),
+        ins(record, .{ .borrow_read = id(0) }),
+        if (writes) ins(t.array, .{ .field_read = .{ .base = id(1), .index = 0 } }) else ins(t.array, .{ .array_literal = &.{} }),
+        ins(t.unit, .{ .array_extend = .{ .array = id(2), .rhs = id(2) } }),
+        ins(boolean, .{ .constant = yes }),
+    });
+    try t.ir.setTypeEquality(record, comparator);
+    const array = try t.ir.internType(.{ .array = .{ .child = record } });
+    const view = try t.ir.internType(.{ .array_view = record });
+    const entry = try t.function(&.{});
+    try t.publish(entry, &.{
+        ins(t.array, .{ .array_literal = &.{} }),
+        if (traversal) ins(t.unit, .{ .array_loan = .{ .array = id(0), .mutable = false } }) else t.slice(0),
+        ins(record, .{ .record_init = &.{id(0)} }),
+        ins(array, .{ .array_literal = &.{id(2)} }),
+        ins(view, .{ .array_view_slice = .{ .base = id(3), .start = null, .end = null } }),
+        ins(if (mode >= 3) record else boolean, switch (mode) {
+            0 => .{ .binary = .{ .op = .eq, .lhs = id(2), .rhs = id(2) } },
+            1 => .{ .binary = .{ .op = .eq, .lhs = id(3), .rhs = id(3) } },
+            2 => .{ .array_contains = .{ .array = id(3), .value = id(2) } },
+            else => .{ .extremum = .{ .maximum = false, .array = mode != 3, .args = if (mode == 3) &.{ id(2), id(2) } else if (mode == 4) &.{id(3)} else &.{id(4)}, .comparator = comparator } },
+        }),
+        if (traversal) ins(t.unit, .{ .loan_use = id(1) }) else ins(t.unsigned, .{ .array_len = id(1) }),
+        t.unitValue(),
+    });
+    try t.expect(writes);
+}
+
+test "readonly operator source free array aliases preserve safe unsafe view and traversal effects under OOM" {
+    for ([_]bool{ false, true }) |writes| for ([_]bool{ false, true }) |traversal| {
+        for (0..6) |mode| try testReadonlyOperatorArrayAliases(std.testing.allocator, writes, traversal, mode);
+    };
+    for ([_]bool{ false, true }) |writes| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyOperatorArrayAliases, .{ writes, false, 1 });
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyOperatorArrayAliases, .{ writes, true, 5 });
     }
 }
 
