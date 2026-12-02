@@ -127,6 +127,33 @@ let Probe = struct {
 }
 
 @[test]
+let hooks_preserve_exclusive_snapshots_during_handle_rebinding: () = {
+    let mut source = [1, 2]
+    let original = source
+    let mut calls: uint = 0
+    let rebind = () -> bool {
+        source = [9]
+        calls += 1
+        true
+    }
+    let probe = Probe.[ id = 1, run = rebind ]
+    let mut total: int = 0
+    loop &item in source {
+        @assert(probe == probe)
+        item.* += 10
+        total += item.*
+    }
+    @assert(calls == 2 and total == 23)
+    @assert(original == [11, 12] and source == [9])
+    let mut items = [4]
+    let element = &items[0]
+    let pure = Probe.[ id = 1, run = () -> bool { true } ]
+    @assert(pure == pure)
+    element.* += 1
+    @assert(items[0] == 5)
+}
+
+@[test]
 let hook_order_shortcircuit_snapshots_and_queries: () = {
     let mut calls = 0
     let effect = () -> bool {

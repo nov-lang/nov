@@ -3,10 +3,49 @@
 The approved shared-array value model is active in the frontend, C backend and
 whole-program borrow checker. Ordinary transfers share array object handles;
 recursive detachment is explicit with `@clone`. Readonly borrowed array views are
-implemented; mutable/escaping views and further aggregate-reference audit remain
-follow-up work.
+implemented. The core implementation sequence and clear large-aggregate call-site
+migrations are delivered. Mutable/escaping views and reference-taking collection
+callbacks remain explicitly deferred. Broader validation is not yet fully clean.
 
-## Incremental implementation progress
+## Current closeout status
+
+- Migrated old frontend/lowering fixtures to explicit writable array capabilities,
+  shared-handle transfers, stable pre-index/RHS targets, explicit independent
+  clones and readonly slice views. Positive coverage replaces obsolete rejection
+  cases for range printing, nested membership and supported field borrowing.
+  Rebinding a captured handle is distinguished from mutating its retained object.
+- Fixed an actual effect-proof gap: an implicit root equality hook on an operand
+  with no array-bearing layout may now run during an exclusive array loan only
+  when its known transitive reads **and** writes are disjoint from the borrowed
+  source. Callback source reads/writes and unknown/extern effects still reject;
+  array-bearing structural traversals remain conservative. A generated-C
+  regression forces GC while a hook rebinds the captured source handle, proving
+  that iteration keeps the original object alive and visits it exactly once.
+- The slow boxed-owner equality regression was exhaustive OOM replay, not an
+  observed infinite loop. It retains all 208 ordinary cases and 11 independent
+  representative exhaustive OOM sweeps (546 counted allocation sites instead of
+  replaying 6,776 sites across the whole matrix). Measured standalone execution
+  dropped from over 106 seconds to 0.23 seconds in Debug and below 0.01 seconds
+  in ReleaseSafe; forged-cycle and conflict-span checks remain.
+- Current validation: all 45 borrow-checker and 9 call-effect tests pass in Debug
+  and ReleaseSafe; all 132 IR tests pass in ReleaseSafe. Thirty focused frontend
+  tests pass in Debug, with migrated groups also checked in ReleaseSafe. Generic
+  capability/query regression passes in both modes. The forced-GC equality test
+  passes strict C/UBSan at O0/O3. Focused memory CLI gates pass 442/442 steps.
+- No complete full-unit or updated full-CLI pass is claimed. Lowering's only two
+  remaining failures are duplicate generic-layout diagnostics (167/169 owning
+  tests pass in ReleaseSafe; the Debug build-runner reports 168/170 including its
+  root test). Full ReleaseSafe frontend is 256/261: qualified-global query,
+  duplicate TypeOf diagnostics, an obsolete constructor-comma rejection,
+  `@max(true)` escaping a diagnostic path, and an unconstrained-operand diagnostic
+  expectation remain separate follow-ups. Assertions were not relaxed to hide
+  those failures. Broad CLI runs exceeded 240 seconds; no orphan compiler/test
+  processes remained after timeout. Formatting and diff checks pass.
+- Next closeout work is those remaining frontend diagnostics/fixture issues and
+  bounded broader validation, not new memory APIs or optimization. Earlier full
+  CLI counts below are historical checkpoints, not results for this revision.
+
+## Historical implementation checkpoints
 
 - Array capability parser/AST and canonical type metadata distinguish `[]T` and
   `[]mut T`. Referent capability checks and independent binding mutability are
@@ -498,32 +537,33 @@ Audit checkpoint:
   rebinding the source inside the index cannot redirect the target. The rooted
   SSA snapshot retains storage; the original owner still sets lexical lifetime.
 
-**Audit and update `lib/`, `examples/`, and `tests/` to pass large structs and
-unions explicitly by reference**: use `&T` for readonly access and `&mut T` for
-mutation. Update declarations, methods, callbacks, and their call sites together.
-Keep intentional by-value tests to verify the language's value semantics.
+The audit's clear large-aggregate call sites in `lib/`, `examples/`, and `tests/`
+have been migrated where existing APIs permit it: use `&T` for readonly access
+and `&mut T` for mutation. Keep declarations and call sites consistent, preserve
+intentional by-value tests, and do not silently change generic ownership-helper
+or callback contracts. Reference-taking collection callbacks remain deferred.
 
 Judge cost from the complete inline layout, including nested fields and payload
 representation, not field count alone. Array/string handles do not imply copying
 their entire backing storage. No fixed size threshold has been approved; use
 clear cases and document the guidance without making semantics size-dependent.
 
-## Implementation sequence
+## Delivered implementation sequence
 
 1. Add array capability syntax, AST/type representation, inference, weakening,
    generic compatibility, type printing, and diagnostics. Syntax/metadata and
    top-level value weakening, literal capability inference and independent
    binding/object mutation enforcement are implemented.
-2. Introduce shared array objects; update IR, C emission, GC tracing, globals,
-   indexing, concatenation, append, and clear.
+2. Shared array objects, IR, C emission, GC tracing, globals, indexing,
+   concatenation, append and clear are delivered.
 3. Implement `@clone` (incremental builtin delivered); remove implicit recursive
    copying with the shared-array runtime and production borrow-proof migration
    (delivered).
-4. Extend borrow checking across shared-array aliases and function boundaries.
-   Do not ship shared mutation without the corresponding safety checks.
-5. Migrate stdlib, examples, tests, and documentation, including large
-   struct/union reference parameters. Cover defaults, closures, generics, and
-   effect-free `@TypeOf` queries.
+4. Alias-aware borrowing across shared arrays, function boundaries and implicit
+   hooks is delivered; shared mutation retains the corresponding safety checks.
+5. Stdlib, example and clear large-aggregate reference migrations are delivered,
+   including defaults, closures, generics and effect-free `@TypeOf` queries.
+   Unit-fixture cleanup and broader validation remain tracked above.
 6. Readonly local/call-scoped borrowed views are delivered; mutable and escaping
    views remain future work.
 
@@ -541,5 +581,15 @@ implicit-copy semantics, while preserving explicit-clone independence coverage.
   aggregates already need no intrinsic heap allocation. Placement must preserve
   alias identity, closure capture semantics, and reference lifetimes.
 - Copy-on-write remains a deferred, unaccepted proposal.
+- **Unaccepted proposal: replace shared array handles with move-owned arrays.**
+  Assignment would transfer ownership rather than alias the array object; sharing
+  would require explicit borrows, roughly like Rust's `Vec`/slice distinction.
+  This could simplify parts of alias analysis, but would require move,
+  use-after-move and reinitialization rules and would break existing programs
+  relying on implicit array aliasing. Recommendation: keep shared handles under
+  the current design. Borrowed views replace aliases used only to inspect a
+  subsection; they do not replace growable array objects. Reconsider removing
+  shared handles only if implicit array aliasing itself is reopened. This is not
+  approved for implementation and does not change current semantics.
 - Explicit `@move`, append capacity reuse, truncation, and broader capacity/API
   rework remain deferred; this plan does not approve them.

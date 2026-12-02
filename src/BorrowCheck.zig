@@ -962,7 +962,15 @@ test "extremum hooks are calls in both loan paths including expired loans under 
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testExtremumHookLoans, .{});
 }
 
-fn testEqualityHookLoans(allocator: std.mem.Allocator) !void {
+const EqualityHookLoanCase = struct {
+    type_index: usize,
+    hooked: bool = true,
+    references: bool = false,
+    global: bool = false,
+    operation_index: usize = 0,
+};
+
+fn testEqualityHookLoans(allocator: std.mem.Allocator, selected: ?EqualityHookLoanCase) !void {
     var ir = Ir.init(allocator);
     defer ir.deinit();
     const span: Ir.Span = .{ .start = 0, .end = 0 };
@@ -984,20 +992,25 @@ fn testEqualityHookLoans(allocator: std.mem.Allocator) !void {
     const enum_sig = try ir.internType(.{ .function = .{ .params = &.{ enumeration, enumeration }, .result = boolean } });
     const enum_hook = try ir.addFunction("equalenum", enum_sig, span);
     for ([_]bool{ false, true }) |hooked| {
+        if (selected) |case| if (hooked != case.hooked) continue;
         try ir.setTypeEquality(record, if (hooked) hook else null);
         try ir.setTypeEquality(enumeration, if (hooked) enum_hook else null);
-        for ([_]Ir.TypeId{ record, array, nested, plain, integer, integers, enumeration, enum_array }) |ty| {
+        for ([_]Ir.TypeId{ record, array, nested, plain, integer, integers, enumeration, enum_array }, 0..) |ty, type_index| {
+            if (selected) |case| if (type_index != case.type_index) continue;
             const calls = hooked and ty != plain and ty != integer and ty != integers;
             try std.testing.expectEqual(calls, ir.equalityMayCall(ty));
             for ([_]bool{ false, true }) |references| {
+                if (selected) |case| if (references != case.references) continue;
                 for ([_]bool{ false, true }) |global| {
+                    if (selected) |case| if (global != case.global) continue;
                     for ([_]Ir.Operation{
                         .{ .binary = .{ .op = .eq, .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(0) } },
                         .{ .binary = .{ .op = .ne, .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(0) } },
                         .{ .array_contains = .{ .value = @fromBackingInt(0), .array = @fromBackingInt(0) } },
                         .{ .binary = .{ .op = .eq, .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(0), .enum_tag = true } },
                         .{ .binary = .{ .op = .ne, .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(0), .enum_tag = true } },
-                    }) |op| {
+                    }, 0..) |op, operation_index| {
+                        if (selected) |case| if (operation_index != case.operation_index) continue;
                         const raw = op == .binary and op.binary.enum_tag;
                         if (raw and ty != enumeration) continue;
                         const call_effect = calls and !raw;
@@ -1046,13 +1059,31 @@ fn testEqualityHookLoans(allocator: std.mem.Allocator) !void {
     try std.testing.expect(ir.equalityMayCall(nested));
 }
 
-test "equality hooks protect boxed owner loans in both CFG paths globals and every OOM" {
-    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testEqualityHookLoans, .{});
+test "equality hooks protect boxed owner loans in both CFG paths globals and representative OOM" {
+    // Keep the full safety matrix, but do not quadratically replay all 208
+    // cases for every allocation failure. Sweep each orthogonal case alone.
+    try testEqualityHookLoans(std.testing.allocator, null);
+    const oom_cases = [_]EqualityHookLoanCase{
+        .{ .type_index = 0 }, // Hooked record equality, raw loan, boxed local.
+        .{ .type_index = 1, .references = true, .global = true, .operation_index = 1 }, // Array inequality.
+        .{ .type_index = 2, .references = true, .operation_index = 2 }, // Nested tagged record membership.
+        .{ .type_index = 3, .global = true }, // Plain record, no call effect.
+        .{ .type_index = 4, .hooked = false, .references = true, .operation_index = 1 }, // Integer inequality.
+        .{ .type_index = 5, .hooked = false, .global = true, .operation_index = 2 }, // Integer array membership.
+        .{ .type_index = 6, .references = true, .global = true }, // Hooked enum equality.
+        .{ .type_index = 7, .operation_index = 2 }, // Hooked enum array membership.
+        .{ .type_index = 6, .global = true, .operation_index = 3 }, // Raw enum tag equality bypasses hooks.
+        .{ .type_index = 6, .references = true, .operation_index = 4 }, // Raw enum tag inequality.
+        .{ .type_index = 0, .hooked = false, .references = true }, // Unregistered record hook.
+    };
+    for (oom_cases) |case| {
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testEqualityHookLoans, .{@as(?EqualityHookLoanCase, case)});
+    }
 }
 
-test "equality hooks reject captured owner replacement through explicit and iteration loans" {
+test "equality hooks reject captured array reads and writes through explicit and iteration loans" {
     const declaration = "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet eq:(a:S,b:S)->bool=a.f()\n}\n";
-    for ([_][]const u8{
+    for ([_][]const u8{ "xs[0]=9\ntrue", "xs[0]==1" }) |effect| for ([_][]const u8{
         "loop &x in xs {@assert(f())\n@println(x.*)}",
         "loop &x in xs {@assert(a==a)\n@println(x.*)}",
         "loop &x in xs {@assert(a!=a)\n@println(x.*)}",
@@ -1061,7 +1092,7 @@ test "equality hooks reject captured owner replacement through explicit and iter
         "let p=&xs[0]\n@assert(a==a)\n@println(p.*)",
         "let choices=[a]\nlet p=&xs[0]\n@assert(a in choices)\n@println(p.*)",
     }) |operation| {
-        const source = try std.mem.concat(std.testing.allocator, u8, &.{ declaration, "let main:()={let mut xs:[]mut int=[1,2]\nlet f=()->bool{xs=[9]\ntrue}\nlet a=S.[f=f]\n", operation, "}" });
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ declaration, "let main:()={let mut xs:[]mut int=[1,2]\nlet f=()->bool{", effect, "}\nlet a=S.[f=f]\n", operation, "}" });
         defer std.testing.allocator.free(source);
         var module = try Module.init(std.testing.allocator, "equality-loans.nov", source);
         defer module.deinit();
@@ -1070,7 +1101,7 @@ test "equality hooks reject captured owner replacement through explicit and iter
         try std.testing.expect(module.hasErrors());
         try std.testing.expectEqual(Module.Diagnostic.Tag.borrow_conflict, module.diagnostics.items[0].tag);
         try std.testing.expect(!result.lowering_complete);
-    }
+    };
 }
 
 test "equality without hooks preserves boxed loans and hooks respect last uses" {
@@ -1088,7 +1119,10 @@ test "equality without hooks preserves boxed loans and hooks respect last uses" 
         var result = try Lowering.lower(&module);
         defer result.deinit();
 
-        try std.testing.expect(!module.hasErrors());
+        std.testing.expect(!module.hasErrors()) catch |err| {
+            std.debug.print("safe equality fixture: {s}\n{any}\n", .{ source, module.diagnostics.items });
+            return err;
+        };
         try std.testing.expect(result.lowering_complete);
         try result.ir.verify();
     }

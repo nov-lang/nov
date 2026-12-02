@@ -6576,7 +6576,7 @@ test "iteration traversal metadata permissions parents and condition lifetime" {
         .{ .body = "let a:[]mut int=[1]\nloop &x in a {x.*=2}", .permissions = &.{true}, .children = &.{1} },
         .{ .body = "let a:[]int=[1]\nloop &x in a : @println(x.*) {continue}", .permissions = &.{false}, .children = &.{2} },
         .{ .body = "let a:[]mut int=[1]\nloop &x in a : x.*=2 {continue}", .permissions = &.{true}, .children = &.{2} },
-        .{ .body = "let a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z,r,i in a,b,make(),\"é\",0.. : {x.*=y.*\n@println(z,r,i)} {continue}", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 3, .calls = 1 },
+        .{ .body = "let a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z,r,i in a,b,@clone(make()),\"é\",0.. : {x.*=y.*\n@println(z,r,i)} {continue}", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 3, .calls = 1 },
         .{ .body = "let a=[1]\nloop x,y in a,a {}", .permissions = &.{ false, false }, .children = &.{ 0, 0 }, .assertions = 1 },
         .{ .body = "loop x in [1] {}", .permissions = &.{false}, .children = &.{0} },
         .{ .body = "loop x in make() {}", .permissions = &.{false}, .children = &.{0}, .calls = 1 },
@@ -6603,7 +6603,7 @@ test "iteration traversal metadata zero iterations and terminal exits end before
 test "iteration traversal metadata allocation failures preserve source roots and scopes" {
     for ([_]TraversalMetadataCase{
         .{ .body = "loop x in make() : @println(x) {}", .permissions = &.{false}, .children = &.{0}, .calls = 1 },
-        .{ .body = "let mut a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z in a,b,make() : x.*=y.* {continue}\na+=[3]", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 2, .calls = 1 },
+        .{ .body = "let mut a:[]mut int=[1]\nlet b:[]int=[2]\nloop &x,&y,z in a,b,@clone(make()) : x.*=y.* {continue}\na+=[3]", .permissions = &.{ true, false, false }, .children = &.{ 2, 2, 0 }, .assertions = 2, .calls = 1 },
     }) |case| {
         try testTraversalMetadata(std.testing.allocator, case);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalMetadata, .{case});
@@ -7829,17 +7829,23 @@ fn testGlobalStorage(allocator: std.mem.Allocator) !void {
     try result.ir.verify();
     var globals: usize = 0;
     var stores: usize = 0;
+    var sets: usize = 0;
+    var extensions: usize = 0;
     for (result.ir.functions.items) |function| {
         const body = function.body orelse continue;
         for (body.instructions) |instruction| switch (instruction.op) {
             .global_slot => globals += 1,
             .local_store, .field_store => stores += 1,
+            .array_set => sets += 1,
+            .array_extend => extensions += 1,
             .capture_value, .capture_cell => return error.UnexpectedGlobalCapture,
             else => {},
         };
     }
     try std.testing.expect(globals >= 6);
-    try std.testing.expectEqual(@as(usize, 7), stores);
+    try std.testing.expectEqual(@as(usize, 4), stores);
+    try std.testing.expectEqual(@as(usize, 2), sets);
+    try std.testing.expectEqual(@as(usize, 1), extensions);
 }
 
 test "global storage mutations callbacks live closures and readonly TypeOf under OOM" {
@@ -8023,7 +8029,7 @@ test "contextual range literals retain exact endpoints and generic result constr
         \\let SmallRange=..u8
         \\let Window=struct{bounds:SmallRange,}
         \\let toArray:(range:..`T)->[]`T={
-        \\let mut result:[]`T=[]
+        \\let mut result:[]mut `T=[]
         \\loop x in range {result += [x]}
         \\result}
         \\let negative:()->..i16=-2..=3
@@ -8123,7 +8129,7 @@ test "float bodies defaults contextual literals control flow mutations and print
         \\local/=3
         \\let loan=&local
         \\loan.* +=1
-        \\let mut items:[]f32=[1,2]
+        \\let mut items:[]mut f32=[1,2]
         \\items[0]+=2
         \\items[0]-=1
         \\items[0]*=2
@@ -10086,11 +10092,17 @@ test "printing ordinary values is not speculative type resolution" {
     for ([_][]const u8{
         "let S=struct{x:int,}\nlet f:(value:S,items:[]int)={@println(value.x,@len(items),true)\n@println(\"{value.x} {@len(items)}\")}",
         "let value=true\nlet main:()=@println(value)",
+        "let main:()=@println(@as(int,1)..@as(int,2))",
+        "let main:()=@println(\"{@as(int,1)..@as(int,2)}\")",
+        "let f:()={let r=0..1\nlet a=[r]\n@println(a[0])}",
+        "let f:(x:bool)={let r=&x\n@println(x)\n@println(r.*)}",
+        "let f:()={let x=true\nlet r=&x\n@println(x)\n@println(r.*)}",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "value-printing.nov", source);
         defer module.deinit();
         var sema = try Lowering.lower(&module);
         defer sema.deinit();
+        errdefer std.debug.print("ordinary printing fixture: {s}\ndiagnostics: {any}\n", .{ source, module.diagnostics.items });
         try std.testing.expect(!module.hasErrors());
         try std.testing.expect(sema.lowering_complete);
         try sema.ir.verify();
@@ -10100,7 +10112,6 @@ test "printing ordinary values is not speculative type resolution" {
         "let main:()={let x=int\n@println(x)}",
         "let f:(a:[]()->int)=@println(a)",
         "let f:(a:[]()->int)->str=\"{a}\"",
-        "let main:()=@println(@as(int,1)..@as(int,2))",
         "let main:()=@println(@print())",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "printing-error.nov", source);
@@ -10502,8 +10513,8 @@ test "membership rejects inexact types widening unsupported leaves and nonboolea
         .{ .source = "let f: () -> bool = {} in []", .tag = .operator_not_supported },
         .{ .source = "let f: (a: []int) -> bool = missing in a", .tag = .unknown_name },
         .{ .source = "let f: (n: int) -> bool = n in missing", .tag = .unknown_name },
-        .{ .source = "let f: () = {let mut a:[]int=[1]\nlet r=&a\n@println(1 in a)\nr.*[0]=2}", .tag = .borrow_conflict },
-        .{ .source = "let f: () = {let mut a:[]int=[1]\nloop &x in a {@println(1 in a)\nx.* =2}}", .tag = .borrow_conflict },
+        .{ .source = "let f: () = {let mut a:[]mut int=[1]\nlet r=&a\n@println(1 in a)\nr.*[0]=2}", .tag = .borrow_conflict },
+        .{ .source = "let f: () = {let mut a:[]mut int=[1]\nloop &x in a {@println(1 in a)\nx.* =2}}", .tag = .borrow_conflict },
     }) |case| {
         var module = try Module.init(std.testing.allocator, "membership-error.nov", case.source);
         defer module.deinit();
@@ -11558,7 +11569,6 @@ test "managed arrays reject unsupported payloads nominal mismatches and equality
         "let U=union{f:()->int,none,}\nlet f:(a:U)->bool=a==a",
         "let f:(a:[][]int)={let mut b=a\nb[0][0]=1}",
         "let f:(a:[]()->int)=@println(a[0])",
-        "let f:()={let r=0..1\nlet a=[r]\n@println(a[0])}",
         "let f:(a:[]type)={}",
         "let f:(a:[]&int)={}",
         "let f:(n:int)->bool={let a=n..n\na in [a]}",
@@ -11625,9 +11635,9 @@ test "scalar array deferred and ill typed forms fail closed" {
 test "all indexed compound operators reject bool elements immutable parameters and nonnative indices" {
     for ([_][]const u8{ "+=", "-=", "*=", "/=", "%=" }) |op| {
         inline for ([_]struct { source: []const u8, tag: Module.Diagnostic.Tag }{
-            .{ .source = "let f: () -> void = {{let mut a: []bool = [true]\na[0] {s} false}}", .tag = .operator_not_supported },
+            .{ .source = "let f: () -> void = {{let mut a: []mut bool = [true]\na[0] {s} false}}", .tag = .operator_not_supported },
             .{ .source = "let f: (a: []int) -> void = {{a[0] {s} 1}}", .tag = .immutable_assignment },
-            .{ .source = "let f: () -> void = {{let mut a: []int = [1]\nlet i: i8 = 0\na[i] {s} 1}}", .tag = .expression_type_mismatch },
+            .{ .source = "let f: () -> void = {{let mut a: []mut int = [1]\nlet i: i8 = 0\na[i] {s} 1}}", .tag = .expression_type_mismatch },
         }) |case| {
             const source = try std.fmt.allocPrint(std.testing.allocator, case.source, .{op});
             defer std.testing.allocator.free(source);
@@ -11935,11 +11945,11 @@ test "assignment diagnostics identify targets mutability types and lexical scope
         .{ .body = "{g = 2}", .tag = .immutable_assignment, .token = "g" },
         .{ .body = "{missing = 1}", .tag = .unknown_name, .token = "missing" },
         .{ .body = "{missing[0] += 1}", .tag = .unknown_name, .token = "missing" },
-        .{ .body = "{g[0] += 1}", .tag = .immutable_assignment, .token = "g" },
+        .{ .body = "{g[0] += 1}", .tag = .unsupported_assignment_target, .token = "[" },
         .{ .body = "{let a: []int = [1]\na[0] += 2}", .tag = .immutable_assignment, .token = "a" },
-        .{ .body = "{let mut a: []bool = [true]\na[0] *= false}", .tag = .operator_not_supported, .token = "*=" },
-        .{ .body = "{let mut a: []int = [1]\na[0] -= false}", .tag = .literal_type_mismatch, .token = "false" },
-        .{ .body = "{let mut a: []int = [1]\nlet i: uint = 0\na[i] /= 2}", .tag = .expression_type_mismatch, .token = "i" },
+        .{ .body = "{let mut a: []mut bool = [true]\na[0] *= false}", .tag = .operator_not_supported, .token = "*=" },
+        .{ .body = "{let mut a: []mut int = [1]\na[0] -= false}", .tag = .literal_type_mismatch, .token = "false" },
+        .{ .body = "{let mut a: []mut int = [1]\nlet i: uint = 0\na[i] /= 2}", .tag = .expression_type_mismatch, .token = "i" },
         .{ .body = "{let mut a: []int = [1]\nf(p)[0] %= 2}", .tag = .unsupported_assignment_target, .token = "[" },
         .{ .body = "{let mut a: []int = [1]\na[0][0] += 2}", .tag = .unsupported_assignment_target, .token = "[" },
         .{ .body = "{let mut n: int = 1\nn = true}", .tag = .literal_type_mismatch, .token = "true" },
@@ -12145,7 +12155,7 @@ test "inferred locals reuse known expression types and nested probe scopes" {
             "let callback = id\nlet mut other = callback\nother = id\n" ++
             "let from_global = global\nlet from_param = p\nlet called = other(from_param)\n" ++
             "let sum = 1 + called\nlet mut result = if yes {{1}} else {{sum}}\nresult += 1\n" ++
-            "let array: []{s} = [p]\nlet mut copy = array\ncopy[0] = result\n" ++
+            "let array: []{s} = [p]\nlet mut copy = @clone(array)\ncopy[0] = result\n" ++
             "let size = @len(copy)\nlet element = copy[0]\n@println(size, element, no, from_global)\n" ++
             "let nested = 1 + {{let first = p\nlet second = {{let inner = first\ninner}}\nsecond}}\n" ++
             "@println({{let reused = p\nreused}} == {{let reused = p\nreused}})\n" ++
@@ -12367,7 +12377,7 @@ test "rune frontend supports scalar boundaries matches printing and borrows" {
         "let R = struct{value: rune = 'é',}\nlet U = union{value: rune,}\nlet f: () -> rune = {let r = R.[]\nlet u: U = .value[r.value]\nmatch u {.value[v] => v}}",
         "let f: (r: rune) -> rune = match r {'é' | '\\xE9' => '😀'\n_ => r}",
         "let f: () -> bool = {let mut r = 'a'\nr = 'é'\nlet b = &r\nb.* = '😀'\nb.* == '😀'}",
-        "let f: () -> rune = {let mut xs: []rune = ['a', 'é']\nxs[0] = '😀'\nlet b = &xs[1]\nb.* = '\\0'\nb.*}",
+        "let f: () -> rune = {let mut xs: []mut rune = ['a', 'é']\nxs[0] = '😀'\nlet b = &xs[1]\nb.* = '\\0'\nb.*}",
         "let f: () -> rune = {let xs = ['é', '😀']\nxs[0]}",
         "let f: (r: rune) -> str = {let value = '😀'\n@println(r, value, '\\xE9')\n\"{r}:{value}\"}",
         "let f: () -> bool = 'é' != '😀'",
@@ -12438,7 +12448,7 @@ test "rune frontend rejects conversions operators ranges and malformed literals"
         .{ .source = "let f: (r: rune) = loop value in r {}", .tag = .unsupported_iteration },
         .{ .source = "let f: () -> rune = 'a' & 'b'", .tag = .operator_not_supported },
         .{ .source = "let f: () = {let mut r = 'a'\nr += 'b'}", .tag = .operator_not_supported },
-        .{ .source = "let f: () = {let mut xs: []rune = ['a']\nxs[0] += 'b'}", .tag = .operator_not_supported },
+        .{ .source = "let f: () = {let mut xs: []mut rune = ['a']\nxs[0] += 'b'}", .tag = .operator_not_supported },
         .{ .source = "let f: (r: rune) -> rune = match r {'a'..='z' => r\n_ => 'a'}", .tag = .unsupported_match_pattern },
         .{ .source = "let f: () -> rune = ''", .tag = .invalid_literal },
         .{ .source = "let f: () -> rune = 'ab'", .tag = .invalid_literal },
@@ -12947,6 +12957,8 @@ fn testMixedOperators(allocator: std.mem.Allocator) !void {
         \\let self:(a:N,b:N)->N=a
         \\@[operator(.add)]
         \\let array:(a:[]int,b:N)->[]int=a
+        \\@[operator(.add)]
+        \\let writableArray:(a:[]mut int,b:N)->[]mut int=a
         \\@[operator(.sub)]
         \\let subtract:(a:N,b:int)->N=a
         \\@[operator(.mul)]
@@ -12966,7 +12978,7 @@ fn testMixedOperators(allocator: std.mem.Allocator) !void {
         \\let chain:int=a+b+b
         \\let reverse:str=b*a
         \\let array:[]int=[1]+a
-        \\let mut values=[1]
+        \\let mut values:[]mut int=[1]
         \\values+=a
         \\let negative:int= -a
         \\let inferred=a+1
@@ -13384,12 +13396,12 @@ test "mixed operators imported private exact hooks diagnose without blocking str
     }
 }
 
-test "mixed operators retain deferred call borrow protection" {
+test "mixed operators allow safe calls with deferred handle rebinding" {
     for ([_][]const u8{ "let result=n+1", "let result=1*n", "let result=n==1", "let result=n>1", "n-=1" }) |operation| {
         const source = try std.fmt.allocPrint(std.testing.allocator, "let N=struct{{@[operator(.add)]\nlet add:(a:N,b:int)->int=b\n@[operator(.mul)]\nlet mul:(a:int,b:N)->int=a\n@[operator(.equal)]\nlet eq:(a:N,b:int)->bool=true\n@[operator(.less_than)]\nlet lt:(a:int,b:N)->bool=true\n@[operator(.sub)]\nlet sub:(a:N,b:int)->N=a\n}}\nlet f:()={{let mut a=[1]\nlet mut n=N.[]\nlet mut capture:()=(){{}}\nloop x in a {{{s}\ncapture=(){{a=[2]}}\n@print(x)}}\n}}", .{operation});
         defer std.testing.allocator.free(source);
-        try testIterationCallProtection(std.testing.allocator, source);
-        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{source});
+        try testIterationCallProtection(std.testing.allocator, source, false);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{ source, false });
     }
 }
 
@@ -13492,7 +13504,7 @@ test "iteration validates copies scoped loans source protection and unsupported 
         .{ .body = "loop x in [true] {break true}", .tag = .conditional_value_break },
         .{ .body = "let mut a:[]int=[1]\nloop x in a {let r=&a\n@println(r.*)}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]mut int=[1]\nlet mutate=(){a[0]=2}\nloop x in a {mutate()}", .tag = .borrow_conflict },
-        .{ .body = "let mut a:[]int=[1]\nloop x in a {let mutate=(){a=[2]}\nmutate()}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nloop x in a {let mutate=(){a[0]=2}\nmutate()}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]mut int=[1]\nlet mutate=(){a+=[2]}\nlet hidden=(){mutate()}\nloop x in a {hidden()}", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]mut int=[1]\nlet r=&a[0]\nloop x in a {@println(x)}\nr.* =2", .tag = .borrow_conflict },
         .{ .body = "let mut a:[]int=[1]\nlet b=a\nloop x in a {let mut copy=@clone(b)\ncopy[0]=2\n@println(a[0],x)}" },
@@ -13544,17 +13556,25 @@ const iteration_call_prelude =
     \\
 ;
 
-fn testIterationCallProtection(allocator: std.mem.Allocator, source: []const u8) !void {
+fn testIterationCallProtection(allocator: std.mem.Allocator, source: []const u8, conflict: bool) !void {
     var module = try Module.init(allocator, "iteration-call.nov", source);
     defer module.deinit();
     try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
     var sema = try Lowering.lower(&module);
     defer sema.deinit();
-    errdefer std.debug.print("iteration call fixture: {s}\ndiagnostics: {any}\n", .{ source, module.diagnostics.items });
-    try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
-    try std.testing.expectEqual(Module.Diagnostic.Tag.borrow_conflict, module.diagnostics.items[0].tag);
-    try std.testing.expect(module.diagnostics.items[0].related != null);
-    try std.testing.expect(!sema.lowering_complete);
+    errdefer if (module.hasErrors()) {
+        std.debug.print("iteration call fixture: {s}\ndiagnostics: {any}\n", .{ source, module.diagnostics.items });
+    };
+    if (conflict) {
+        try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+        try std.testing.expectEqual(Module.Diagnostic.Tag.borrow_conflict, module.diagnostics.items[0].tag);
+        try std.testing.expect(module.diagnostics.items[0].related != null);
+        try std.testing.expect(!sema.lowering_complete);
+    } else {
+        try std.testing.expect(!module.hasErrors());
+        try std.testing.expect(sema.lowering_complete);
+        try sema.ir.verify();
+    }
 }
 
 test "iteration call protection covers every call emission path and allocation failure" {
@@ -13579,8 +13599,10 @@ test "iteration call protection covers every call emission path and allocation f
     }) |call| {
         const source = try std.fmt.allocPrint(std.testing.allocator, "{s}loop x in a {{{s}\n}}\n}}", .{ iteration_call_prelude, call });
         defer std.testing.allocator.free(source);
-        try testIterationCallProtection(std.testing.allocator, source);
-        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{source});
+        const conflict = !std.mem.startsWith(u8, call, "@print") and !std.mem.startsWith(u8, call, "let text=") and
+            !std.mem.eql(u8, call, "r.stop(mutate)") and !std.mem.eql(u8, call, "R.stop(r,mutate)");
+        try testIterationCallProtection(std.testing.allocator, source, conflict);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{ source, conflict });
     }
 }
 
@@ -13622,8 +13644,9 @@ test "iteration call protection uses final boxing across backedges and child bod
             else
                 try std.fmt.allocPrint(std.testing.allocator, "{s}let main:()={{{s}\n}}", .{ prelude, body });
             defer std.testing.allocator.free(source);
-            try testIterationCallProtection(std.testing.allocator, source);
-            try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{source});
+            const conflict = !std.mem.startsWith(u8, case.call, "@print") and !std.mem.startsWith(u8, case.call, "let text=");
+            try testIterationCallProtection(std.testing.allocator, source, conflict);
+            try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{ source, conflict });
         }
     }
 }
@@ -13638,8 +13661,8 @@ test "iteration call protection retains spans and slots after loop scope restora
         \\            loan.* =9}}
         \\}
     ;
-    try testIterationCallProtection(std.testing.allocator, source);
-    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{source});
+    try testIterationCallProtection(std.testing.allocator, source, true);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationCallProtection, .{ source, true });
     var module = try Module.init(std.testing.allocator, "iteration-call-span.nov", source);
     defer module.deinit();
     var sema = try Lowering.lower(&module);
@@ -13918,10 +13941,10 @@ test "general borrowing readonly parameters exact types conflicts and unsupporte
                 1 => "let r=&x\nr.* ={s}\nreturn x",
                 2 => "let r=&x\nlet copy=x\nconsume(r.*)\nreturn copy",
                 3 => "let r=&x\nlet s=&x\nconsume(r.*)\nreturn s.*",
-                4 => "let mut local=x\nlet r=&local\nr.* ={s}\nreturn local",
+                4 => "let mut local:{s}=x\nlet r=&local\nr.* ={s}\nreturn local",
                 5 => "let local=x\nlet r=&local\nr.* ={s}\nreturn local",
                 else => "let local=x\nlet r=&local\nlet s=&r\nreturn s.*",
-            }, if (mode == 1 or mode == 4 or mode == 5) .{case.replacement} else .{});
+            }, if (mode == 4) .{ case.ty, case.replacement } else if (mode == 1 or mode == 5) .{case.replacement} else .{});
             defer std.testing.allocator.free(body);
             const source = try std.fmt.allocPrint(std.testing.allocator, "let E=enum{{a,b,}}\nlet R=struct{{s:str,}}\nlet U=union{{some:str,none,}}\nlet G:(T:type)->type=union{{some:T,none,}}\nlet inc:(x:int)->int=x+1\nlet consume:(v:{s})={{}}\nlet f:(x:{s})->{s}={{{s}\n}}\nlet entry:()={{let v:{s}={s}\nconsume(f(v))}}", .{ case.ty, case.ty, case.ty, body, case.ty, case.init });
             defer std.testing.allocator.free(source);
@@ -13930,14 +13953,13 @@ test "general borrowing readonly parameters exact types conflicts and unsupporte
             var result = try Lowering.lower(&module);
             defer result.deinit();
             errdefer std.debug.print("case {s} mode {d}: {any}\n{s}\n", .{ case.ty, mode, module.diagnostics.items, source });
-            if (mode == 0 or mode == 4) {
+            if (mode == 0 or mode == 2 or mode == 3 or mode == 4) {
                 try std.testing.expect(!module.hasErrors());
                 try std.testing.expect(result.lowering_complete);
                 try result.ir.verify();
             } else {
                 const expected: Module.Diagnostic.Tag = switch (mode) {
                     1, 5 => .immutable_assignment,
-                    2, 3 => .borrow_conflict,
                     else => .unsupported_borrow,
                 };
                 try std.testing.expect(module.hasErrors());
@@ -13962,8 +13984,7 @@ test "general borrowing rejects void nonlocal capabilities wrong exact types and
         .{ .source = "let f:(x:[]str)={let r=&x[0]\nr.* +=\"b\"}", .diagnostic = .immutable_assignment },
         .{ .source = "let R=struct{n:int=0,}\nlet f:(x:R)={let r=&x\nr.*.n=1}", .diagnostic = .immutable_assignment },
         .{ .source = "let R=struct{n:int=0,}\nlet f:()={let mut x=R.[]\nlet r=&x\nx.n=1\n@println(r.*.n)}", .diagnostic = .borrow_conflict },
-        .{ .source = "let f:(x:bool)={let r=&x\n@println(x)\n@println(r.*)}", .diagnostic = .borrow_conflict },
-        .{ .source = "let f:()={let x=true\nlet r=&x\n@println(x)\n@println(r.*)}", .diagnostic = .borrow_conflict },
+
         .{ .source = "let f:()={let mut x=[true]\nlet r=&x\nr.*[0]={x=[false]\nreturn}}", .diagnostic = .borrow_conflict },
     }) |case| {
         var module = try Module.init(std.testing.allocator, "general-negative.nov", case.source);
@@ -14670,12 +14691,17 @@ fn testZipBody(allocator: std.mem.Allocator, body: []const u8, diagnostic: ?Modu
     defer allocator.free(source);
     var module = try Module.init(allocator, "zip.nov", source);
     defer module.deinit();
-    errdefer if (module.diagnostics.items.len != 0 or module.source.ast.errors.len != 0) std.debug.print("zip fixture: {s}\n{any}\n", .{ body, module.diagnostics.items });
+    errdefer if (module.hasErrors()) {
+        std.debug.print("zip fixture: {s}\n{any}\n", .{ body, module.diagnostics.items });
+    };
     try std.testing.expectEqual(@as(usize, 0), module.source.ast.errors.len);
     var result = try Lowering.lower(&module);
     defer result.deinit();
     if (diagnostic) |tag| {
-        try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
+        std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len) catch |err| {
+            std.debug.print("zip rejection fixture: {s}\n{any}\n", .{ body, module.diagnostics.items });
+            return err;
+        };
         try std.testing.expectEqual(tag, module.diagnostics.items[0].tag);
         try std.testing.expect(!result.lowering_complete);
     } else {
@@ -14703,7 +14729,8 @@ test "zip iteration mixed bounded sources open indices and independent Unicode c
         "let s=loop x,y in [1],[2] {break y} else {0}\n@println(s)",
         "let sink:(value:int)={}\nsink(loop a,b in [true],[1] {break b} else {0})",
         "let s=loop x,y in [1],[2] {break y} else {@as(int,0)}\n@println(s)",
-        "let mut a=[1]\nlet copy=a\nloop x,y in copy,{a[0]=2\na} {@println(x,y)}",
+        "let mut a=[1]\nlet copy=@clone(a)\nloop x,y in copy,{a[0]=2\na} {@println(x,y)}",
+        "let mut a:[]mut int=[1]\nlet mutate=()->[]int{a[0]=2\na}\nloop x,y in a,mutate() {}",
         "let mut s=\"é\"\nloop x,y in s,{s=\"😀\"\ns} {@println(x,y)}",
     }) |body| try testZipBody(std.testing.allocator, body, null);
 }
@@ -14723,7 +14750,7 @@ test "zip iteration rejects unbounded only sources alias loans source effects an
         .{ .body = "let mut a=[1]\nloop x,&y in a,a {}", .tag = .borrow_conflict },
         .{ .body = "let mut a=[1]\nloop &x,y in a,a {}", .tag = .borrow_conflict },
         .{ .body = "let mut a=[1]\nloop x,y in a,{a[0]=2\n[3]} {}", .tag = .borrow_conflict },
-        .{ .body = "let mut a=[1]\nlet mutate=()->[]int{a=[2]\na}\nloop x,y in a,mutate() {}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nlet mutate=()->[]int{a[0]=2\na}\nloop x,y in a,[3] {let changed=mutate()\n}", .tag = .borrow_conflict },
         .{ .body = "let mut a=[1]\nlet mut b=[2]\nloop &x,&y in a,b {b=[3]}", .tag = .borrow_conflict },
         .{ .body = "loop a,i in [1],true.. {}", .tag = .literal_needs_type },
     }) |case| try testZipBody(std.testing.allocator, case.body, case.tag);
@@ -14889,7 +14916,7 @@ test "iteration continuation rejects nonunit body locals and owner effects" {
         .{ .body = "loop x in [1] : @println(y) {let y=2\n}", .tag = .unknown_name },
         .{ .body = "let mut a=[1]\nloop x in a : a+=[2] {}", .tag = .borrow_conflict },
         .{ .body = "let mut a=[1]\nloop &x in a : {a[0]=2} {}", .tag = .borrow_conflict },
-        .{ .body = "let mut a=[1]\nlet mutate=(){a=[2]}\nloop x in a : mutate() {}", .tag = .borrow_conflict },
+        .{ .body = "let mut a:[]mut int=[1]\nlet mutate=(){a[0]=2}\nloop x in a : mutate() {}", .tag = .borrow_conflict },
     }) |case| try testZipBody(std.testing.allocator, case.body, case.tag);
 }
 

@@ -366,6 +366,23 @@ pub fn arrayLoanSafe(self: *const CallEffects, body: Ir.Body, instruction: usize
 /// reads or writes of the borrowed object. Scalar-cell checks remain separate.
 pub fn arrayLoanSafeFor(self: *const CallEffects, body: Ir.Body, instruction: usize, source: Ir.ValueId) bool {
     if (self.arrayLoanSafe(body, instruction)) return true;
+    if (instruction < body.instructions.len) {
+        const op = body.instructions[instruction].op;
+        if (op == .binary and !op.binary.enum_tag and (op.binary.op == .eq or op.binary.op == .ne)) {
+            const lhs = @backingInt(op.binary.lhs);
+            const rhs = @backingInt(op.binary.rhs);
+            if (lhs >= body.instructions.len or rhs >= body.instructions.len) return false;
+            const ty = body.instructions[lhs].ty;
+            if (body.instructions[rhs].ty != ty) return false;
+            // A root hook replaces traversal. Array-bearing operands still need
+            // protection for their own reads, not just the callback's effects.
+            if (!self.containsArray(ty)) {
+                if (self.ir.getTypeEquality(ty)) |entry| if (entry.comparator) |hook| {
+                    return self.arrays.functionExclusiveSafeFor(body, source, hook);
+                };
+            }
+        }
+    }
     return self.arrays.exclusiveSafeFor(&self.flow, body, instruction, source);
 }
 
@@ -799,7 +816,7 @@ fn testTypesAndHooks(allocator: std.mem.Allocator) !void {
     const text = try ir.internConstant(.{ .ty = string, .value = .{ .string = "tag" } });
     try ir.setFunctionBody(fmt, &.{ins(string, .{ .constant = text })}, id(0));
     try ir.setTypeFormatting(enumeration, "E", fmt);
-    // Hooks are deliberately conservative even when the concrete hook is pure.
+    // Exclusive loans stay conservative; readonly loans can prove pure hooks safe.
     const wrapper = try ir.internType(.{ .record = .{ .identity = 4, .fields = &.{} } });
     try ir.setRecordFields(wrapper, &.{.{ .name = "e", .ty = enumeration, .span = span }});
     for ([_]Ir.TypeId{ enumeration, wrapper }, 0..) |ty, i| {
@@ -828,11 +845,11 @@ fn testTypesAndHooks(allocator: std.mem.Allocator) !void {
     for (safe.items) |function| try std.testing.expect(!effects.unsafe_functions[@backingInt(function)]);
     for (unsafe_.items) |function| try std.testing.expect(effects.unsafe_functions[@backingInt(function)]);
 
-    // Each hook-capable operation is independently hazardous, not just equality.
+    // Each hook invokes user code, but these concrete hooks never write arrays.
     const hooked_body = ir.getFunction(unsafe_.items[unsafe_.items.len - 1]).?.body.?;
     for (1..4) |i| {
         try std.testing.expect(!effects.instructionSafe(hooked_body, i));
-        try std.testing.expect(!effects.readInstructionSafe(hooked_body, i, &.{}));
+        try std.testing.expect(effects.readInstructionSafe(hooked_body, i, &.{}));
     }
 }
 

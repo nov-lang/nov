@@ -14141,6 +14141,36 @@ test "readonly operator source free all comparator modes structural membership e
     }
 }
 
+test "equality hook source free exclusive traversal retains rebound source under forced GC O0 O3" {
+    const library = try emitApprovedHelperSourceFree(test_gpa,
+        \\let Probe=struct{run:()->bool,
+        \\@[operator(.equal)]
+        \\let equal:(left:Probe,right:Probe)->bool=left.run()
+        \\}
+        \\let main:()={let mut source=[1,2]
+        \\let mut calls:uint=0
+        \\let callback=()->bool{source=[9]
+        \\calls+=1
+        \\true}
+        \\let probe=Probe.[run=callback]
+        \\let mut total:int=0
+        \\loop &item in source{@assert(probe==probe)
+        \\item.*+=10
+        \\total+=item.*}
+        \\@assert(calls==2 and total==23 and source==[9])}
+    );
+    defer test_gpa.free(library);
+    try runApprovedHelperHarness(library,
+        \\int main(void) {
+        \\    nov_rt_heap.collect_every_allocation = 1;
+        \\    nov_main();
+        \\    nov_gc_collect(&nov_rt_heap);
+        \\    nov_gc_shutdown(&nov_rt_heap);
+        \\    return 0;
+        \\}
+    , false);
+}
+
 test "readonly operator lowered mixed direct unary compound structural membership extrema forced GC O0 O3" {
     const library = try emitApprovedHelperSourceFree(test_gpa,
         \\let S=struct{key:int,items:[][]str,

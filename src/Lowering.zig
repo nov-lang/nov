@@ -845,12 +845,12 @@ test "union array payloads contextual and empty constructors under OOM" {
     );
 }
 
-test "union array payloads match value copies under OOM" {
+test "union array payloads match shared mutable handles under OOM" {
     try testUnionArrayPayloadsOom(
         \\let O:(T:type)->type=union{some:T,none,}
-        \\let matched:(o:O([]u8))->u8=match o{.some[xs] => {let mut copy=xs
+        \\let matched:(o:O([]mut u8))->u8=match o{.some[xs] => {let copy:[]mut u8=xs
         \\copy[0]=9
-        \\copy[0]}
+        \\xs[0]}
         \\.none=>0}
     );
 }
@@ -966,7 +966,7 @@ test "inline range payloads reject omitted bounds and nonrange payloads under OO
         .{ .body = "let f:()->U=.range[..]", .tag = .invalid_union_constructor },
         .{ .body = "let f:()->U=U.number[0..2]", .tag = .expression_type_mismatch },
         .{ .body = "let f:()->U=.number[0..=2]", .tag = .expression_type_mismatch },
-        .{ .body = "let f:()->U=.range[-1..2]", .tag = .expression_type_mismatch },
+        .{ .body = "let f:()->U=.range[-1..2]", .tag = .literal_out_of_range },
         .{ .body = "let f:()->U=.range[true..false]", .tag = .operator_not_supported },
         .{ .body = "let f:()->U={let xs=[0,1,2]\n.range[xs[0..2]]}", .tag = .expression_type_mismatch },
     }) |case| {
@@ -981,11 +981,20 @@ test "value payloads reject exact mismatches printing references and escaping ca
         .{ .source = "let U=union{f:(int)->int,}\nlet bad:(f:(uint)->uint)->U=.f[f]", .tag = .expression_type_mismatch },
         .{ .source = "let U=union{r:@TypeOf(0..1),}\nlet bad:()->U=.r[{@as(int,0)..@as(int,1)}]", .tag = .expression_type_mismatch },
         .{ .source = "let U=union{f:()->int,}\nlet bad:(u:U)=@println(u)", .tag = .unsupported_body_expression },
-        .{ .source = "let U=union{r:@TypeOf(0..1),}\nlet bad:(u:U)=@println(u)", .tag = .unsupported_body_expression },
+
         .{ .source = "let U=union{f:(int)->int,}\nlet bad:(f:(int)->int)->U={let r=&f\n.f[r]}", .tag = .unsupported_borrow },
         .{ .source = "let U=union{r:@TypeOf(0..1),}\nlet bad:()->U={let range=0..1\n.r[&range]}", .tag = .unsupported_borrow },
         .{ .source = "let U=union{f:()->int,}\nlet bad:(n:int)->U={let r=&n\n.f[()->int {r.*}]}", .tag = .unsupported_borrow },
     }) |case| try testNestedUnionRejected(case.source, case.tag);
+}
+
+test "value payloads ranges support structural printing under OOM" {
+    try testUnionArrayPayloadsOom(
+        \\let U=union{r:@TypeOf(0..1),}
+        \\let show:(u:U)=@println(u)
+        \\let main:()={show(.r[0..1])
+        \\show(.r[0..=1])}
+    );
 }
 
 test "value payloads enclosing stringify hooks opt out of structural printing under OOM" {
@@ -1049,14 +1058,14 @@ test "nested unions propagation removes exactly one layer under OOM" {
     );
 }
 
-test "nested unions array payload capture and value copies under OOM" {
+test "nested unions array payload capture and shared handles under OOM" {
     try testUnionArrayPayloadsOom(
-        \\let I=union{values:[][]int,empty,}
+        \\let I=union{values:[]mut []int,empty,}
         \\let U=union{inner:I,empty,}
         \\let make:()->U=.inner[.values[[[1],[2]]]]
-        \\let read:(u:U)->int=match u{.inner[inner] => match inner{.values[xs] => {let mut copy=xs
+        \\let read:(u:U)->int=match u{.inner[inner] => match inner{.values[xs] => {let copy:[]mut []int=xs
         \\copy[0]=[9]
-        \\copy[0][0]}
+        \\xs[0][0]}
         \\.empty=>0}
         \\.empty=>0}
         \\let copies:()={let seed=make()
@@ -1229,7 +1238,7 @@ test "storable fields closure snapshots shared cells union copies and exact repl
         \\let Range=@TypeOf(0..1)
         \\let R=struct{callback:()->int,payload:U,bounds:Range,}
         \\let main:()={let mut n:int=1
-        \\let mut xs:[]int=[1]
+        \\let xs:[]mut int=[1]
         \\let mut r=R.[callback=()->int {n+=1
         \\n+xs[0]},payload=.values[[[1]]],bounds=0..3]
         \\xs[0]=9
@@ -1243,7 +1252,7 @@ test "storable fields closure snapshots shared cells union copies and exact repl
         \\r.bounds=1..=3
         \\let mut total:uint=0
         \\loop i in r.bounds {total+=i}
-        \\@assert(a==3 and b==4 and total==6)
+        \\@assert(a==11 and b==12 and total==6)
         \\match saved{.values[v] => @assert(v[0][0]==1)
         \\.none=>@assert(false)}}
     );
@@ -1347,6 +1356,7 @@ test "nested unions readonly rejects inner enum tag and unexpected payload under
 fn testNestedUnionRejected(source: []const u8, tag: Module.Diagnostic.Tag) !void {
     var module = try Module.init(std.testing.allocator, "nested-union-errors.nov", source);
     defer module.deinit();
+    errdefer std.debug.print("rejection fixture {s}: diagnostics {any}, parse {any}\n", .{ source, module.diagnostics.items, module.source.ast.errors });
 
     var result = try lower(&module);
     defer result.deinit();
@@ -1379,7 +1389,7 @@ fn testAnonymousCanonicalCompilation(allocator: std.mem.Allocator) !void {
         \\let main:()={let a:A=lib.make()
         \\let x:X=Y.[value=a]
         \\let empty=.[]
-        \\let mut v=.[values=[1,2]]
+        \\let mut v=.[values=@as([]mut int,[1,2])]
         \\let copy=v
         \\v.values[0]=3
         \\let n=a.a
@@ -1587,7 +1597,7 @@ test "anonymous structs TypeOf writable fields nested arrays and mutable referen
         \\let A=@TypeOf({let mut r=.[a=1]
         \\r.a=2
         \\r})
-        \\let B=@TypeOf({let mut r=.[inner=.[a=1],values=[1]]
+        \\let B=@TypeOf({let mut r=.[inner=.[a=1],values=@as([]mut int,[1])]
         \\r.inner.a=2
         \\r.values[0]=3
         \\r})
@@ -1726,7 +1736,7 @@ test "numbered fields select computed callbacks before captured argument mutatio
 
 test "numbered fields reads writes nested arrays references copies and callbacks under OOM" {
     try testUnionArrayPayloadsOom(
-        \\let P=@TypeOf(.[@as(u8,1),.[2,[3]]])
+        \\let P=@TypeOf(.[@as(u8,1),.[2,@as([]mut int,[3])]])
         \\let Alias=P
         \\let first:(pair:`T)->u8=pair.0
         \\let main:()={let mut r:Alias=.[1,.[2,[3]]]
@@ -1765,7 +1775,7 @@ fn testNumberedReadOnly(allocator: std.mem.Allocator) !void {
         \\let effect:()->u8=1
         \\let id:(x:`T)->`T=x
         \\let A=@TypeOf(.[effect(),true].0)
-        \\let B=@TypeOf({let mut r=.[@as(u8,1),.[[2]]]
+        \\let B=@TypeOf({let mut r=.[@as(u8,1),.[@as([]mut int,[2])]]
         \\r.0=2
         \\r.1.0[0]=3
         \\let p=&r
@@ -1823,7 +1833,7 @@ test "numbered fields reject nonpositional owners and out of range selectors at 
 
 fn testNumberedCopies(allocator: std.mem.Allocator) !void {
     var module = try Module.init(allocator, "numbered-copies.nov",
-        \\let main:()={let mut r=.[[1],.[2]]
+        \\let main:()={let mut r=.[@as([]mut int,[1]),.[2]]
         \\let copy=r
         \\let values=r.0
         \\r.0[0]=3
@@ -1838,28 +1848,45 @@ fn testNumberedCopies(allocator: std.mem.Allocator) !void {
     try sema.ir.verify();
     var copies: usize = 0;
     var stores: usize = 0;
-    for (sema.ir.functions.items[0].body.?.instructions) |instruction| switch (instruction.op) {
-        .array_clone => copies += 1,
+    var sets: usize = 0;
+    const body = sema.ir.functions.items[0].body.?;
+    for (body.instructions) |instruction| switch (instruction.op) {
+        .array_clone, .value_clone => copies += 1,
+        .array_set => |set| {
+            sets += 1;
+            try std.testing.expect(body.instructions[@backingInt(set.array)].op == .field_read);
+        },
         .field_store => stores += 1,
         .array_index => return error.TestUnexpectedResult,
         else => {},
     };
-    // Whole-owner copies and selected array values retain the normal copy path.
-    try std.testing.expect(copies >= 2);
-    try std.testing.expectEqual(@as(usize, 2), stores);
+    // Record copies retain array handles; element mutation does not write the
+    // selected handle back into the owner record.
+    try std.testing.expectEqual(@as(usize, 0), copies);
+    try std.testing.expectEqual(@as(usize, 1), sets);
+    try std.testing.expectEqual(@as(usize, 1), stores);
 }
 
-test "numbered fields preserve aggregate and selected array copy operations under OOM" {
+test "numbered fields preserve aggregate values and share selected array handles under OOM" {
     try testNumberedCopies(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNumberedCopies, .{});
 }
 
-test "numbered fields retain exact writes immutable captures loans and unsupported field borrows" {
+test "numbered fields support local field borrows under OOM" {
+    try testUnionArrayPayloadsOom(
+        \\let main:()={let mut r=.[1]
+        \\let p=&r.0
+        \\p.*=2
+        \\@assert(r.0==2)}
+    );
+}
+
+test "numbered fields retain exact writes immutable captures loans and reject borrow escapes" {
     for ([_]struct { source: []const u8, tag: Module.Diagnostic.Tag }{
         .{ .source = "let main:()={let r=.[1]\nr.0=2}", .tag = .immutable_assignment },
         .{ .source = "let main:()={let mut r=.[@as(u8,1)]\nr.0=true}", .tag = .literal_type_mismatch },
         .{ .source = "let main:(n:u16)={let mut r=.[@as(u8,1)]\nr.0=n}", .tag = .expression_type_mismatch },
-        .{ .source = "let main:()={let mut r=.[1]\nlet p=&r.0\n}", .tag = .unsupported_borrow },
+        .{ .source = "let main:()={let mut r=.[1]\nlet p=&r.0\nlet escaped=.[value=p]\n}", .tag = .unsupported_type },
         .{ .source = "let A=@TypeOf({let r=.[1]\nr.0=2\nr})", .tag = .immutable_assignment },
         .{ .source = "let A=@TypeOf({let mut r=.[1]\nr.0=true\nr})", .tag = .literal_type_mismatch },
         .{ .source = "let main:()={let r=.[1]\nlet write=(){r.0=2}\nwrite()}", .tag = .immutable_assignment },
@@ -2210,6 +2237,14 @@ test "default printing lowers without nominal hooks or global overload lookup" {
     }
 }
 
+test "nominal records support nested aggregate membership under OOM" {
+    try testUnionArrayPayloadsOom(
+        \\let A=struct{x:int,}
+        \\let contains:(a:[][]A)->bool=a in [a]
+        \\let main:()={@println(contains([[A.[x=1]]]))}
+    );
+}
+
 test "nominal records reject mismatches malformed constructors defaults fields and printing signatures" {
     const Case = struct { source: []const u8, tag: Module.Diagnostic.Tag };
     for ([_]Case{
@@ -2233,7 +2268,7 @@ test "nominal records reject mismatches malformed constructors defaults fields a
         .{ .source = "let A=struct{x:B,}\nlet B=struct{x:A,}", .tag = .record_layout_cycle },
         .{ .source = "let A=struct{x:int,}\nlet f:(a:A)={a.x=1}", .tag = .immutable_assignment },
         .{ .source = "let A=struct{x:int,}\nlet f:(a:A)->int=a.y", .tag = .unknown_field },
-        .{ .source = "let A=struct{x:int,}\nlet f:(a:[][]A)->bool=a in [a]", .tag = .operator_not_supported },
+        .{ .source = "let A=struct{x:int,}\nlet B=struct{x:int,}\nlet f:(a:[][]A,b:[][]B)->bool=a in [b]", .tag = .expression_type_mismatch },
 
         .{ .source = "let A=struct{\nlet B=struct{x:int,}\n}", .tag = .unsupported_declaration },
         .{ .source = "let int=struct{}", .tag = .unsupported_shadowing },
@@ -2863,11 +2898,11 @@ test "string compound reuses binary add with old load before RHS replacement" {
     try sema.ir.verify();
 }
 
-test "indexed compounds reuse one snapshot and index with old read before RHS" {
+test "indexed compounds reuse one handle and index with old read before RHS" {
     var module = try Module.init(std.testing.allocator, "compound.nov",
         \\let index: () -> int = -1
         \\let rhs: () -> int = 3
-        \\let main: () -> void = {let mut a: []int = [10, 20]
+        \\let main: () -> void = {let mut a: []mut int = [10, 20]
         \\    a[index()] += rhs()}
     );
     defer module.deinit();
@@ -2880,6 +2915,7 @@ test "indexed compounds reuse one snapshot and index with old read before RHS" {
     var calls: usize = 0;
     var sets: usize = 0;
     for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+        .array_clone, .value_clone => return error.UnexpectedImplicitClone,
         .call => {
             calls += 1;
             try std.testing.expectEqual(calls == 2, read != null);
@@ -2887,7 +2923,7 @@ test "indexed compounds reuse one snapshot and index with old read before RHS" {
         .array_index => |r| {
             try std.testing.expect(read == null);
             try std.testing.expectEqual(@as(usize, 1), calls);
-            try std.testing.expect(body.instructions[@backingInt(r.array)].op == .array_clone);
+            try std.testing.expect(body.instructions[@backingInt(r.array)].op == .local_load);
             try std.testing.expect(body.instructions[@backingInt(r.index)].op == .call);
             try std.testing.expect(@backingInt(r.array) < @backingInt(r.index));
             read = @fromBackingInt(@intCast(i));
@@ -2902,8 +2938,10 @@ test "indexed compounds reuse one snapshot and index with old read before RHS" {
             try std.testing.expectEqual(read.?, binary.lhs);
             try std.testing.expect(@backingInt(read.?) < @backingInt(binary.rhs));
             try std.testing.expectEqual(@as(usize, 2), calls);
-            try std.testing.expect(body.instructions[i + 1].op == .local_store);
-            try std.testing.expectEqual(@as(Ir.ValueId, @fromBackingInt(@intCast(i))), body.instructions[i + 1].op.local_store.value);
+            for (body.instructions[i + 1 ..]) |later| switch (later.op) {
+                .local_store, .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+                else => {},
+            };
         },
         else => {},
     };
@@ -3359,9 +3397,20 @@ fn testClosureRejection(allocator: std.mem.Allocator, source: []const u8) !void 
         return err;
     };
     defer result.deinit();
+    if (!module.hasErrors()) std.debug.print("unexpectedly accepted closure fixture: {s}\n", .{source});
     try std.testing.expect(module.hasErrors());
     try std.testing.expect(!result.lowering_complete);
     try std.testing.expectEqual(@as(usize, 0), result.ir.functions.items.len);
+}
+
+test "closures allow lexical shadowing without changing outer values under OOM" {
+    try testUnionArrayPayloadsOom(
+        \\let main:()={let n:int=1
+        \\let parameter=(n:int)->int {n}
+        \\let local=()->int {let n:int=2
+        \\n}
+        \\@assert(parameter(3)==3 and local()==2 and n==1)}
+    );
 }
 
 test "closures reject borrowed captures recursion inferred parameters foreign ABI and unsupported containers under OOM" {
@@ -3379,11 +3428,11 @@ test "closures reject borrowed captures recursion inferred parameters foreign AB
         "let main:()={let a:[]()->int=[]\n@println(a)}",
         "let main:()={let mut n:int=0\nlet f=()->int {n}\nlet b=&n\n@println(f(),b.*)}",
         "let main:()={let mut n:int=0\nlet b=&n\nlet f=()->int {n}\n@println(b.*)}",
-        "let main=(){let n:int=1\nlet f=(n:int)->int {n}\n}",
-        "let main=(){let n:int=1\nlet f=()->int {let n:int=2\nn}\n}",
-        "let main=(){let mut values:[]int=[1]\nlet change=(){values[0]+=1}\nloop item in values {change()}}",
-        "let main=(){let mut values:[]int=[1]\nlet change=(){values[0]+=1}\nloop &item in values {change()\nitem.*+=1}}",
-        "let main=(){let mut values:[]int=[1]\nloop &item in values {let read=()->int {item.*}\n}}",
+        "let main=(){let n:int=1\nlet f=(n:int,n:int)->int {n}\n}",
+        "let main=(){let n:int=1\nlet f=()->int {let n:int=2\nlet n:int=3\nn}\n}",
+        "let main=(){let mut values:[]mut int=[1]\nlet change=(){values[0]+=1}\nloop item in values {change()}}",
+        "let main=(){let mut values:[]mut int=[1]\nlet change=(){values[0]+=1}\nloop &item in values {change()\nitem.*+=1}}",
+        "let main=(){let mut values:[]mut int=[1]\nloop &item in values {let read=()->int {item.*}\n}}",
     }) |source| {
         try testClosureRejection(std.testing.allocator, source);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testClosureRejection, .{source});
@@ -4079,6 +4128,7 @@ fn testLateGenericLayout(allocator: std.mem.Allocator, source: []const u8, expec
         try std.testing.expectEqual(expected == null, result.lowering_complete);
         if (expected) |tag| {
             try std.testing.expectEqual(@as(usize, 0), result.ir.functions.items.len);
+            if (module.diagnostics.items.len != 1) std.debug.print("late layout fixture {s}: {any}\n", .{ source, module.diagnostics.items });
             try std.testing.expectEqual(@as(usize, 1), module.diagnostics.items.len);
             const diagnostic = module.diagnostics.items[0];
             try std.testing.expectEqual(tag, diagnostic.tag);
@@ -4218,7 +4268,7 @@ test "static borrowing verified capability types owner paths index and regions s
     instructions[read] = old_read;
     const old_start = instructions[start];
     instructions[start].op.borrow_start.index = null;
-    try std.testing.expectError(error.OperandTypeMismatch, result.ir.verify());
+    try std.testing.expectError(error.InvalidOperation, result.ir.verify());
     instructions[start] = old_start;
     instructions[start].op.borrow_start.index = @fromBackingInt(@intCast(reserve));
     try std.testing.expectError(error.OperandTypeMismatch, result.ir.verify());
@@ -4304,40 +4354,43 @@ test "static borrowing verifier rejects well typed forged owner access and sibli
     try result.ir.verify();
 }
 
-test "append RHS projects only final reads and keeps assignment snapshots" {
+test "append RHS and assignments retain shared handles without implicit clones" {
     for ([_][]const u8{
-        "let main:()={let mut a:[]int=[1]\na+=a\nlet b=a\na=b}",
-        "let L=struct{a:[]int,}\nlet T=struct{leaf:L,}\nlet main:()={let mut a=T.[leaf=L.[a=[1]]]\na.leaf.a+=a.leaf.a\nlet b=a.leaf.a\na.leaf.a=b}",
-        "let L=struct{a:[]int,}\nlet main:()={let mut a=L.[a=[1]]\nlet r=&a\nr.*.a+=r.*.a\nlet b=r.*.a\nr.*.a=b}",
-        "let L=struct{a:[]int,}\nlet main:()={let mut a=[L.[a=[1]]]\nlet r=&a[0]\nr.*.a+=r.*.a\nlet b=r.*.a\nr.*.a=b}",
+        "let main:()={let mut a:[]mut int=[1]\na+=a\nlet b:[]mut int=a\na=b}",
+        "let L=struct{a:[]mut int,}\nlet T=struct{leaf:L,}\nlet main:()={let mut a=T.[leaf=L.[a=[1]]]\na.leaf.a+=a.leaf.a\nlet b:[]mut int=a.leaf.a\na.leaf.a=b}",
+        "let L=struct{a:[]mut int,}\nlet main:()={let mut a=L.[a=[1]]\nlet r=&a\nr.*.a+=r.*.a\nlet b:[]mut int=r.*.a\nr.*.a=b}",
+        "let L=struct{a:[]mut int,}\nlet main:()={let mut a=[L.[a=[1]]]\nlet r=&a[0]\nr.*.a+=r.*.a\nlet b:[]mut int=r.*.a\nr.*.a=b}",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "append-rhs-ir.nov", source);
         defer module.deinit();
         var result = try lower(&module);
         defer result.deinit();
+        if (!result.lowering_complete) std.debug.print("append fixture {s}: {any}\n", .{ source, module.diagnostics.items });
         try std.testing.expect(result.lowering_complete);
         const body = result.ir.functions.items[0].body.?;
         var appends: usize = 0;
         var snapshots: usize = 0;
         for (body.instructions) |instruction| switch (instruction.op) {
-            .array_append => |append| {
+            .array_extend => |extend| {
                 appends += 1;
-                try std.testing.expect(body.instructions[@backingInt(append.lhs)].op == .array_clone);
-                const rhs = body.instructions[@backingInt(append.rhs)].op;
+                const lhs = body.instructions[@backingInt(extend.array)].op;
+                try std.testing.expect(lhs == .local_load or lhs == .field_read or lhs == .borrow_read);
+                const rhs = body.instructions[@backingInt(extend.rhs)].op;
                 try std.testing.expect(rhs == .local_load or rhs == .field_read or rhs == .borrow_read);
+                try std.testing.expect(@backingInt(extend.array) < @backingInt(extend.rhs));
+                try std.testing.expect(result.ir.getType(instruction.ty).? == .void);
             },
-            .array_clone => snapshots += 1,
+            .array_clone, .value_clone => snapshots += 1,
             else => {},
         };
         try std.testing.expectEqual(@as(usize, 1), appends);
-        // Pre-RHS LHS, ordinary value binding, and plain assignment each detach.
-        try std.testing.expectEqual(@as(usize, 3), snapshots);
+        try std.testing.expectEqual(@as(usize, 0), snapshots);
         try result.ir.verify();
     }
 }
 
-test "static borrowing normal array loads clone immediately before later borrow effects" {
-    var module = try Module.init(std.testing.allocator, "borrow-snapshot-ir.nov", "let R=struct{x:int=0,}\nlet main:()={let mut a=[R.[],R.[]]\nlet before=a\nlet value=a[{let r=&a[0]\nr.*.x=9\n0}]\na+={let r=&a[0]\nr.*.x=8\n[R.[]]}\na[{let r=&a[0]\nr.*.x=7\n1}]={let r=&a[0]\nr.*.x=6\nR.[]}\n@println(value.x,before[0].x,a[0].x)}");
+test "static borrowing normal array loads retain handles before later borrow effects" {
+    var module = try Module.init(std.testing.allocator, "borrow-snapshot-ir.nov", "let R=struct{x:int=0,}\nlet main:()={let mut a=[R.[],R.[]]\nlet before=a\nlet value=a[{let r=&a[0]\nr.*.x=9\n0}]\na+={let r=&a[0]\nr.*.x=8\n@as([]mut R,[R.[]])}\na[{let r=&a[0]\nr.*.x=7\n1}]={let r=&a[0]\nr.*.x=6\nR.[]}\n@println(value.x,before[0].x,a[0].x)}");
     defer module.deinit();
     var result = try lower(&module);
     defer result.deinit();
@@ -4349,36 +4402,49 @@ test "static borrowing normal array loads clone immediately before later borrow 
     var updates: usize = 0;
     var appends: usize = 0;
     for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+        .array_clone, .value_clone => snapshots += 1,
         .local_load => {
             if (result.ir.getType(instruction.ty).? != .array) continue;
             loads += 1;
-            const next = body.instructions[i + 1];
-            if (next.op == .array_clone) {
-                snapshots += 1;
-                try std.testing.expectEqual(@as(Ir.ValueId, @fromBackingInt(@intCast(i))), next.op.array_clone);
-            }
         },
         .array_index => |access| {
             const base = body.instructions[@backingInt(access.array)].op;
-            try std.testing.expect(base == .array_clone or base == .local_load);
+            try std.testing.expect(base == .local_load);
         },
         .array_set => |update| {
             updates += 1;
-            try std.testing.expect(body.instructions[@backingInt(update.array)].op == .array_clone);
+            try std.testing.expect(body.instructions[@backingInt(update.array)].op == .local_load);
+            try std.testing.expect(@backingInt(update.array) < @backingInt(update.index));
+            try std.testing.expect(@backingInt(update.index) < @backingInt(update.value));
+            var effects: usize = 0;
+            for (body.instructions[@backingInt(update.array) + 1 .. @backingInt(update.value)]) |earlier| {
+                if (earlier.op == .borrow_reserve) effects += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 2), effects);
+            for (body.instructions[i + 1 ..]) |later| switch (later.op) {
+                .local_store, .field_store, .borrow_store => return error.UnexpectedHandleWriteback,
+                else => {},
+            };
         },
-        .array_append => |append| {
+        .array_extend => |extend| {
             appends += 1;
-            try std.testing.expect(body.instructions[@backingInt(append.lhs)].op == .array_clone);
+            try std.testing.expect(body.instructions[@backingInt(extend.array)].op == .local_load);
+            try std.testing.expect(@backingInt(extend.array) < @backingInt(extend.rhs));
+            var effects: usize = 0;
+            for (body.instructions[@backingInt(extend.array) + 1 .. @backingInt(extend.rhs)]) |earlier| {
+                if (earlier.op == .borrow_reserve) effects += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 1), effects);
         },
         .borrow_reserve => |owner| {
             reservations += 1;
-            // Borrowing names the actual owner slot, never one of these copies.
+            // Reservations name owner slots; ordinary reads keep shared handles.
             try std.testing.expect(body.instructions[@backingInt(owner)].op == .local_slot);
         },
         else => {},
     };
     try std.testing.expect(loads > snapshots);
-    try std.testing.expectEqual(@as(usize, 4), snapshots);
+    try std.testing.expectEqual(@as(usize, 0), snapshots);
     try std.testing.expectEqual(@as(usize, 4), reservations);
     try std.testing.expectEqual(@as(usize, 1), updates);
     try std.testing.expectEqual(@as(usize, 1), appends);

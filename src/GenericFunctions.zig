@@ -1256,6 +1256,9 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
         \\let same:(x:`T,y:`T)->`T=x
         \\let first:(x:[]mut `T)->`T=x[0]
         \\let sliced:(x:[]mut `T)->@TypeOf(x)=x[..]
+        \\let slicedLocal:(x:[]mut `T)->`T={let view=x[..]
+        \\view[0]}
+        \\let view:@TypeOf(@as([]mut int,[])[..])
         \\let contains:(x:[]mut `T,y:`T)->bool=y in x
         \\let minimum:(x:[]mut `T)->`T=@min(x)
         \\let literal:(x:`T)->[]`T=[x]
@@ -1288,7 +1291,8 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
         .{ .name = "same", .argument = mutable, .second = readonly, .result = null },
         .{ .name = "same", .argument = readonly_function, .second = mutable_function, .result = null },
         .{ .name = "first", .argument = mutable, .result = integer },
-        .{ .name = "sliced", .argument = mutable, .result = mutable },
+        .{ .name = "sliced", .argument = mutable, .result = null },
+        .{ .name = "slicedLocal", .argument = mutable, .result = integer },
         .{ .name = "contains", .argument = mutable, .second = integer, .result = boolean },
         .{ .name = "minimum", .argument = mutable, .result = integer },
         .{ .name = "literal", .argument = integer, .result = readonly },
@@ -1300,9 +1304,16 @@ fn testArrayCapabilityQueries(allocator: std.mem.Allocator) !void {
             .{ .ty = case.second, .span = ref.span() },
         };
         const args = arguments[0..if (case.second != null) @as(usize, 2) else 1];
-        try std.testing.expectEqual(case.result, try probeResult(&module, &ir, ref, args, ref.span()));
+        const result = try probeResult(&module, &ir, ref, args, ref.span());
+        std.testing.expectEqual(case.result, result) catch |err| {
+            std.debug.print("array capability probe {s}: argument {any}, second {any}\n", .{ case.name, case.argument, case.second });
+            return err;
+        };
         try std.testing.expectEqual(case.result, try probeDefaultResult(&module, &ir, ref, args, ref.span()));
     }
+    const view_node = module.source.ast.decl(module.getDeclaration(module.lookup("view").?).?.node).ast.type_node;
+    const view = try ir.internType(.{ .array_view = integer });
+    try std.testing.expectEqual(@as(?Ir.TypeId, view), try TypeResolver.resolve(&module, &ir, view_node));
     const signature_ref: Ref = .{ .module = &module, .id = module.lookup("signature").? };
     const signature = (try queryFunction(&module, &ir, signature_ref, signature_ref.span())).?;
     const function = ir.getType(signature).?.function;

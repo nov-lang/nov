@@ -2453,7 +2453,7 @@ fn addOperatorCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *
 }
 
 fn addEqualityCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.Build.Step) void {
-    addArrayValueHelperCliTests(b, exe, test_step, "equality.nov", @embedFile("tests/equality.nov"), "Arrays: true\nSame user: true\nMembership: true\n", "PASS arrays_nested_values_and_membership\nPASS records_unions_enums_and_anonymous_values\nPASS overrides_apply_recursively_and_inequality_negates\nPASS enum_and_union_overrides\nPASS ieee_float_equality\nPASS hook_order_shortcircuit_snapshots_and_queries\n6 passed; 0 failed; 6 total\n");
+    addArrayValueHelperCliTests(b, exe, test_step, "equality.nov", @embedFile("tests/equality.nov"), "Arrays: true\nSame user: true\nMembership: true\n", "PASS arrays_nested_values_and_membership\nPASS records_unions_enums_and_anonymous_values\nPASS overrides_apply_recursively_and_inequality_negates\nPASS enum_and_union_overrides\nPASS ieee_float_equality\nPASS hooks_preserve_exclusive_snapshots_during_handle_rebinding\nPASS hook_order_shortcircuit_snapshots_and_queries\n7 passed; 0 failed; 7 total\n");
     const fixtures = b.addWriteFiles();
     const library = fixtures.addCopyDirectory(b.path("lib"), "lib", .{});
     _ = fixtures.add("models.nov",
@@ -2516,7 +2516,9 @@ fn addEqualityCliTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *
         "let Fake=enum{equal,}\nlet S=struct{\n@[operator(Fake.equal)]\nlet bad:(a:S,b:S)->bool=true\n}\nlet main:()={}",
         "let S=struct{\n@[operator(.index)]\nlet bad:(a:S,b:S)->S=S.[]\n}\nlet main:()={}",
         "let models=@import(\"models.nov\")\nlet main:()=@println(models.Secret.[id=1]==models.Secret.[id=1])",
-        "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet same:(a:S,b:S)->bool=a.f()\n}\nlet main:()={let mut xs=[1,2]\nlet change=()->bool{xs=[9]\ntrue}\nlet a=S.[f=change]\nloop &x in xs{@assert(a==a)\n@println(x.*)}}",
+        "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet same:(a:S,b:S)->bool=a.f()\n}\nlet main:()={let mut xs=[1,2]\nlet change=()->bool{xs[0]=9\ntrue}\nlet a=S.[f=change]\nloop &x in xs{@assert(a==a)\n@println(x.*)}}",
+        "let S=struct{f:()->bool,\n@[operator(.equal)]\nlet same:(a:S,b:S)->bool=a.f()\n}\nlet main:()={let mut xs=[1,2]\nlet read=()->bool{xs[0]==1}\nlet a=S.[f=read]\nloop &x in xs{@assert(a==a)\n@println(x.*)}}",
+        "@[extern]\nlet unknown:()->bool\nlet S=struct{f:()->bool,\n@[operator(.equal)]\nlet same:(a:S,b:S)->bool=a.f()\n}\nlet main:()={let mut xs=[1,2]\nlet a=S.[f=unknown]\nloop &x in xs{@assert(a==a)\n@println(x.*)}}",
     }, 0..) |source, i| {
         const path = b.fmt("bad-equality-{d}.nov", .{i});
         _ = fixtures.add(path, source);

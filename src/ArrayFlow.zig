@@ -662,6 +662,16 @@ pub fn exclusiveSafeFor(self: *const ArrayFlow, callable: *const CallableFlow, b
     return true;
 }
 
+pub fn functionExclusiveSafeFor(self: *const ArrayFlow, body: Ir.Body, source: Ir.ValueId, function: Ir.FunctionId) bool {
+    const target = @backingInt(function);
+    if (target >= self.functions.len or self.unsafe_functions[target]) return false;
+    const n = self.sourceNode(body, source) orelse return false;
+    for (self.set(n), self.writeSet(target), self.readSet(target)) |origin, written, read_| {
+        if (origin and (written or read_)) return false;
+    }
+    return true;
+}
+
 pub fn functionReadSafeFor(self: *const ArrayFlow, body: Ir.Body, source: Ir.ValueId, function: Ir.FunctionId) bool {
     const target = @backingInt(function);
     if (target >= self.functions.len or self.unsafe_functions[target]) return false;
