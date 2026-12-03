@@ -302,6 +302,27 @@ passes 22/22 including its root, and executable/formatting/diff checks pass.
 Source enforcement remains disabled until general callable flow, borrowed-capture
 lifetimes and mutable-environment migration are integrated.
 
+Compatible callable-flow integration: rebinding and branch/loop result merges
+now accept different known targets when their transfer, one-shot and cloning
+policies agree. Rebinding initializes the destination owner and invalidates retained
+snapshots. Selected result edges transfer the appropriate environment; terminal
+arms do not. This permits restoring a consumed callable, independent old/new
+owners, fresh loop replacements and compatible copied/owned result merges.
+
+This is deliberately not general per-path callable target flow: a slot or merge
+must have one uniform ownership/callability policy. Mixing copyable and owning
+environments, unknown targets, callable parameters/returns, borrowed environments
+and mutable captured cells still reject staged analysis. A later assignment cannot
+grant earlier one-shot values copy/reuse permission. Compatible copied closures
+remain reusable/clonable; owning merged closures remain unclonable.
+
+Three new tests cover source rebinding, CFG restoration/zero-trip paths, independent
+aliases, selected/nested/terminal branch and loop results, mixed-policy rejection,
+verified publication and exhaustive allocation failures. All 24 producer tests and
+10 CFG move tests pass in Debug/ReleaseSafe. All 135 IR tests and 45 borrow tests
+pass in ReleaseSafe; producer discovery passes 25/25 including its root, and the
+executable/formatting/diff checks pass. No source ownership switch is enabled.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

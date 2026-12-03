@@ -48,7 +48,7 @@ pub const Conflict = struct {
 };
 
 /// Opt-in whole-place access producer. Owned merges transfer selected yields
-/// on their incoming edges. Known immutable callable values carry capture-aware
+/// on their incoming edges. Known compatible callable values carry capture-aware
 /// ownership. Indexed/union transfers and unresolved borrows/callable flows reject.
 /// The caller must structurally verify the body first. This does not enable the
 /// new source semantics or replace the separate borrow proof.
@@ -67,7 +67,6 @@ pub const AccessProducer = struct {
     callables: std.AutoHashMapUnmanaged(usize, KnownCallable) = .empty,
 
     const KnownCallable = struct {
-        function: Ir.FunctionId,
         transfer: Ownership.Transfer,
         one_shot: bool = false,
         cloneable: bool = true,
@@ -76,6 +75,17 @@ pub const AccessProducer = struct {
     fn callable(self: *const AccessProducer, value: Ir.ValueId) !KnownCallable {
         const place = self.values[@backingInt(value)] orelse return error.UnresolvedOwnership;
         return self.callables.get(place) orelse error.UnresolvedOwnership;
+    }
+
+    fn mergeCallable(self: *const AccessProducer, current: ?KnownCallable, value: Ir.ValueId) !KnownCallable {
+        const incoming = try self.callable(value);
+        if (current) |previous| {
+            // A place has one availability policy. Mixing copyable and owning
+            // environments needs per-edge value-dependent ownership, not a
+            // blanket copy permission or an accidental lexical last-writer win.
+            if (!std.meta.eql(previous, incoming)) return error.UnresolvedOwnership;
+        }
+        return incoming;
     }
 
     pub fn deinit(self: *AccessProducer) void {
@@ -247,7 +257,9 @@ pub const AccessProducer = struct {
                 },
                 .local_store => |store| {
                     const place = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
-                    if (ir.getType(self.places.items[place].ty).? == .function) return error.UnresolvedOwnership;
+                    if (ir.getType(self.places.items[place].ty).? == .function) {
+                        _ = try self.mergeCallable(try self.callable(store.slot), store.value);
+                    }
                     const in_place = body.instructions[@backingInt(store.value)].op == .array_set and self.values[@backingInt(store.value)] == place;
                     if (!in_place) {
                         try self.consume(store.value);
@@ -331,7 +343,7 @@ pub const AccessProducer = struct {
                         },
                         .shared, .exclusive => return error.UnsupportedOwnershipOperation,
                     };
-                    known_callable = .{ .function = closure.function, .transfer = summary.transfer, .one_shot = summary.one_shot, .cloneable = summary.cloneable };
+                    known_callable = .{ .transfer = summary.transfer, .one_shot = summary.one_shot, .cloneable = summary.cloneable };
                 },
                 .call => |call| {
                     const callee = try self.callable(call.callee);
@@ -343,7 +355,7 @@ pub const AccessProducer = struct {
                 },
                 .function_ref => |function| {
                     if (ir.getFunction(function).?.captures.len != 0) return error.UnresolvedOwnership;
-                    known_callable = .{ .function = function, .transfer = .copy };
+                    known_callable = .{ .transfer = .copy };
                 },
                 .value_clone, .array_clone => |value| {
                     try self.read(at, value);
@@ -360,18 +372,34 @@ pub const AccessProducer = struct {
                     try self.read(at, binary.rhs);
                 },
                 .branch => |branch| {
-                    if (ownership.get(instruction.ty).transfer() == .move) {
+                    if (ir.getType(instruction.ty).? == .function) {
+                        if (!Ir.terminates(body, branch.then_value)) known_callable = try self.mergeCallable(known_callable, branch.then_value);
+                        if (branch.else_value) |value| {
+                            if (!Ir.terminates(body, value)) known_callable = try self.mergeCallable(known_callable, value);
+                        }
+                    }
+                    const transfer = if (known_callable) |facts| facts.transfer else ownership.get(instruction.ty).transfer();
+                    if (transfer == .move or known_callable != null) {
                         // Both empty arms share one indistinguishable edge. The
                         // CFG must distinguish those choices before owning yields
                         // can be attached without consuming both alternatives.
-                        if (branch.then_start == i) return error.UnsupportedOwnershipOperation;
+                        if (branch.then_start == i and transfer == .move) return error.UnsupportedOwnershipOperation;
                         try self.yieldEdges(body, edges, branch.then_value, branch.then_start, branch.else_start, i);
                         if (branch.else_value) |value|
                             try self.yieldEdges(body, edges, value, branch.else_start, i, i);
                     }
                 },
                 .loop => |loop| {
-                    if (ownership.get(instruction.ty).transfer() == .move) {
+                    if (ir.getType(instruction.ty).? == .function) {
+                        for (body.instructions[loop.condition_start..i], loop.condition_start..) |candidate, index| {
+                            if (candidate.op != .loop_break or Ir.enclosingLoop(body, index) != i) continue;
+                            if (candidate.op.loop_break) |value| known_callable = try self.mergeCallable(known_callable, value);
+                        }
+                        if (loop.else_value) |value| {
+                            if (!Ir.terminates(body, value)) known_callable = try self.mergeCallable(known_callable, value);
+                        }
+                    }
+                    if ((if (known_callable) |facts| facts.transfer else ownership.get(instruction.ty).transfer()) == .move or known_callable != null) {
                         if (loop.else_value) |value|
                             try self.yieldEdges(body, edges, value, loop.else_start.?, i, i);
                     }
@@ -718,6 +746,47 @@ test "callable ownership producer transfers captures aliases and one shot calls 
     try testSource(std.testing.allocator, "let main: () = {let items = [1]\nlet f = (n: int) -> []int {items}\n@println(f({let g = f\n1}))}", true);
 }
 
+test "callable ownership producer compatible rebinding restores owners across branches and loops" {
+    const prefix = "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut f = () -> []int {a}\n";
+    const cases = [_]struct { body: []const u8, conflict: bool }{
+        .{ .body = "@println(f())\nf = () -> []int {b}\n@println(f())", .conflict = false },
+        .{ .body = "f = () -> []int {b}\n@println(f(), f())", .conflict = true },
+        .{ .body = "if flag {f = () -> []int {b}}\n@println(f())", .conflict = false },
+        .{ .body = "@println(f())\nif flag {f = () -> []int {b}}\n@println(f())", .conflict = true },
+        .{ .body = "let g = f\nf = () -> []int {b}\n@println(g(), f())", .conflict = false },
+        .{ .body = "loop flag {let c = [3]\nf = () -> []int {c}\n@println(f())}", .conflict = false },
+        .{ .body = "loop flag {f = () -> []int {b}\n@println(f())}", .conflict = true },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body, "\n}" });
+        defer std.testing.allocator.free(source);
+        try testSource(std.testing.allocator, source, case.conflict);
+    }
+    try testSource(std.testing.allocator, "let main: () = {let n = 1\nlet mut f = () -> int {n}\nlet g = @clone(f)\nf = () -> int {2}\n@println(f(), f(), g())}", false);
+}
+
+test "callable ownership producer compatible branch and loop results transfer selected environments" {
+    const prefix = "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet left = () -> []int {a}\nlet right = () -> []int {b}\n";
+    const cases = [_]struct { body: []const u8, conflict: bool }{
+        .{ .body = "let f = if flag {left} else {right}\n@println(f())", .conflict = false },
+        .{ .body = "let f = if flag {left} else {right}\n@println(f(), f())", .conflict = true },
+        .{ .body = "let f = if flag {return} else {left}\n@println(f())", .conflict = false },
+        .{ .body = "let f = loop {break left}\n@println(f())", .conflict = false },
+        .{ .body = "let f = loop flag {break left} else {right}\n@println(f())", .conflict = false },
+        .{ .body = "let f = loop {break loop {break left}}\n@println(f())", .conflict = false },
+        .{ .body = "let f = loop flag {break left} else {right}\n@println(f(), f())", .conflict = true },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body, "\n}" });
+        defer std.testing.allocator.free(source);
+        try testSource(std.testing.allocator, source, case.conflict);
+    }
+    try testSource(std.testing.allocator, "let main: (flag: bool) = {let n = 1\nlet f = if flag {() -> int {n}} else {() -> int {2}}\nlet g = @clone(f)\n@println(f(), f(), g())}", false);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let items = [1]\nlet f = if flag {() -> []int {items}} else {() -> []int {[2]}}\n}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let items = [1]\nlet f = loop flag {break () -> []int {items}} else {() -> []int {[2]}}\n}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet f = if flag {() -> []int {a}} else {() -> []int {b}}\nlet g = @clone(f)\n}", error.UnclonableClosure);
+}
+
 fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected: anyerror) !void {
     var module = try Module.init(allocator, "callable-rejection.nov", source);
     defer module.deinit();
@@ -746,7 +815,7 @@ test "callable ownership producer rejects owning clones borrowed environments an
     try testProducerError(std.testing.allocator, "let main: () = {let mut items = [1]\nlet f = () -> []int {items}\n}", error.UnsupportedOwnershipOperation);
     try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet f = () -> []int {items}\nlet callbacks = [f]\nlet other = @clone(callbacks)\n}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let main: (f: () -> int) = {@println(f())}", error.UnresolvedOwnership);
-    try testProducerError(std.testing.allocator, "let main: () = {let mut f = () -> int {1}\nf = () -> int {2}}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet mut f = () -> []int {[2]}\nf = () -> []int {items}}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet f = () -> [][]int {[items, items]}\n}", error.InvalidClosureOwnership);
     try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet f = () -> () -> []int {() -> []int {items}}\n}", error.UnsupportedOwnershipOperation);
 }
@@ -812,6 +881,74 @@ fn testKnownCallableAllocation(allocator: std.mem.Allocator) !void {
 test "callable ownership producer verifies published moves and cleans up allocation failures" {
     try testKnownCallableAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testKnownCallableAllocation, .{});
+}
+
+fn testCompatibleCallableAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const owned_sig = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    const main_sig = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const owned = try t.ir.addFunction("take", owned_sig, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.setFunctionBody(owned, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+    }, @fromBackingInt(2));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    for ([_][]const u8{ "rebind", "branch_store", "branch_result", "loop_result" }, 0..) |name, variant| {
+        const function = try t.ir.addFunction(name, main_sig, span);
+        var code = [_]Ir.Instruction{
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = owned_sig, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(0)} } } },
+            .{ .ty = owned_sig, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } },
+            .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = owned_sig, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(4)} } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(2), .value = @fromBackingInt(5) } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = owned_sig, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+            .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(9), .args = &.{} } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        };
+        if (variant == 1) {
+            code[8].op = .{ .branch = .{ .condition = @fromBackingInt(3), .then_start = 4, .else_start = 7, .then_value = @fromBackingInt(6), .else_value = @fromBackingInt(7) } };
+        } else if (variant == 2) {
+            code[6].ty = owned_sig;
+            code[6].op = .{ .local_load = @fromBackingInt(2) };
+            code[8].ty = owned_sig;
+            code[8].op = .{ .branch = .{ .condition = @fromBackingInt(3), .then_start = 4, .else_start = 6, .then_value = @fromBackingInt(5), .else_value = @fromBackingInt(6) } };
+        } else if (variant == 3) {
+            code[6].op = .{ .loop_break = @fromBackingInt(5) };
+            code[7].ty = owned_sig;
+            code[7].op = .{ .local_load = @fromBackingInt(2) };
+            code[8].ty = owned_sig;
+            code[8].op = .{ .loop = .{ .condition_start = 3, .body_start = 4, .condition = @fromBackingInt(3), .body = @fromBackingInt(6), .else_start = 7, .else_value = @fromBackingInt(7) } };
+        }
+        if (variant >= 2) {
+            code[9].ty = owned_sig;
+            code[9].op = .{ .local_slot = @fromBackingInt(8) };
+            code[10].ty = owned_sig;
+            code[10].op = .{ .local_load = @fromBackingInt(9) };
+            code[11].ty = t.array;
+            code[11].op = .{ .call = .{ .callee = @fromBackingInt(10), .args = &.{} } };
+        }
+        try t.ir.setFunctionBody(function, &code, @fromBackingInt(12));
+        var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+        defer produced.deinit();
+        try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items });
+    }
+    try t.ir.verify();
+}
+
+test "callable ownership producer compatible flow publication and allocation failures" {
+    try testCompatibleCallableAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCompatibleCallableAllocation, .{});
 }
 
 fn testCaptureSource(source: []const u8, modes: []const CaptureMode, transfer: Ownership.Transfer, one_shot: bool, cloneable: bool) !void {
