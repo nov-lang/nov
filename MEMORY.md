@@ -101,7 +101,7 @@ shared-array proof; merely attaching metadata does not enable owned semantics.
 Before that switch, lowering must establish complete event coverage and the
 connection between logical places and actual transfers/borrows.
 
-`MoveCheck.LinearAccesses` now derives storage identities and availability events
+`MoveCheck.AccessProducer` derives storage identities and availability events
 from structurally verified straight-line IR. Loads and readonly handle conversions
 retain the owner identity; clone results and new storage have independent places.
 Owned local initialization, assignment, constructor elements, arguments and implicit
@@ -110,7 +110,8 @@ Printing, length and cloning do not consume their inputs. The producer rejects
 unsupported operations (including control flow, projections, borrows, globals and
 captures) and unresolved callable ownership instead of returning partial coverage.
 It is opt-in and does not publish assertions or enable source move enforcement;
-borrow lifetime integration and broader producer coverage remain required.
+borrow lifetime integration and broader producer coverage remain required. This
+initial straight-line producer was subsequently extended as described below.
 
 Three producer tests pass in Debug/ReleaseSafe, covering real Nov-source moves,
 reinitialization, nested array construction, return transfers, clone/read behavior,
@@ -118,6 +119,22 @@ effect-free `@TypeOf`, and argument evaluation ordering, plus exhaustive produce
 allocation failures and unsupported-operation cleanup. The six CFG move tests
 also pass in both modes. All 134 IR tests and 45 borrow tests pass in ReleaseSafe,
 and the executable build passes. No legacy ownership checks were changed.
+
+The producer now handles statement branches/loops, short circuits, explicit
+returns, break/continue, panic, assertions and noreturn calls using the shared CFG.
+Copyable merge results have fresh result places. Owned branch/loop result merges
+still reject: their selected yields need path-specific transfers before this
+coverage can be enabled. Store instructions also retain their unit result place,
+so assignment-ending blocks can participate in control flow. Availability
+assertions remain opt-in, with no change to legacy source or borrowing rules.
+
+Six producer tests pass in Debug/ReleaseSafe. New real-source cases cover moves
+on one or both branches, terminal siblings, loop-carried moves, fresh loop locals,
+restoration, zero-trip paths, break/continue, restoring continuations, short
+circuits, explicit owned returns and rejection of owned merges. Structurally
+verified branch/loop IR also exercises exhaustive allocation failures. The six
+CFG move tests pass in both modes; all 134 IR tests and 45 borrow tests pass in
+ReleaseSafe, and the executable build passes.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
