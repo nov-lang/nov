@@ -36,10 +36,31 @@ leaving implicit shared ownership active.
 Implementation must cover CFG moves/reinitialization, aggregate/element transfers,
 argument evaluation, temporary ownership, borrowing, defaults, pattern payloads,
 closure captures/callability, generic inference and effect-free type queries.
-Closure capture and repeated-call behavior still need a decision: shared captured
-cells must not silently bypass single ownership, and a closure cannot repeatedly
-return the same owned capture without cloning it. Do not invent capture syntax or
-silently change these contracts while migrating array syntax.
+Approved capture rules for owned values: infer a readonly borrow for reads, an
+exclusive borrow for mutations, and ownership transfer for consuming uses.
+Closures owning non-copyable captures are themselves non-copyable. Moving an
+owned capture out makes a closure callable only once; repeated calls reject.
+A reusable closure returning independent arrays must explicitly clone its capture.
+These rules also apply to helpers such as `std.fn.const(array)`. Escaping borrowed
+captures and explicit capture-by-move syntax remain separate design work; no new
+capture syntax is approved.
+
+Implementation staging: ownership classification first, then CFG-aware
+moves/reinitialization and one-shot calls, borrow/capture lifetime integration,
+then syntax/type-capability and stdlib/example/test migration together. The
+existing shared-array checker remains active until the replacement proof and
+migration are ready; classification metadata alone does not enforce moves.
+
+First implementation step: `src/Ownership.zig` snapshots type-level ownership
+facts using a finite fixed point. Owned arrays and containing structs/unions need
+moves; readonly borrowed descriptors do not own their referents; exclusive
+references cannot be duplicated. Function signatures and callable-containing
+records remain value-dependent until capture-aware flow resolves them. Incomplete
+layouts, invalid IDs and forged inline cycles never grant copy permission. Tests
+cover ordinary/legacy writable arrays, nested and tagged layouts, borrowed arrays,
+callable signatures, stale snapshots, shared layout DAGs and exhaustive allocation
+failures. All three owning tests pass in Debug/ReleaseSafe, and the build test
+runner discovers them (4/4 including its root). No source semantics changed yet.
 
 ## Previous implementation and validation history
 
