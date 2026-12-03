@@ -9,6 +9,8 @@ const TestAllocations = @import("TestAllocations.zig");
 const Module = @import("Module.zig");
 const Lowering = @import("Lowering.zig");
 
+pub const Projection = struct { parent: usize, field: u32 };
+
 pub const Place = struct {
     ty: Ir.TypeId,
     span: Ir.Span,
@@ -16,7 +18,7 @@ pub const Place = struct {
     /// Capture-aware value flow must resolve callable-dependent ownership.
     resolved: ?Ownership.Transfer = null,
     /// Canonical struct field; parents precede children and siblings are unique.
-    projection: ?struct { parent: usize, field: u32 } = null,
+    projection: ?Projection = null,
 };
 pub const AccessKind = enum {
     read,
@@ -41,7 +43,7 @@ pub const Conflict = struct {
 };
 
 /// Opt-in whole-place access producer. Owned merges transfer selected yields
-/// on their incoming edges. Consuming projections, borrows and captures reject
+/// on their incoming edges. Consuming indexed/union projections, borrows and captures reject
 /// rather than silently producing incomplete ownership events.
 /// The caller must structurally verify the body first. This does not enable the
 /// new source semantics or replace the separate borrow proof.
@@ -53,11 +55,13 @@ pub const AccessProducer = struct {
     values: []?usize,
     /// Owned projections are borrowed reads of their parent, never fresh owners.
     projected: std.ArrayList(bool) = .empty,
+    fields: std.AutoHashMapUnmanaged(Projection, usize) = .empty,
 
     pub fn deinit(self: *AccessProducer) void {
         self.places.deinit(self.allocator);
         self.accesses.deinit(self.allocator);
         self.projected.deinit(self.allocator);
+        self.fields.deinit(self.allocator);
         self.allocator.free(self.values);
         self.* = undefined;
     }
@@ -69,6 +73,17 @@ pub const AccessProducer = struct {
     fn read(self: *AccessProducer, at: Ir.ValueId, value: Ir.ValueId) !void {
         const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
         try self.event(at, place, .read);
+    }
+
+    fn fieldPlace(self: *AccessProducer, ir: *const Ir, parent: usize, field: u32, span: Ir.Span) !usize {
+        const projection: Projection = .{ .parent = parent, .field = field };
+        if (self.fields.get(projection)) |place| return place;
+        const ty = ir.getType(self.places.items[parent].ty) orelse return error.UnsupportedOwnershipOperation;
+        if (ty != .record or ty.record.tagged or field >= ty.record.fields.len) return error.UnsupportedOwnershipOperation;
+        const place = self.places.items.len;
+        try self.places.append(self.allocator, .{ .ty = ty.record.fields[field].ty, .span = span, .projection = projection });
+        try self.fields.put(self.allocator, projection, place);
+        return place;
     }
 
     fn requireWholeValue(self: *const AccessProducer, value: Ir.ValueId) !void {
@@ -115,7 +130,7 @@ pub const AccessProducer = struct {
         }
     }
 
-    pub fn init(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir.Body) !AccessProducer {
+    pub fn init(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body) !AccessProducer {
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
@@ -130,7 +145,7 @@ pub const AccessProducer = struct {
                     const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
                     self.values[i] = place;
                     self.projected.items[i] = self.projected.items[@backingInt(slot)];
-                    try self.event(at, place, .read);
+                    try self.event(at, place, if (instruction.op == .local_load) .address else .read);
                     continue;
                 },
                 .local_store => |store| {
@@ -138,7 +153,21 @@ pub const AccessProducer = struct {
                     const place = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
                     try self.event(at, place, .initialize);
                 },
-                .field_read, .union_payload, .union_tag => |field| {
+                .field_read => |field| {
+                    if (self.projected.items[@backingInt(field.base)]) {
+                        if (try self.project(ownership, at, instruction.ty, field.base)) continue;
+                    } else {
+                        const parent = self.values[@backingInt(field.base)] orelse return error.UnsupportedOwnershipOperation;
+                        const place = try self.fieldPlace(ir, parent, field.index, instruction.span);
+                        if (ownership.get(instruction.ty).transfer() == .move) {
+                            self.values[i] = place;
+                            try self.event(at, place, .address);
+                            continue;
+                        }
+                        try self.event(at, place, .read);
+                    }
+                },
+                .union_payload, .union_tag => |field| {
                     if (try self.project(ownership, at, instruction.ty, field.base)) continue;
                 },
                 .array_index => |index| {
@@ -146,8 +175,11 @@ pub const AccessProducer = struct {
                     if (try self.project(ownership, at, instruction.ty, index.array)) continue;
                 },
                 .field_store => |store| {
-                    try self.read(at, store.slot);
+                    var parent = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
+                    for (store.path) |field| parent = try self.fieldPlace(ir, parent, field, instruction.span);
+                    const place = try self.fieldPlace(ir, parent, store.index, instruction.span);
                     try self.consume(store.value);
+                    try self.event(at, place, .initialize);
                 },
                 .array_set => |store| {
                     try self.read(at, store.array);
@@ -459,7 +491,7 @@ fn testSource(allocator: std.mem.Allocator, source: []const u8, conflict: bool) 
     for (sema.ir.functions.items) |function| {
         if (!std.mem.eql(u8, function.name, "main")) continue;
         const body = function.body.?;
-        var produced = try AccessProducer.init(allocator, &ownership, body);
+        var produced = try AccessProducer.init(allocator, &sema.ir, &ownership, body);
         defer produced.deinit();
         const result = try check(allocator, &ownership, body, produced.places.items, produced.accesses.items);
         try std.testing.expectEqual(conflict, result != null);
@@ -593,13 +625,47 @@ test "projection ownership producer indexes and union payload reads retain their
         "let b = a\nmatch a {.some[items] => @println(@len(items))\n.none => {}}}", true);
 }
 
-test "projection ownership producer rejects partial transfers including merge and break paths" {
+test "partial struct ownership producer moves and restores canonical fields through CFG" {
+    const prefix = "let Inner = struct {x: []int, y: []int,}\n" ++
+        "let R = struct {a: []int, b: []int, inner: Inner, n: int,}\n" ++
+        "let main: (flag: bool) = {let mut r = R.[a = [1], b = [2], inner = Inner.[x = [3], y = [4]], n = 5]\n";
+    const cases = [_]struct { body: []const u8, conflict: bool }{
+        .{ .body = "let a = r.a\n@println(r.b, r.n, a)", .conflict = false },
+        .{ .body = "let a = r.a\nlet b = r.a\n", .conflict = true },
+        .{ .body = "let a = r.a\n@println(r)", .conflict = true },
+        .{ .body = "let a = r.a\nlet b = @clone(r)\n", .conflict = true },
+        .{ .body = "let a = r.a\nr.a = [6]\n@println(r)", .conflict = false },
+        .{ .body = "let a = r.inner.x\n@println(r.inner.y, r.b)", .conflict = false },
+        .{ .body = "let a = r.inner.x\nr.inner.x = [6]\n@println(r)", .conflict = false },
+        .{ .body = "let a = r.inner.x\nr.inner = Inner.[x = [6], y = [7]]\n@println(r)", .conflict = false },
+        .{ .body = "let a = r.inner\nr.inner.x = [6]", .conflict = true },
+        .{ .body = "let a = r\nr.a = [6]", .conflict = true },
+        .{ .body = "let a = r\nr = R.[a = [6], b = [7], inner = Inner.[x = [8], y = [9]], n = 10]\n@println(r.inner.x)", .conflict = false },
+        .{ .body = "if flag {let a = r.a\n} else {let b = r.b\n}\nr.a = [6]\n@println(r)", .conflict = true },
+        .{ .body = "if flag {let a = r.a\n} else {let b = r.b\n}\nr.a = [6]\nr.b = [7]\n@println(r)", .conflict = false },
+        .{ .body = "if flag {let a = r.a\nreturn}\n@println(r)", .conflict = false },
+        .{ .body = "loop flag {let a = r.a\nr.a = [6]}\n@println(r)", .conflict = false },
+        .{ .body = "loop flag {let a = r.a\n}", .conflict = true },
+        .{ .body = "loop flag : {r.a = [6]} {let a = r.a\nbreak}\n@println(r)", .conflict = true },
+        .{ .body = "let a = if flag {r.a} else {r.b}\n@println(r.n, a)", .conflict = false },
+        .{ .body = "let a = if flag {r.a} else {r.b}\n@println(r)", .conflict = true },
+        .{ .body = "let a = loop {break r.a}\n@println(r.b, a)", .conflict = false },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body, "\n}" });
+        defer std.testing.allocator.free(source);
+        try testSource(std.testing.allocator, source, case.conflict);
+    }
+    const arguments = "let R = struct {a: []int, n: int,}\nlet take: (a: []int, n: int) = {}\n";
+    try testSource(std.testing.allocator, arguments ++ "let main: () = {let r = R.[a = [1], n = 2]\ntake(r.a, r.n)}", false);
+    try testSource(std.testing.allocator, arguments ++ "let main: () = {let r = R.[a = [1], n = 2]\ntake(r.a, {@println(r)\n2})}", true);
+}
+
+test "projection ownership producer rejects indexed and union ownership transfers" {
     for ([_][]const u8{
-        "let R = struct {values: []int,}\nlet main: () = {let a = R.[values = [1]]\nlet b = a.values\n}",
         "let main: () = {let a = [[1]]\nlet b = a[0]\n}",
-        "let R = struct {values: []mut int,}\nlet main: () = {let a = R.[values = [1]]\nlet b: []int = a.values\n}",
-        "let R = struct {values: []int,}\nlet main: () -> []int = {let a = R.[values = [1]]\na.values}",
-        "let R = struct {values: []int,}\nlet main: (flag: bool) -> []int = {let a = R.[values = [1]]\nif flag {a.values} else {[2]}}",
+        "let R = struct {values: []int,}\nlet main: () = {let a = [R.[values = [1]]]\nlet b = a[0].values\n}",
+        "let U = union {some: []int, none,}\nlet main: () = {let a: U = .some[[1]]\nmatch a {.some[items] => {let b = items\n}\n.none => {}}}",
         "let main: () -> []int = {let a = [[1]]\nloop {break a[0]}}",
     }) |source| {
         var module = try Module.init(std.testing.allocator, "partial-move.nov", source);
@@ -614,7 +680,7 @@ test "projection ownership producer rejects partial transfers including merge an
         for (sema.ir.functions.items) |function| {
             if (!std.mem.eql(u8, function.name, "main")) continue;
             found = true;
-            try std.testing.expectError(error.UnsupportedOwnershipOperation, AccessProducer.init(std.testing.allocator, &ownership, function.body.?));
+            try std.testing.expectError(error.UnsupportedOwnershipOperation, AccessProducer.init(std.testing.allocator, &sema.ir, &ownership, function.body.?));
         }
         try std.testing.expect(found);
     }
@@ -647,25 +713,33 @@ fn testProjectionProducerAllocation(allocator: std.mem.Allocator) !void {
     try t.ir.setFunctionBody(function, &code, @fromBackingInt(9));
     var ownership = try Ownership.init(allocator, &t.ir);
     defer ownership.deinit();
-    var produced = try AccessProducer.init(allocator, &ownership, t.ir.getFunction(function).?.body.?);
+    var produced = try AccessProducer.init(allocator, &t.ir, &ownership, t.ir.getFunction(function).?.body.?);
     defer produced.deinit();
-    try std.testing.expectEqual(produced.values[3], produced.values[5]);
-    try std.testing.expect(produced.projected.items[5]);
+    try std.testing.expectEqual(produced.values[3].?, produced.places.items[produced.values[5].?].projection.?.parent);
+    try std.testing.expect(!produced.projected.items[5]);
     try std.testing.expect(!produced.projected.items[6]);
     try std.testing.expect(!produced.projected.items[7]);
     try std.testing.expect(produced.values[3].? != produced.values[6].?);
     try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items });
     try t.ir.verify();
     const partial = try t.ir.addFunction("partial", signature, span);
-    var unsupported = code;
-    unsupported[6].op = .{ .local_slot = @fromBackingInt(5) };
-    try t.ir.setFunctionBody(partial, &unsupported, @fromBackingInt(9));
-    var unexpected = AccessProducer.init(allocator, &ownership, t.ir.getFunction(partial).?.body.?) catch |err| switch (err) {
-        error.UnsupportedOwnershipOperation => return,
-        else => return err,
-    };
-    unexpected.deinit();
-    return error.ExpectedUnsupportedOwnershipOperation;
+    var moved_field = code;
+    moved_field[6].op = .{ .local_slot = @fromBackingInt(5) };
+    try t.ir.setFunctionBody(partial, &moved_field, @fromBackingInt(9));
+    var transferred = try AccessProducer.init(allocator, &t.ir, &ownership, t.ir.getFunction(partial).?.body.?);
+    defer transferred.deinit();
+    try t.ir.setMoveAssertions(partial, .{ .places = transferred.places.items, .accesses = transferred.accesses.items });
+    try t.ir.verify();
+    // One retained record load can navigate siblings, but cannot later read the
+    // whole snapshot after a field has transferred through that same SSA value.
+    const whole = try t.ir.addFunction("whole_use", signature, span);
+    moved_field[9].op = .{ .print = .{ .args = &.{@fromBackingInt(4)}, .newline = true } };
+    try t.ir.setFunctionBody(whole, &moved_field, @fromBackingInt(9));
+    const whole_body = t.ir.getFunction(whole).?.body.?;
+    var whole_accesses = try AccessProducer.init(allocator, &t.ir, &ownership, whole_body);
+    defer whole_accesses.deinit();
+    const conflict = (try check(allocator, &ownership, whole_body, whole_accesses.places.items, whole_accesses.accesses.items)).?;
+    try std.testing.expectEqual(whole_accesses.values[5].?, conflict.place);
 }
 
 test "projection ownership producer verified provenance clone and allocation failures" {
@@ -695,7 +769,7 @@ fn testOwnedYieldAllocation(allocator: std.mem.Allocator) !void {
     };
     try t.ir.setFunctionBody(function, &code, @fromBackingInt(4));
     const body = t.ir.getFunction(function).?.body.?;
-    var produced = try AccessProducer.init(allocator, &t.ownership, body);
+    var produced = try AccessProducer.init(allocator, &t.ir, &t.ownership, body);
     defer produced.deinit();
     var selected = false;
     for (produced.accesses.items) |access| {
@@ -713,7 +787,7 @@ fn testOwnedYieldAllocation(allocator: std.mem.Allocator) !void {
     empty[3] = code[4];
     empty[3].op.branch.else_value = @fromBackingInt(1);
     try t.ir.setFunctionBody(ambiguous, &empty, @fromBackingInt(3));
-    var unexpected = AccessProducer.init(allocator, &t.ownership, t.ir.getFunction(ambiguous).?.body.?) catch |err| switch (err) {
+    var unexpected = AccessProducer.init(allocator, &t.ir, &t.ownership, t.ir.getFunction(ambiguous).?.body.?) catch |err| switch (err) {
         error.UnsupportedOwnershipOperation => return,
         else => return err,
     };
@@ -763,7 +837,7 @@ fn testCfgProducerAllocation(allocator: std.mem.Allocator) !void {
         code[8].op = .{ .local_load = @fromBackingInt(1) };
         try t.ir.setFunctionBody(function, &code, @fromBackingInt(9));
         const body = t.ir.getFunction(function).?.body.?;
-        var produced = try AccessProducer.init(allocator, &t.ownership, body);
+        var produced = try AccessProducer.init(allocator, &t.ir, &t.ownership, body);
         defer produced.deinit();
         const conflict = try check(allocator, &t.ownership, body, produced.places.items, produced.accesses.items);
         try std.testing.expectEqual(variant == 0 or variant == 2, conflict != null);
@@ -786,7 +860,7 @@ fn testLinearProducerAllocation(allocator: std.mem.Allocator) !void {
         .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(2) } },
     };
     const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(3) };
-    var produced = try AccessProducer.init(allocator, &t.ownership, body);
+    var produced = try AccessProducer.init(allocator, &t.ir, &t.ownership, body);
     defer produced.deinit();
     try std.testing.expectEqual(produced.values[1], produced.values[2]);
     try std.testing.expect(produced.values[2].? != produced.values[3].?);
@@ -799,7 +873,7 @@ fn testLinearProducerAllocation(allocator: std.mem.Allocator) !void {
         .{ .global_slot = @fromBackingInt(0) },
     }) |operation| {
         unsupported[3].op = operation;
-        var unexpected = AccessProducer.init(allocator, &t.ownership, .{ .instructions = &unsupported, .result = @fromBackingInt(3) }) catch |err| switch (err) {
+        var unexpected = AccessProducer.init(allocator, &t.ir, &t.ownership, .{ .instructions = &unsupported, .result = @fromBackingInt(3) }) catch |err| switch (err) {
             error.UnsupportedOwnershipOperation => continue,
             else => return err,
         };

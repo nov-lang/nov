@@ -184,6 +184,26 @@ loop continuation/break and malformed forests, with exhaustive allocation failur
 All 3 IR assertion tests pass in Debug, all 135 IR tests and 45 borrow tests pass
 in ReleaseSafe, and the 12 producer tests and executable build pass in Debug.
 
+The producer now emits canonical struct-field places, including nested store
+paths. Intermediate loads/owned field projections navigate by address; actual
+whole-value reads/consumes still require every field. Copyable field results are
+independent values. Transfers can move individual struct fields, preserve sibling
+access, and restore them via replacement across branches/loops. Nested replacement
+restores descendants; full-parent moves still block field writes. Array/union
+projections preserve their conservative transfer restriction through struct fields
+and readonly conversions rather than laundering ownership. The producer now takes
+the verified IR explicitly to resolve field layouts.
+
+All 13 producer tests and 10 CFG move tests pass in Debug/ReleaseSafe. Source
+cases cover repeated/nested field moves, scalar siblings, whole reads/clones of
+partial records, field/parent restoration, branch joins, loop backedges/breaks,
+selected yields, value breaks and argument evaluation. Verified IR/OOM tests also
+cover mixed whole/field uses of one retained SSA load and published field proofs.
+All 135 IR tests and 45 borrow tests pass in ReleaseSafe; producer discovery passes
+14/14 including its root, and the executable build passes. Borrow integration and
+retained-snapshot identity across replacement still need work; no source switch
+or removal of existing checks has occurred.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
