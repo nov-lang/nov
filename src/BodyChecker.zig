@@ -1177,7 +1177,7 @@ const Context = struct {
         if (self.emitter) |emitter| {
             if (binding.borrowed) {
                 binding.borrow = try emitter.append(try self.ir.internType(.void), name_span, .{ .reference_parameter = .{ .index = index, .ty = known.ty } });
-            } else if ((self.borrowedName(name) or ty == .function or try self.ir.needsArrayCopy(known.ty)) and ty != .void) {
+            } else if ((self.borrowedName(name) or try self.ir.needsOwnershipStorage(known.ty)) and ty != .void) {
                 const value = try emitter.append(known.ty, name_span, .{ .parameter = index });
                 binding.slot = try emitter.append(known.ty, name_span, .{ .local_slot = value });
             }
@@ -1564,7 +1564,7 @@ const Context = struct {
         if (self.terminated) return true;
         if (!try validateLocalType(self.module, self.ir, node, ty)) return false;
         const known = annotation orelse Known{ .ty = ty };
-        const slot = if ((decl.is_mutable or self.ir.getType(ty).? == .function or try self.ir.needsArrayCopy(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
+        const slot = if ((decl.is_mutable or try self.ir.needsOwnershipStorage(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
             try self.emitter.?.append(ty, self.irSpan(node), .{ .local_slot = try self.emitter.?.value(decl.init_node) })
         else
             null;
@@ -8288,6 +8288,76 @@ fn testCallableOwnershipStorage(allocator: std.mem.Allocator) !void {
 test "callable ownership storage preserves parameter and immutable alias transfers under OOM" {
     try testCallableOwnershipStorage(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCallableOwnershipStorage, .{});
+}
+
+fn testAggregateOwnershipStorage(allocator: std.mem.Allocator, source: []const u8) !void {
+    var module = try Module.init(allocator, "aggregate-callable-storage.nov", source);
+    defer module.deinit();
+    errdefer if (module.hasErrors()) std.debug.print("aggregate storage: {s}\ndiagnostics: {any}\n", .{ source, module.diagnostics.items });
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expect(!module.hasErrors());
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+    const holder = sema.entries[@backingInt(module.lookup("Holder").?)].alias_type.?;
+    try std.testing.expect(try sema.ir.needsOwnershipStorage(holder));
+    try std.testing.expect(!try sema.ir.needsArrayCopy(holder));
+    var parameter_slots: usize = 0;
+    var parameter_aliases: usize = 0;
+    var local_slots: usize = 0;
+    var local_aliases: usize = 0;
+    for (sema.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions, 0..) |instruction, i| {
+            if (instruction.ty != holder or instruction.op != .local_slot) continue;
+            const initializer = body.instructions[@backingInt(instruction.op.local_slot)];
+            if (std.mem.eql(u8, function.name, "pass")) {
+                parameter_slots += 1;
+                if (initializer.op == .parameter) try std.testing.expectEqual(@as(u32, 0), initializer.op.parameter);
+            } else if (std.mem.eql(u8, function.name, "make")) {
+                local_slots += 1;
+            } else return error.UnexpectedOwnershipSlot;
+            if (initializer.op == .local_load) {
+                const prior = body.instructions[@backingInt(initializer.op.local_load)];
+                try std.testing.expect(prior.op == .local_slot);
+                try std.testing.expectEqual(holder, prior.ty);
+                if (std.mem.eql(u8, function.name, "pass")) {
+                    const value = body.instructions[@backingInt(prior.op.local_slot)];
+                    try std.testing.expect(value.op == .parameter);
+                    parameter_aliases += 1;
+                } else local_aliases += 1;
+            }
+            // Both the original binding and its alias remain visible to users.
+            var loaded = false;
+            for (body.instructions) |use| {
+                if (use.op == .local_load and @backingInt(use.op.local_load) == i) loaded = true;
+            }
+            try std.testing.expect(loaded);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), parameter_slots);
+    try std.testing.expectEqual(@as(usize, 1), parameter_aliases);
+    try std.testing.expectEqual(@as(usize, 2), local_slots);
+    try std.testing.expectEqual(@as(usize, 1), local_aliases);
+}
+
+test "ownership storage lowers callable-only aggregate local aliases and parameters under OOM" {
+    inline for (.{
+        .{ "struct{callback:(int)->int}", "Holder.[callback=f]" },
+        .{ "union{callback:(int)->int,none}", "Holder.callback[f]" },
+        .{ "struct{inner:Inner}", "Holder.[inner=Inner.callback[f]]" },
+        .{ "union{inner:Record,none}", "Holder.inner[Record.[callback=f]]" },
+    }) |shape| {
+        const source =
+            "let Inner=union{callback:(int)->int,none}\n" ++
+            "let Record=struct{callback:(int)->int}\n" ++
+            "let Holder=" ++ shape[0] ++ "\n" ++
+            "let pass:(a:Holder)->Holder={let b=a\nb}\n" ++
+            "let make:()->Holder={let offset:int=1\nlet f=(x:int)->int{x+offset}\n" ++
+            "let a=" ++ shape[1] ++ "\nlet b=a\npass(b)\n}\n";
+        try testAggregateOwnershipStorage(std.testing.allocator, source);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testAggregateOwnershipStorage, .{source});
+    }
 }
 
 test "inferred closures lower concrete signatures captures and generic callbacks" {

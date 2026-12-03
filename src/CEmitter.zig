@@ -7492,6 +7492,30 @@ test "inferred closure generic map filter fold callback first forced GC all mode
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "[2, 4, 6, 8] [6, 8] 14\n[2, 3, 4, 5]\n[3, 6, 9, 12]\n[11, 12, 13, 14]\n", "", mode);
 }
 
+test "callable aggregate storage field copies replacements and clones retain environments under forced GC" {
+    const c = try arrayTestProgram(
+        \\let Take = struct {callback: () -> []int, n: int,}
+        \\let Inner = struct {callback: () -> int,}
+        \\let View = struct {inner: Inner,}
+        \\let main: () = {
+        \\ let a = [1]
+        \\ let b = [2]
+        \\ let mut holder = Take.[callback = () -> []int {a}, n = 3]
+        \\ let saved = holder
+        \\ holder = Take.[callback = () -> []int {b}, n = 4]
+        \\ @println(saved.callback(), holder.callback())
+        \\ let number = 5
+        \\ let view = View.[inner = Inner.[callback = () -> int {number}]]
+        \\ let second = @clone(view)
+        \\ let f = second.inner.callback
+        \\ @println(view.inner.callback(), second.inner.callback(), f())
+        \\}
+    );
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "[1] [2]\n5 5 5\n", "", mode);
+}
+
 test "callable ownership storage aliases parameters and clones retain environments under forced GC" {
     const c = try arrayTestProgram(
         \\let apply: (callback: (int)->int, x: int)->int = callback(x)

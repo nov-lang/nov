@@ -2152,11 +2152,23 @@ pub fn isUnionPayload(ty: Type) bool {
     return isRecordField(ty) or ty == .void;
 }
 
-/// Query the layout DAG, visiting scalar diamonds only once. Closure values
-/// intentionally do not traverse their signatures or shared environments.
+/// Whether an array copy is needed, without following callable signatures or
+/// environments. Callable-only records do not require backend array copies.
 pub fn needsArrayCopy(self: *const Ir, id: TypeId) std.mem.Allocator.Error!bool {
+    return self.needsInlineStorage(id, false);
+}
+
+/// Stable storage exposes ownership boundaries for arrays and callable values,
+/// including inline struct fields and union payloads. References and array views
+/// do not own their referents; callable signatures/environments are not traversed.
+pub fn needsOwnershipStorage(self: *const Ir, id: TypeId) std.mem.Allocator.Error!bool {
+    return self.needsInlineStorage(id, true);
+}
+
+/// Visit each record in the layout DAG once, including shared scalar diamonds.
+fn needsInlineStorage(self: *const Ir, id: TypeId, comptime include_functions: bool) std.mem.Allocator.Error!bool {
     const ty = self.getType(id) orelse return false;
-    if (ty == .array) return true;
+    if (ty == .array or (include_functions and ty == .function)) return true;
     if (ty != .record) return false;
     const visited = try self.allocator.alloc(bool, self.types.items.len);
     defer self.allocator.free(visited);
@@ -2171,7 +2183,7 @@ pub fn needsArrayCopy(self: *const Ir, id: TypeId) std.mem.Allocator.Error!bool 
         const current = self.getType(work[len]).?.record;
         for (current.fields) |field| {
             const ft = self.getType(field.ty) orelse continue;
-            if (ft == .array) return true;
+            if (ft == .array or (include_functions and ft == .function)) return true;
             if (ft != .record or visited[@backingInt(field.ty)]) continue;
             visited[@backingInt(field.ty)] = true;
             work[len] = field.ty;
@@ -2179,6 +2191,61 @@ pub fn needsArrayCopy(self: *const Ir, id: TypeId) std.mem.Allocator.Error!bool 
         }
     }
     return false;
+}
+
+fn testOwnershipStorage(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Span = .{ .start = 0, .end = 0 };
+    const integer = try ir.internType(.{ .integer = .{ .bits = 64, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer } });
+    const callback = try ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
+    try std.testing.expect(try ir.needsOwnershipStorage(callback));
+    try std.testing.expect(!try ir.needsArrayCopy(callback));
+    try std.testing.expect(try ir.needsOwnershipStorage(array));
+    try std.testing.expect(try ir.needsArrayCopy(array));
+    for ([_]TypeId{
+        integer,
+        try ir.internType(.void),
+        try ir.internType(.string),
+        try ir.internType(.{ .range = integer }),
+        try ir.internType(.{ .array_view = callback }),
+        try ir.internType(.{ .reference = .{ .child = callback, .mutable = false } }),
+        @fromBackingInt(9999),
+    }) |ty| {
+        try std.testing.expect(!try ir.needsOwnershipStorage(ty));
+        try std.testing.expect(!try ir.needsArrayCopy(ty));
+    }
+
+    var root = integer;
+    var leaf: TypeId = undefined;
+    // Exponential without DAG deduplication; alternate structs and unions.
+    for (0..48) |i| {
+        const record = try ir.internType(.{ .record = .{ .identity = @intCast(i), .tagged = i % 2 == 0, .fields = &.{} } });
+        try ir.setRecordFields(record, &.{
+            .{ .name = "a", .ty = root, .span = span },
+            .{ .name = "b", .ty = root, .span = span },
+        });
+        if (i == 0) leaf = record;
+        root = record;
+    }
+    try std.testing.expect(!try ir.needsOwnershipStorage(root));
+    try std.testing.expect(!try ir.needsArrayCopy(root));
+    try ir.setRecordFields(leaf, &.{.{ .name = "callback", .ty = callback, .span = span }});
+    try std.testing.expect(try ir.needsOwnershipStorage(root));
+    try std.testing.expect(!try ir.needsArrayCopy(root));
+    for ([_]TypeId{
+        try ir.internType(.{ .array_view = root }),
+        try ir.internType(.{ .reference = .{ .child = root, .mutable = false } }),
+    }) |ty| try std.testing.expect(!try ir.needsOwnershipStorage(ty));
+    try ir.setRecordFields(leaf, &.{.{ .name = "array", .ty = array, .span = span }});
+    try std.testing.expect(try ir.needsOwnershipStorage(root));
+    try std.testing.expect(try ir.needsArrayCopy(root));
+}
+
+test "ownership storage follows inline record DAGs without changing array copies under OOM" {
+    try testOwnershipStorage(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOwnershipStorage, .{});
 }
 
 /// Ordinary fields have the same storable values and semantic widths as arrays.

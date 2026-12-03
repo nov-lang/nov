@@ -345,6 +345,33 @@ pass in Debug/ReleaseSafe. All 135 IR tests and 45 borrow tests pass in ReleaseS
 producer discovery passes 28/28 including its root, and executable/formatting/diff
 checks pass. No legacy source behavior or borrowing check was changed.
 
+Callable struct-field integration: known record construction now derives dynamic
+copy/move facts from its actual fields and carries compatible callable/clone facts
+through nested field places, whole-value copies/moves, explicit clones and local
+storage. Callable fields can be read, invoked, transferred and compatibly replaced;
+one-shot fields preserve sibling availability and cannot be revived by reading a
+consumed field or self-assigning a partially moved parent. Unknown fields and
+copy/owning policy changes still reject. Replacement validates known nested facts,
+including safe callback-array fields inside an otherwise unclonable parent.
+
+`Ir.needsOwnershipStorage` now exposes arrays/functions through inline struct/union
+layouts without traversing referents or function signatures. Body lowering uses it
+for ordinary locals/parameters, so callable-only aggregate aliases have visible
+transfer boundaries. `needsArrayCopy` retains its existing backend behavior.
+Generic template carriers are unchanged. Callable fields beneath array/union
+projections, opaque parameters/returns, general whole-record merges and captured
+callable aggregates remain conservative; no source ownership switch is enabled.
+
+Four new field producer tests cover real-source copy/clone/call/move/replacement,
+nesting, stale policies, verified publication and exhaustive allocation failures.
+All 31 producer tests and 10 CFG move tests pass in Debug/ReleaseSafe. All 136 IR,
+45 borrow and 4 callable-flow tests pass in ReleaseSafe; focused storage tests pass
+in both modes. A new generated-C regression for nested field copies, replacement
+and cloning passes O0/O3 with forced GC, in both Debug/ReleaseSafe test runners.
+The executable build passes. Broader inferred-closure testing still has the two
+existing readonly-array-write fixtures (`out`/`values`, `immutable_assignment`);
+they also fail with the prior storage predicates and were left unchanged.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
