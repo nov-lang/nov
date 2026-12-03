@@ -41,6 +41,12 @@ exclusive borrow for mutations, and ownership transfer for consuming uses.
 Closures owning non-copyable captures are themselves non-copyable. Moving an
 owned capture out makes a closure callable only once; repeated calls reject.
 A reusable closure returning independent arrays must explicitly clone its capture.
+`@clone` must reject closures owning non-copyable captures, including when nested
+inside a cloned array, struct or union. Copyable closures may retain shared
+identity/environment, subject to borrow lifetimes; closures with exclusive
+borrowed captures remain unclonable. Create another owning closure from explicitly
+cloned captures instead. Deep-cloning a closure's owned captures into an independent
+environment is deferred as an unaccepted proposal, not current behavior.
 These rules also apply to helpers such as `std.fn.const(array)`. Escaping borrowed
 captures and explicit capture-by-move syntax remain separate design work; no new
 capture syntax is approved.
@@ -219,12 +225,16 @@ All 135 IR tests and 45 borrow tests pass in ReleaseSafe; build discovery passes
 16/16 including its root, and executable/formatting/diff checks pass. These remain
 opt-in proofs and do not change legacy source semantics.
 
-Open capture-ownership decision: historical `@clone` shares closure environments.
-That cannot duplicate a move-only/one-shot closure's owning captures unchanged.
-Before enabling capture-aware ownership, choose whether cloning such closures
-rejects or creates a new environment with independently cloned owned captures.
-Copyable closures and borrowed/exclusive captures need to retain their respective
-ownership and lifetime constraints; no new cloning rule is approved here.
+Approved capture-cloning decision: reject cloning closures that own non-copyable
+captures rather than sharing their environment. This also applies transitively to
+cloned aggregates containing such closures. Copyable closures retain their existing
+sharing behavior without extending borrow lifetimes; exclusive borrowed captures
+cannot be cloned. Enforce this with capture-aware ownership during migration;
+the current signature-only classification cannot establish closure cloneability.
+
+Deferred, unaccepted alternative: recursively clone a closure's owned captures into
+an independent environment. This may replace the rejection rule later; do not
+implement it or silently duplicate exclusive borrowed captures.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
