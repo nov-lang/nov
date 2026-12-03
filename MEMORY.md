@@ -169,6 +169,21 @@ assertion publication and exhaustive allocation failures. All 134 IR tests and
 45 borrow tests pass in ReleaseSafe; the build discovers all producer tests
 (13/13 including its root), and executable/formatting/diff checks pass.
 
+Partial-place proof foundation: move assertions can describe canonical struct
+field trees. Parents precede children; duplicate sibling fields, invalid paths,
+wrong field types and independent child initialization flags reject. Moves and
+replacement initialize/consume the selected subtree. Reads require the selected
+subtree and direct ancestors to be live; address-only navigation allows access
+to unaffected siblings. Field replacement can restore a moved field, but cannot
+write inside a wholly moved ancestor. Root initialization is inherited by fields,
+including descendants discovered later or interleaved with unrelated roots.
+
+This foundation is not yet emitted by the source producer. All 10 CFG move tests
+pass in Debug/ReleaseSafe, covering nested/sibling moves, restoration, branches,
+loop continuation/break and malformed forests, with exhaustive allocation failures.
+All 3 IR assertion tests pass in Debug, all 135 IR tests and 45 borrow tests pass
+in ReleaseSafe, and the 12 producer tests and executable build pass in Debug.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

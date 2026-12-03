@@ -1,4 +1,4 @@
-//! Whole-place initialization and move proof over the shared instruction CFG.
+//! Place initialization and move proof over the shared instruction CFG.
 //! Accesses are supplied in evaluation order by lowering; this pass does not
 //! infer consumption from ordinary IR reads or prove borrow/capture lifetimes.
 const std = @import("std");
@@ -15,8 +15,16 @@ pub const Place = struct {
     initialized: bool = false,
     /// Capture-aware value flow must resolve callable-dependent ownership.
     resolved: ?Ownership.Transfer = null,
+    /// Canonical struct field; parents precede children and siblings are unique.
+    projection: ?struct { parent: usize, field: u32 } = null,
 };
-pub const AccessKind = enum { read, consume, initialize };
+pub const AccessKind = enum {
+    read,
+    consume,
+    initialize,
+    /// Navigate a live aggregate without reading its possibly moved fields.
+    address,
+};
 pub const ConflictKind = enum { uninitialized, use_after_move };
 pub const Access = struct {
     at: Ir.ValueId,
@@ -227,34 +235,117 @@ const State = struct {
     }
 };
 
-fn apply(states: []State, accesses: []const Access, offset: usize, moves: []const bool, successor: ?usize) void {
+const PlaceTree = struct {
+    allocator: std.mem.Allocator,
+    places: []const Place,
+    first: []usize,
+    sibling: []usize,
+    const none = std.math.maxInt(usize);
+
+    fn init(allocator: std.mem.Allocator, places: []const Place) !PlaceTree {
+        const first = try allocator.alloc(usize, places.len);
+        errdefer allocator.free(first);
+        const sibling = try allocator.alloc(usize, places.len);
+        errdefer allocator.free(sibling);
+        @memset(first, none);
+        @memset(sibling, none);
+        for (places, 0..) |place, i| if (place.projection) |projection| {
+            if (projection.parent >= i or place.initialized) return error.InvalidOwnershipAccess;
+            var child = first[projection.parent];
+            while (child != none) : (child = sibling[child]) {
+                if (places[child].projection.?.field == projection.field) return error.InvalidOwnershipAccess;
+            }
+            sibling[i] = first[projection.parent];
+            first[projection.parent] = i;
+        };
+        return .{ .allocator = allocator, .places = places, .first = first, .sibling = sibling };
+    }
+
+    fn deinit(self: PlaceTree) void {
+        self.allocator.free(self.first);
+        self.allocator.free(self.sibling);
+    }
+
+    const Iterator = struct {
+        tree: *const PlaceTree,
+        root: usize,
+        current: ?usize,
+
+        fn next(self: *Iterator) ?usize {
+            const value = self.current orelse return null;
+            if (self.tree.first[value] != none) {
+                self.current = self.tree.first[value];
+            } else {
+                var cursor = value;
+                self.current = null;
+                while (cursor != self.root) {
+                    if (self.tree.sibling[cursor] != none) {
+                        self.current = self.tree.sibling[cursor];
+                        break;
+                    }
+                    cursor = self.tree.places[cursor].projection.?.parent;
+                }
+            }
+            return value;
+        }
+    };
+
+    fn subtree(self: *const PlaceTree, root: usize) Iterator {
+        return .{ .tree = self, .root = root, .current = root };
+    }
+
+    fn rootIndex(self: PlaceTree, place: usize) usize {
+        var cursor = place;
+        while (self.places[cursor].projection) |projection| cursor = projection.parent;
+        return cursor;
+    }
+
+    fn missing(self: *const PlaceTree, states: []const State, access: Access) ?usize {
+        var ancestor = self.places[access.place].projection;
+        while (ancestor) |projection| {
+            if (states[projection.parent].missing != 0) return projection.parent;
+            ancestor = self.places[projection.parent].projection;
+        }
+        if (access.kind == .initialize) return null;
+        if (access.kind == .address) return if (states[access.place].missing != 0) access.place else null;
+        var descendants = self.subtree(access.place);
+        while (descendants.next()) |place| if (states[place].missing != 0) return place;
+        return null;
+    }
+};
+
+fn apply(states: []State, accesses: []const Access, offset: usize, moves: []const bool, successor: ?usize, tree: *const PlaceTree) void {
     for (accesses, offset..) |access, i| {
         if (access.successor != successor) continue;
         switch (access.kind) {
-            .initialize => states[access.place] = .{},
-            .consume => if (moves[access.place]) {
-                states[access.place] = .{ .missing = moved, .move = i };
+            .initialize => {
+                var descendants = tree.subtree(access.place);
+                while (descendants.next()) |place| states[place] = .{};
             },
-            .read => {},
+            .consume => if (moves[access.place]) {
+                var descendants = tree.subtree(access.place);
+                while (descendants.next()) |place| states[place] = .{ .missing = moved, .move = i };
+            },
+            .read, .address => {},
         }
     }
 }
 
-fn findConflict(states: []State, all_accesses: []const Access, start: usize, end: usize, moves: []const bool, successor: ?usize, body: Ir.Body, places: []const Place) ?Conflict {
+fn findConflict(states: []State, all_accesses: []const Access, start: usize, end: usize, moves: []const bool, successor: ?usize, body: Ir.Body, tree: *const PlaceTree) ?Conflict {
     const accesses = all_accesses[start..end];
     for (accesses, start..) |access, a| {
         if (access.successor != successor) continue;
-        const state = states[access.place];
-        if (access.kind != .initialize and state.missing != 0) {
+        if (tree.missing(states, access)) |missing_place| {
+            const state = states[missing_place];
             const lacks_initialization = state.missing & uninitialized != 0;
             return .{
-                .place = access.place,
+                .place = missing_place,
                 .kind = if (lacks_initialization) .uninitialized else .use_after_move,
                 .access = body.instructions[@backingInt(access.at)].span,
-                .origin = if (lacks_initialization) places[access.place].span else body.instructions[@backingInt(all_accesses[state.move].at)].span,
+                .origin = if (lacks_initialization) tree.places[missing_place].span else body.instructions[@backingInt(all_accesses[state.move].at)].span,
             };
         }
-        apply(states, all_accesses[a .. a + 1], a, moves, successor);
+        apply(states, all_accesses[a .. a + 1], a, moves, successor, tree);
     }
     return null;
 }
@@ -263,6 +354,8 @@ fn findConflict(states: []State, all_accesses: []const Access, start: usize, end
 /// lowering, not inferred aliases. A diagnostic may name a prior loop iteration.
 pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir.Body, places: []const Place, accesses: []const Access) !?Conflict {
     const n = body.instructions.len;
+    const tree = try PlaceTree.init(allocator, places);
+    defer tree.deinit();
     const moves = try allocator.alloc(bool, places.len);
     defer allocator.free(moves);
     for (places, moves) |place, *is_move| {
@@ -273,6 +366,9 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         if (inferred != .value_dependent and inferred != resolved) return error.InvalidOwnershipAccess;
         is_move.* = resolved == .move;
     }
+    for (places, 0..) |place, i| if (place.projection) |projection| {
+        if (moves[i] and !moves[projection.parent]) return error.InvalidOwnershipAccess;
+    };
     var previous: usize = 0;
     for (accesses) |access| {
         const at = @backingInt(access.at);
@@ -302,8 +398,8 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
     defer allocator.free(reachable);
     @memset(reachable, false);
     reachable[0] = true;
-    for (places, states[0..places.len]) |place, *state| {
-        state.* = .{ .missing = if (place.initialized) 0 else uninitialized };
+    for (states[0..places.len], 0..) |*state, place| {
+        state.* = .{ .missing = if (places[tree.rootIndex(place)].initialized) 0 else uninitialized };
     }
     // Missing-state union is a may analysis. Initialize kills incoming missing
     // states; moves generate them. Unreachable siblings never affect a join.
@@ -316,8 +412,8 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
             for (edges[i]) |successor| {
                 if (successor == n) continue;
                 @memcpy(scratch, incoming);
-                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, null);
-                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, successor);
+                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, null, &tree);
+                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, successor, &tree);
                 const target = states[successor * places.len ..][0..places.len];
                 if (!reachable[successor]) {
                     reachable[successor] = true;
@@ -336,12 +432,12 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         const incoming = states[i * places.len ..][0..places.len];
         const events = accesses[offsets[i]..offsets[i + 1]];
         @memcpy(scratch, incoming);
-        if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, null, body, places)) |conflict| return conflict;
+        if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, null, body, &tree)) |conflict| return conflict;
         for (edges[i], 0..) |successor, edge| {
             if (successor == n or (edge == 1 and successor == edges[i][0])) continue;
             @memcpy(scratch, incoming);
-            apply(scratch, events, offsets[i], moves, null);
-            if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, successor, body, places)) |conflict| return conflict;
+            apply(scratch, events, offsets[i], moves, null, &tree);
+            if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, successor, body, &tree)) |conflict| return conflict;
         }
     }
     return null;
@@ -800,6 +896,90 @@ fn testLinear(allocator: std.mem.Allocator) !void {
 test "move flow reads transfers reinitialization copy values and evaluation order under OOM" {
     try testLinear(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLinear, .{});
+}
+
+fn testPartialPlaces(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .source = @fromBackingInt(0), .start = 0, .end = 0 };
+    const inner = try t.ir.internType(.{ .record = .{ .identity = 20, .fields = &.{} } });
+    try t.ir.setRecordFields(inner, &.{ .{ .name = "a", .ty = t.array, .span = span }, .{ .name = "b", .ty = t.array, .span = span } });
+    const outer = try t.ir.internType(.{ .record = .{ .identity = 21, .fields = &.{} } });
+    try t.ir.setRecordFields(outer, &.{ .{ .name = "inner", .ty = inner, .span = span }, .{ .name = "other", .ty = t.array, .span = span } });
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    // Deliberately interleave an unrelated root and the nested descendants.
+    const places = [_]Place{
+        .{ .ty = outer, .span = span, .initialized = true },
+        t.place(true),
+        .{ .ty = inner, .span = span, .projection = .{ .parent = 0, .field = 0 } },
+        .{ .ty = t.array, .span = span, .projection = .{ .parent = 0, .field = 1 } },
+        .{ .ty = t.array, .span = span, .projection = .{ .parent = 2, .field = 0 } },
+        .{ .ty = t.array, .span = span, .projection = .{ .parent = 2, .field = 1 } },
+    };
+    var code = t.instructions();
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(7) };
+    const E = struct {
+        fn event(at: u32, place: usize, kind: AccessKind) Access {
+            return .{ .at = @fromBackingInt(at), .place = place, .kind = kind };
+        }
+    }.event;
+    const cases = [_]struct { events: []const Access, missing: ?usize = null }{
+        .{ .events = &.{ E(0, 4, .consume), E(1, 5, .read), E(2, 3, .read), E(3, 0, .address), E(4, 1, .read) } },
+        .{ .events = &.{ E(0, 4, .consume), E(1, 0, .read) }, .missing = 4 },
+        .{ .events = &.{ E(0, 4, .consume), E(1, 4, .consume) }, .missing = 4 },
+        .{ .events = &.{ E(0, 4, .consume), E(1, 4, .initialize), E(2, 0, .read) } },
+        .{ .events = &.{ E(0, 2, .consume), E(1, 4, .initialize) }, .missing = 2 },
+        .{ .events = &.{ E(0, 4, .consume), E(1, 2, .initialize), E(2, 0, .read) } },
+        .{ .events = &.{ E(0, 0, .consume), E(1, 3, .initialize) }, .missing = 0 },
+        .{ .events = &.{ E(0, 0, .consume), E(1, 0, .initialize), E(2, 4, .read), E(3, 5, .read) } },
+    };
+    for (cases) |case| {
+        const conflict = try check(allocator, &ownership, body, &places, case.events);
+        if (case.missing) |missing| {
+            try std.testing.expectEqual(missing, conflict.?.place);
+            try std.testing.expectEqual(ConflictKind.use_after_move, conflict.?.kind);
+            try std.testing.expectEqual(code[0].span, conflict.?.origin);
+        } else try std.testing.expectEqual(@as(?Conflict, null), conflict);
+    }
+    t.condition(&code[0]);
+    code[5].op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 1, .else_start = 3, .then_value = @fromBackingInt(2), .else_value = @fromBackingInt(4) } };
+    const branches = [_]Access{ E(1, 4, .consume), E(3, 3, .consume), E(6, 4, .initialize), E(7, 0, .read) };
+    try std.testing.expectEqual(@as(usize, 3), (try check(allocator, &ownership, body, &places, &branches)).?.place);
+    var restored = branches;
+    restored[3] = E(7, 3, .initialize);
+    try std.testing.expectEqual(@as(?Conflict, null), try check(allocator, &ownership, body, &places, &restored));
+    code = t.instructions();
+    t.condition(&code[1]);
+    code[6].op = .{ .loop = .{ .condition_start = 1, .body_start = 2, .continuation_start = 4, .condition = @fromBackingInt(1), .body = @fromBackingInt(3), .continuation = @fromBackingInt(4), .else_start = 5, .else_value = @fromBackingInt(5) } };
+    const loop = [_]Access{ E(2, 4, .consume), E(4, 4, .initialize), E(7, 0, .read) };
+    try std.testing.expectEqual(@as(?Conflict, null), try check(allocator, &ownership, body, &places, &loop));
+    code[3].op = .{ .loop_break = null };
+    try std.testing.expectEqual(@as(usize, 4), (try check(allocator, &ownership, body, &places, &loop)).?.place);
+}
+
+test "move flow partial places preserve siblings restore subtrees and follow CFG under OOM" {
+    try testPartialPlaces(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testPartialPlaces, .{});
+}
+
+test "move flow rejects noncanonical projection forests" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const code = t.instructions();
+    var places = [_]Place{ t.place(true), t.place(false), t.place(false) };
+    places[1].projection = .{ .parent = 0, .field = 0 };
+    places[2].projection = .{ .parent = 0, .field = 0 };
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(7) };
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &places, &.{}));
+    places[2].projection.?.parent = 2;
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &places, &.{}));
+    places[2].projection = .{ .parent = 1, .field = 0 };
+    places[1].projection.?.parent = 2;
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &places, &.{}));
+    places[1].projection.?.parent = 0;
+    places[1].initialized = true;
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &places, &.{}));
 }
 
 fn testEdgeAccesses(allocator: std.mem.Allocator) !void {

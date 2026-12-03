@@ -719,9 +719,15 @@ pub fn checkMoveAssertions(self: *const Ir, id: FunctionId, assertions: MoveAsse
 
 fn checkMoveAssertionsWithFacts(self: *const Ir, function: Function, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
     const body = function.body orelse return error.MissingFunctionBody;
-    for (assertions.places) |place| {
+    for (assertions.places, 0..) |place, i| {
         _ = self.getType(place.ty) orelse return error.InvalidTypeId;
         try self.validateSpan(place.span);
+        if (place.projection) |projection| {
+            if (projection.parent >= i) return error.InvalidOwnershipAccess;
+            const parent = self.getType(assertions.places[projection.parent].ty) orelse return error.InvalidTypeId;
+            if (parent != .record or parent.record.tagged or projection.field >= parent.record.fields.len or
+                parent.record.fields[projection.field].ty != place.ty) return error.InvalidOwnershipAccess;
+        }
     }
     return MoveCheck.check(self.allocator, ownership, body, assertions.places, assertions.accesses);
 }
@@ -4084,6 +4090,61 @@ fn testMoveAssertionOwnership(allocator: std.mem.Allocator) !void {
     try ir.verify();
     ir.clearFunctions();
     try ir.verify();
+}
+
+fn testProjectedMoveAssertions(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const span: Span = .{ .start = 0, .end = 0 };
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const array = try ir.internType(.{ .array = .{ .child = boolean } });
+    const record = try ir.internType(.{ .record = .{ .identity = 30, .fields = &.{} } });
+    try ir.setRecordFields(record, &.{ .{ .name = "a", .ty = array, .span = span }, .{ .name = "b", .ty = array, .span = span } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const function = try ir.addFunction("projected", signature, span);
+    const nothing = try ir.internConstant(.{ .ty = unit, .value = .void });
+    const instruction: Instruction = .{ .ty = unit, .span = span, .op = .{ .constant = nothing } };
+    try ir.setFunctionBody(function, &.{ instruction, instruction, instruction }, @fromBackingInt(2));
+    const places = [_]MoveCheck.Place{
+        .{ .ty = record, .span = span, .initialized = true },
+        .{ .ty = array, .span = span, .projection = .{ .parent = 0, .field = 0 } },
+        .{ .ty = array, .span = span, .projection = .{ .parent = 0, .field = 1 } },
+    };
+    const accesses = [_]MoveCheck.Access{
+        .{ .at = @fromBackingInt(0), .place = 1, .kind = .consume },
+        .{ .at = @fromBackingInt(1), .place = 2, .kind = .read },
+        .{ .at = @fromBackingInt(2), .place = 0, .kind = .address },
+    };
+    try ir.setMoveAssertions(function, .{ .places = &places, .accesses = &accesses });
+    const retained = ir.getFunction(function).?.move_assertions.?;
+    try ir.verify();
+    var whole_read = accesses;
+    whole_read[2].kind = .read;
+    try expectMoveAssertionError(error.UseAfterMove, ir.setMoveAssertions(function, .{ .places = &places, .accesses = &whole_read }));
+    try std.testing.expectEqual(retained.places.ptr, ir.getFunction(function).?.move_assertions.?.places.ptr);
+    for (0..5) |variant| {
+        var invalid = places;
+        switch (variant) {
+            0 => invalid[1].projection.?.parent = 1,
+            1 => invalid[1].projection.?.field = 2,
+            2 => invalid[1].ty = boolean,
+            3 => invalid[2].projection.?.field = 0,
+            4 => invalid[0].ty = array,
+            else => unreachable,
+        }
+        try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(function, .{ .places = &invalid, .accesses = &accesses }));
+    }
+    const mutable = @constCast(retained.places);
+    mutable[2].projection.?.field = 0;
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.verify());
+    mutable[2].projection.?.field = 1;
+    try ir.verify();
+}
+
+test "move assertions validate canonical struct projections under OOM" {
+    try testProjectedMoveAssertions(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testProjectedMoveAssertions, .{});
 }
 
 test "move assertions own tables replace atomically and retain source qualified conflicts under OOM" {
