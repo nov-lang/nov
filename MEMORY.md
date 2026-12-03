@@ -204,6 +204,28 @@ All 135 IR tests and 45 borrow tests pass in ReleaseSafe; producer discovery pas
 retained-snapshot identity across replacement still need work; no source switch
 or removal of existing checks has occurred.
 
+Retained owned loads now carry separate availability/version tokens, not extra
+runtime owners. Local/field replacement invalidates earlier snapshots of the same
+root; source reinitialization cannot revive them. Fresh loads get fresh tokens.
+Projection/readonly provenance and selected-edge yields retain token checks;
+independent scalar copies and cloned results do not. Invalidation can repeat
+without requiring an already-dead snapshot to be live. Field replacement currently
+invalidates retained snapshots of its entire containing root conservatively;
+path-sensitive lifetime/snapshot refinement remains deferred to borrow integration.
+
+All 15 producer tests and 10 CFG move tests pass in Debug/ReleaseSafe, including
+source evaluation-order cases and verified-IR/OOM stale/fresh/mixed-use snapshots.
+All 135 IR tests and 45 borrow tests pass in ReleaseSafe; build discovery passes
+16/16 including its root, and executable/formatting/diff checks pass. These remain
+opt-in proofs and do not change legacy source semantics.
+
+Open capture-ownership decision: historical `@clone` shares closure environments.
+That cannot duplicate a move-only/one-shot closure's owning captures unchanged.
+Before enabling capture-aware ownership, choose whether cloning such closures
+rejects or creates a new environment with independently cloned owned captures.
+Copyable closures and borrowed/exclusive captures need to retain their respective
+ownership and lifetime constraints; no new cloning rule is approved here.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
