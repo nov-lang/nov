@@ -81,6 +81,26 @@ matrices; the build runner discovers 7/7 including its root. The executable
 build and focused shared-array/view/field-borrow CLI gates pass (162/162 steps),
 and formatting/diff checks pass.
 
+IR functions can now own optional move-assertion tables via
+`Ir.setMoveAssertions`. Publication validates the supplied places/events, copies
+both tables atomically, and preserves earlier metadata on invalid input or OOM.
+`Ir.checkMoveAssertions` returns qualified access/origin spans; `Ir.verify`
+rechecks stored assertions and rejects use-after-move/uninitialized uses. Function
+cleanup owns their allocations. Unknown callable ownership, invalid IDs/spans,
+out-of-range events and copy downgrades of owned types reject. Borrow checking
+still runs after the move assertions, including when the supplied tables are
+empty. All 134 IR tests pass in Debug/ReleaseSafe, all 6 move-flow tests pass in
+both modes, and all 45 borrow tests pass in ReleaseSafe; the build discovers the
+2 new assertion tests (3/3 including its root). The executable build,
+shared-array/view/field-borrow CLI gates (162/162 steps), and formatting/diff
+checks pass.
+
+These are optional lowering assertions during migration, not certification that
+all IR transfers have been annotated. Unannotated functions retain the legacy
+shared-array proof; merely attaching metadata does not enable owned semantics.
+Before that switch, lowering must establish complete event coverage and the
+connection between logical places and actual transfers/borrows.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

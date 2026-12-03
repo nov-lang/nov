@@ -14,14 +14,16 @@ pub const Place = struct {
     /// Capture-aware value flow must resolve callable-dependent ownership.
     resolved: ?Ownership.Transfer = null,
 };
+pub const AccessKind = enum { read, consume, initialize };
+pub const ConflictKind = enum { uninitialized, use_after_move };
 pub const Access = struct {
     at: Ir.ValueId,
     place: usize,
-    kind: enum { read, consume, initialize },
+    kind: AccessKind,
 };
 pub const Conflict = struct {
     place: usize,
-    kind: enum { uninitialized, use_after_move },
+    kind: ConflictKind,
     access: Ir.Span,
     origin: Ir.Span,
 };

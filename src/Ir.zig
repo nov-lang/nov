@@ -4,6 +4,8 @@ const Ir = @This();
 const Source = @import("Source.zig");
 const Compilation = @import("Compilation.zig");
 const BorrowCheck = @import("BorrowCheck.zig");
+const Ownership = @import("Ownership.zig");
+const MoveCheck = @import("MoveCheck.zig");
 const ExportNames = @import("ExportNames.zig");
 
 // Integer widths describe resolved values; no literal defaults or overflow policy
@@ -53,6 +55,12 @@ pub const Function = struct {
     is_closure: bool = false,
     environment_layout: ?FunctionId = null,
     captures: []const Capture = &.{},
+    /// Optional lowering assertions during migration, not proof of event coverage.
+    move_assertions: ?MoveAssertions = null,
+};
+pub const MoveAssertions = struct {
+    places: []const MoveCheck.Place,
+    accesses: []const MoveCheck.Access,
 };
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
@@ -399,6 +407,10 @@ pub const VerifyError = ValidationError || error{
     OperandTypeMismatch,
     InvalidOperation,
     BorrowConflict,
+    InvalidOwnershipAccess,
+    UnresolvedOwnership,
+    UseAfterMove,
+    UninitializedValue,
     InvalidCall,
     InvalidReturn,
     InvalidRegion,
@@ -692,6 +704,52 @@ pub fn publishFunctionBody(self: *Ir, id: FunctionId, instructions: []const Inst
     self.functions.items[@backingInt(id)].body = .{ .instructions = owned, .result = result };
 }
 
+/// Checks supplied logical-place assertions; lowering must separately establish
+/// their completeness and relation to actual ownership transfers before enabling
+/// the owned-array language model. Existing shared-array safety is not replaced.
+pub fn checkMoveAssertions(self: *const Ir, id: FunctionId, assertions: MoveAssertions) VerifyError!?MoveCheck.Conflict {
+    const function = self.getFunction(id) orelse return error.InvalidFunctionId;
+    const body = function.body orelse return error.MissingFunctionBody;
+    try self.validateFunction(function);
+    try self.validateBodyStructure(function, body);
+    var ownership = try Ownership.init(self.allocator, self);
+    defer ownership.deinit();
+    return self.checkMoveAssertionsWithFacts(function, assertions, &ownership);
+}
+
+fn checkMoveAssertionsWithFacts(self: *const Ir, function: Function, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
+    const body = function.body orelse return error.MissingFunctionBody;
+    for (assertions.places) |place| {
+        _ = self.getType(place.ty) orelse return error.InvalidTypeId;
+        try self.validateSpan(place.span);
+    }
+    return MoveCheck.check(self.allocator, ownership, body, assertions.places, assertions.accesses);
+}
+
+fn requireMoveAvailability(conflict: ?MoveCheck.Conflict) VerifyError!void {
+    if (conflict) |issue| return switch (issue.kind) {
+        .uninitialized => error.UninitializedValue,
+        .use_after_move => error.UseAfterMove,
+    };
+}
+
+/// Copies both tables atomically. Invalid assertions or allocation failure leave
+/// any earlier assertions intact; all referenced instruction IDs are body-local.
+pub fn setMoveAssertions(self: *Ir, id: FunctionId, assertions: MoveAssertions) BuildError!void {
+    try requireMoveAvailability(try self.checkMoveAssertions(id, assertions));
+    const places = try self.allocator.dupe(MoveCheck.Place, assertions.places);
+    errdefer self.allocator.free(places);
+    const accesses = try self.allocator.dupe(MoveCheck.Access, assertions.accesses);
+    const function = &self.functions.items[@backingInt(id)];
+    if (function.move_assertions) |previous| self.freeMoveAssertions(previous);
+    function.move_assertions = .{ .places = places, .accesses = accesses };
+}
+
+fn freeMoveAssertions(self: *Ir, assertions: MoveAssertions) void {
+    self.allocator.free(assertions.places);
+    self.allocator.free(assertions.accesses);
+}
+
 fn freeOperands(self: *Ir, op: Operation) void {
     switch (op) {
         .closure_init => |closure| self.allocator.free(closure.captures),
@@ -717,6 +775,7 @@ pub fn clearFunctions(self: *Ir) void {
     for (self.functions.items) |function| {
         self.allocator.free(function.name);
         self.allocator.free(function.captures);
+        if (function.move_assertions) |assertions| self.freeMoveAssertions(assertions);
         if (function.export_name) |name| self.allocator.free(name);
         if (function.extern_name) |name| self.allocator.free(name);
         if (function.body) |body| {
@@ -861,6 +920,18 @@ pub fn internConstant(self: *Ir, constant: Constant) InternError!ConstId {
 /// simple linear interning/quadratic duplicate checks suit the initial small pool.
 pub fn verify(self: *const Ir) VerifyError!void {
     try self.verifyStructure();
+    var has_moves = false;
+    for (self.functions.items) |function| if (function.move_assertions != null) {
+        has_moves = true;
+        break;
+    };
+    if (has_moves) {
+        var ownership = try Ownership.init(self.allocator, self);
+        defer ownership.deinit();
+        for (self.functions.items) |function| if (function.move_assertions) |assertions| {
+            try requireMoveAvailability(try self.checkMoveAssertionsWithFacts(function, assertions, &ownership));
+        };
+    }
     if (try BorrowCheck.checkSharedProgram(self.allocator, self) != null) return error.BorrowConflict;
 }
 
@@ -3892,6 +3963,154 @@ fn testReadonlyFormatting(allocator: std.mem.Allocator) !void {
 
 test "readonly reference formatting exact owner signatures and nonescaping permissions under OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReadonlyFormatting, .{});
+}
+
+fn expectMoveAssertionError(expected: anyerror, result: anyerror!void) !void {
+    if (result) |_| {
+        return error.TestExpectedError;
+    } else |err| {
+        if (err == error.OutOfMemory) return err;
+        try std.testing.expectEqual(expected, err);
+    }
+}
+
+fn testMoveAssertionOwnership(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    try ir.source_lengths.appendSlice(allocator, &.{ 100, 200 });
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const array = try ir.internType(.{ .array = .{ .child = boolean } });
+    const signature = try ir.internType(.{ .function = .{ .params = &.{array}, .result = unit } });
+    const unit_value = try ir.internConstant(.{ .ty = unit, .value = .void });
+    const span: Span = .{ .start = 0, .end = 0 };
+    const good = try ir.addFunction("reinitialized", signature, span);
+    const bad = try ir.addFunction("moved", signature, span);
+    var code = [_]Instruction{
+        .{ .ty = array, .span = .{ .start = 0, .end = 1 }, .op = .{ .parameter = 0 } },
+        .{ .ty = array, .span = .{ .start = 2, .end = 3 }, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = array, .span = .{ .start = 4, .end = 5 }, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = array, .span = .{ .source = @fromBackingInt(1), .start = 6, .end = 7 }, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = array, .span = .{ .start = 8, .end = 9 }, .op = .{ .array_literal = &.{} } },
+        .{ .ty = unit, .span = .{ .start = 10, .end = 11 }, .op = .{ .local_store = .{ .slot = @fromBackingInt(1), .value = @fromBackingInt(4) } } },
+        .{ .ty = array, .span = .{ .source = @fromBackingInt(1), .start = 12, .end = 13 }, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = unit, .span = span, .op = .{ .constant = unit_value } },
+    };
+    try ir.setFunctionBody(good, &code, @fromBackingInt(7));
+    code[5].op = .{ .constant = unit_value };
+    try ir.setFunctionBody(bad, &code, @fromBackingInt(7));
+    var places = [_]MoveCheck.Place{
+        .{ .ty = array, .span = code[1].span },
+        .{ .ty = array, .span = code[3].span },
+    };
+    var accesses = [_]MoveCheck.Access{
+        .{ .at = @fromBackingInt(1), .place = 0, .kind = .initialize },
+        .{ .at = @fromBackingInt(2), .place = 0, .kind = .consume },
+        .{ .at = @fromBackingInt(3), .place = 1, .kind = .initialize },
+        .{ .at = @fromBackingInt(5), .place = 0, .kind = .initialize },
+        .{ .at = @fromBackingInt(6), .place = 0, .kind = .read },
+    };
+    const assertions: MoveAssertions = .{ .places = &places, .accesses = &accesses };
+    try ir.setMoveAssertions(good, assertions);
+    const owned = ir.getFunction(good).?.move_assertions.?;
+    try std.testing.expect(owned.places.ptr != places[0..].ptr);
+    try std.testing.expect(owned.accesses.ptr != accesses[0..].ptr);
+    places[0].ty = boolean;
+    accesses[1].kind = .read;
+    try std.testing.expectEqual(array, owned.places[0].ty);
+    try std.testing.expectEqual(MoveCheck.AccessKind.consume, owned.accesses[1].kind);
+    places[0].ty = array;
+    accesses[1].kind = .consume;
+    try ir.verify();
+    const consumed = [_]MoveCheck.Access{ accesses[0], accesses[1], accesses[2], accesses[4] };
+    const rejected: MoveAssertions = .{ .places = &places, .accesses = &consumed };
+    const conflict = (try ir.checkMoveAssertions(bad, rejected)).?;
+    try std.testing.expectEqual(MoveCheck.ConflictKind.use_after_move, conflict.kind);
+    try std.testing.expectEqual(code[6].span, conflict.access);
+    try std.testing.expectEqual(code[2].span, conflict.origin);
+    try expectMoveAssertionError(error.UseAfterMove, ir.setMoveAssertions(bad, rejected));
+    try std.testing.expect(ir.getFunction(bad).?.move_assertions == null);
+    try expectMoveAssertionError(error.UseAfterMove, ir.setMoveAssertions(good, rejected));
+    try std.testing.expectEqual(owned.places.ptr, ir.getFunction(good).?.move_assertions.?.places.ptr);
+    try std.testing.expectEqual(owned.accesses.ptr, ir.getFunction(good).?.move_assertions.?.accesses.ptr);
+    const uninitialized = [_]MoveCheck.Access{.{ .at = @fromBackingInt(2), .place = 0, .kind = .read }};
+    const missing: MoveAssertions = .{ .places = &places, .accesses = &uninitialized };
+    try expectMoveAssertionError(error.UninitializedValue, ir.setMoveAssertions(bad, missing));
+    const missing_issue = (try ir.checkMoveAssertions(bad, missing)).?;
+    try std.testing.expectEqual(places[0].span, missing_issue.origin);
+    var invalid = places;
+    invalid[0].resolved = .copy;
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(good, .{ .places = &invalid, .accesses = &accesses }));
+    invalid = places;
+    invalid[0].ty = @fromBackingInt(9999);
+    try expectMoveAssertionError(error.InvalidTypeId, ir.setMoveAssertions(good, .{ .places = &invalid, .accesses = &accesses }));
+    invalid = places;
+    invalid[0].span.source = @fromBackingInt(2);
+    try expectMoveAssertionError(error.InvalidSourceSpan, ir.setMoveAssertions(good, .{ .places = &invalid, .accesses = &accesses }));
+    var invalid_accesses = accesses;
+    invalid_accesses[4].at = @fromBackingInt(99);
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(good, .{ .places = &places, .accesses = &invalid_accesses }));
+    invalid_accesses = accesses;
+    invalid_accesses[1].place = 2;
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(good, .{ .places = &places, .accesses = &invalid_accesses }));
+    // Replacement must retain the old allocations until both new tables exist.
+    {
+        errdefer {
+            const retained = ir.getFunction(good).?.move_assertions.?;
+            std.debug.assert(retained.places.ptr == owned.places.ptr);
+            std.debug.assert(retained.accesses.ptr == owned.accesses.ptr);
+        }
+        try ir.setMoveAssertions(good, assertions);
+    }
+    const replacement = ir.getFunction(good).?.move_assertions.?;
+    try std.testing.expect(replacement.places.ptr != owned.places.ptr);
+    try std.testing.expect(replacement.accesses.ptr != owned.accesses.ptr);
+    // Verification rechecks owned metadata rather than trusting publication.
+    const mutable_accesses = @constCast(replacement.accesses);
+    mutable_accesses[3].kind = .read;
+    try ir.verifyStructure();
+    try expectMoveAssertionError(error.UseAfterMove, ir.verify());
+    mutable_accesses[3].kind = .initialize;
+    try ir.verify();
+    ir.clearFunctions();
+    try ir.verify();
+}
+
+test "move assertions own tables replace atomically and retain source qualified conflicts under OOM" {
+    try testMoveAssertionOwnership(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMoveAssertionOwnership, .{});
+}
+
+test "move assertions require published bodies and resolved ownership without disabling borrow safety" {
+    var ir = Ir.init(std.testing.allocator);
+    defer ir.deinit();
+    ir.source_len = 10;
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const array = try ir.internType(.{ .array = .{ .child = boolean, .mutable = true } });
+    const callback = try ir.internType(.{ .function = .{ .params = &.{}, .result = unit } });
+    const span: Span = .{ .start = 0, .end = 0 };
+    const f = try ir.addFunction("published", callback, span);
+    const empty: MoveAssertions = .{ .places = &.{}, .accesses = &.{} };
+    try std.testing.expectError(error.InvalidFunctionId, ir.setMoveAssertions(@fromBackingInt(9999), empty));
+    try std.testing.expectError(error.MissingFunctionBody, ir.setMoveAssertions(f, empty));
+    const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    const unit_value = try ir.internConstant(.{ .ty = unit, .value = .void });
+    const code = [_]Instruction{
+        .{ .ty = boolean, .span = span, .op = .{ .constant = yes } },
+        .{ .ty = array, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(0)} } },
+        .{ .ty = array, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } },
+        .{ .ty = unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(2) } },
+        .{ .ty = unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(3), .index = null, .mutable = true } } },
+        .{ .ty = array, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+        .{ .ty = array, .span = span, .op = .{ .borrow_read = @fromBackingInt(4) } },
+        .{ .ty = unit, .span = span, .op = .{ .constant = unit_value } },
+    };
+    try ir.publishFunctionBody(f, &code, @fromBackingInt(7));
+    const unresolved: MoveCheck.Place = .{ .ty = callback, .span = span, .initialized = true };
+    try std.testing.expectError(error.UnresolvedOwnership, ir.setMoveAssertions(f, .{ .places = &.{unresolved}, .accesses = &.{} }));
+    try ir.setMoveAssertions(f, empty);
+    try std.testing.expectError(error.BorrowConflict, ir.verify());
 }
 
 fn testReadonlyOperators(allocator: std.mem.Allocator) !void {
