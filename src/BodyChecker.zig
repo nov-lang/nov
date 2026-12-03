@@ -1177,7 +1177,7 @@ const Context = struct {
         if (self.emitter) |emitter| {
             if (binding.borrowed) {
                 binding.borrow = try emitter.append(try self.ir.internType(.void), name_span, .{ .reference_parameter = .{ .index = index, .ty = known.ty } });
-            } else if ((self.borrowedName(name) or try self.ir.needsArrayCopy(known.ty)) and ty != .void) {
+            } else if ((self.borrowedName(name) or ty == .function or try self.ir.needsArrayCopy(known.ty)) and ty != .void) {
                 const value = try emitter.append(known.ty, name_span, .{ .parameter = index });
                 binding.slot = try emitter.append(known.ty, name_span, .{ .local_slot = value });
             }
@@ -1564,7 +1564,7 @@ const Context = struct {
         if (self.terminated) return true;
         if (!try validateLocalType(self.module, self.ir, node, ty)) return false;
         const known = annotation orelse Known{ .ty = ty };
-        const slot = if ((decl.is_mutable or try self.ir.needsArrayCopy(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
+        const slot = if ((decl.is_mutable or self.ir.getType(ty).? == .function or try self.ir.needsArrayCopy(ty) or self.borrowedName(name)) and self.ir.getType(ty).? != .void and self.emitter != null)
             try self.emitter.?.append(ty, self.irSpan(node), .{ .local_slot = try self.emitter.?.value(decl.init_node) })
         else
             null;
@@ -8241,6 +8241,53 @@ test "inferred closure callees preserve reference capture restrictions" {
     try std.testing.expect(module.hasErrors());
     try std.testing.expect(!sema.lowering_complete);
     try std.testing.expectEqual(Module.Diagnostic.Tag.unsupported_borrow, module.diagnostics.items[0].tag);
+}
+
+fn testCallableOwnershipStorage(allocator: std.mem.Allocator) !void {
+    const source =
+        "let apply: (callback: (int) -> int, x: int) -> int = callback(x)\n" ++
+        "let main: () = {let offset: int = 1\nlet f = (x: int) -> int {x + offset}\n" ++
+        "let g = f\nlet h = @clone(g)\n@println(apply(g, 1), f(2), h(3))}\n";
+    var module = try Module.init(allocator, "callable-storage.nov", source);
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verify();
+    var parameter = false;
+    var alias = false;
+    var locals: usize = 0;
+    for (sema.ir.functions.items) |function| {
+        const body = function.body orelse continue;
+        for (body.instructions, 0..) |instruction, i| {
+            if (instruction.op != .local_slot or sema.ir.getType(instruction.ty).? != .function) continue;
+            const initializer = body.instructions[@backingInt(instruction.op.local_slot)];
+            if (std.mem.eql(u8, function.name, "apply") and initializer.op == .parameter and initializer.op.parameter == 0) {
+                parameter = true;
+                var loaded = false;
+                for (body.instructions) |use| {
+                    if (use.op == .local_load and @backingInt(use.op.local_load) == i) loaded = true;
+                }
+                try std.testing.expect(loaded);
+            }
+            if (!std.mem.eql(u8, function.name, "main")) continue;
+            locals += 1;
+            if (initializer.op == .local_load) {
+                const prior = body.instructions[@backingInt(initializer.op.local_load)];
+                try std.testing.expect(prior.op == .local_slot);
+                try std.testing.expectEqual(instruction.ty, prior.ty);
+                alias = true;
+            }
+        }
+    }
+    try std.testing.expect(parameter);
+    try std.testing.expect(alias);
+    try std.testing.expectEqual(@as(usize, 3), locals);
+}
+
+test "callable ownership storage preserves parameter and immutable alias transfers under OOM" {
+    try testCallableOwnershipStorage(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCallableOwnershipStorage, .{});
 }
 
 test "inferred closures lower concrete signatures captures and generic callbacks" {

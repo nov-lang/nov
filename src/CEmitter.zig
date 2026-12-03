@@ -7492,6 +7492,22 @@ test "inferred closure generic map filter fold callback first forced GC all mode
         try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "[2, 4, 6, 8] [6, 8] 14\n[2, 3, 4, 5]\n[3, 6, 9, 12]\n[11, 12, 13, 14]\n", "", mode);
 }
 
+test "callable ownership storage aliases parameters and clones retain environments under forced GC" {
+    const c = try arrayTestProgram(
+        \\let apply: (callback: (int)->int, x: int)->int = callback(x)
+        \\let main: () = {
+        \\ let offset: int = 1
+        \\ let f = (x: int)->int {x + offset}
+        \\ let g = f
+        \\ let h = @clone(g)
+        \\ @println(apply(g, 1), f(2), h(3))
+        \\}
+    );
+    defer test_gpa.free(c);
+    for ([_][]const u8{ "-O0", "-O3" }) |mode|
+        try compileAndRunMode(c, "typedef int nonempty_translation_unit;", 0, "2 3 4\n", "", mode);
+}
+
 test "inferred closure expected signatures mixed parameters default floats results and return all modes" {
     const c = try arrayTestProgram(
         \\let apply:(x:`T,f:(`T)->`U)->`U=f(x)

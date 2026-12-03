@@ -260,6 +260,22 @@ one-shot calls and owning-closure clone rejection in source programs. Transitive
 captured closures/aggregate clone eligibility, capture lifetimes and creation-time
 owner transfers still need integration; no legacy checks have been removed.
 
+Callable storage prerequisite: ordinary function-valued locals and parameters
+now receive stable IR slots. Alias declarations emit load/store boundaries rather
+than invisibly reusing one SSA handle, making future callable moves observable.
+Generic template carriers retain their existing handling. This preserves current
+runtime sharing and does not enable closure ownership enforcement. Aggregate
+fields containing callables still need capture-aware transfer integration.
+
+The new storage/OOM test and all 10 inferred-closure tests pass in Debug/ReleaseSafe.
+All 18 producer tests pass in both modes; all 4 callable-flow tests, 135 IR tests
+and 45 borrow tests pass in ReleaseSafe. A focused generated-C alias/parameter/
+clone regression passes O0/O3 with forced GC, and the executable build passes.
+The broader existing `closures snapshots shared escaping cells nested functions
+and forced GC` fixture is currently rejected for writing through `a: []int`
+(`immutable_assignment`); it was left unchanged rather than fixing unrelated
+fixture capabilities in this step.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
