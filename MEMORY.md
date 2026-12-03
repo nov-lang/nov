@@ -62,6 +62,12 @@ callable signatures, stale snapshots, shared layout DAGs and exhaustive allocati
 failures. All three owning tests pass in Debug/ReleaseSafe, and the build test
 runner discovers them (4/4 including its root). No source semantics changed yet.
 
+The instruction CFG builder now lives in `src/ControlFlow.zig`. Borrow checking
+uses it directly, and move analysis will share its branch, short-circuit, loop,
+break/continue, return, panic and noreturn successors. This is a behavior-preserving
+extraction, not a change to loan rules. All 45 borrow-checker tests pass in Debug
+and ReleaseSafe, and all 132 IR tests pass in ReleaseSafe after the extraction.
+
 ## Previous implementation and validation history
 
 The previous shared-array value model is active in the frontend, C backend and

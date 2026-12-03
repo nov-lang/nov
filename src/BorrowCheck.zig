@@ -4,6 +4,7 @@ const std = @import("std");
 const Ir = @import("Ir.zig");
 const ArrayAliases = @import("ArrayAliases.zig");
 const CallEffects = @import("CallEffects.zig");
+const ControlFlow = @import("ControlFlow.zig");
 const TraversalLoans = @import("TraversalLoans.zig");
 const Module = @import("Module.zig");
 const Lowering = @import("Lowering.zig");
@@ -118,52 +119,8 @@ fn checkInternal(allocator: std.mem.Allocator, source_body: Ir.Body, ir: ?*const
     };
     if (!has_borrows) return null;
     const n = body.instructions.len;
-    const edges = try allocator.alloc([2]usize, n);
+    const edges = try ControlFlow.build(allocator, body);
     defer allocator.free(edges);
-    for (edges, 0..) |*edge, i| edge.* = .{ i + 1, n };
-    // Outer regions first, then inner regions refine their own boundary edges.
-    var end = n;
-    while (end > 0) {
-        end -= 1;
-        switch (body.instructions[end].op) {
-            .branch => |b| {
-                edges[b.then_start - 1] = .{ if (b.then_start < b.else_start) b.then_start else end, b.else_start };
-                if (b.then_start < b.else_start) edges[b.else_start - 1] = .{ end, n };
-            },
-            .short_circuit => |s| edges[s.rhs_start - 1] = .{ s.rhs_start, end },
-            .loop => |l| {
-                const control_end = l.else_start orelse end;
-                edges[l.body_start - 1] = .{ l.body_start, if (l.unconditional) n else control_end };
-                edges[(l.continuation_start orelse control_end) - 1] = .{ l.continuation_start orelse l.condition_start, n };
-                if (l.continuation_start != null) edges[control_end - 1] = .{ l.condition_start, n };
-            },
-            else => {},
-        }
-    }
-    for (body.instructions, 0..) |instruction, i| {
-        switch (instruction.op) {
-            .return_value, .panic => edges[i] = .{ n, n },
-
-            .call => |c| if (c.noreturn) {
-                edges[i] = .{ n, n };
-            },
-            .loop_break, .loop_continue => {
-                const owner = Ir.enclosingLoop(body, i) orelse return error.InvalidRegion;
-                const l = body.instructions[owner].op.loop;
-                edges[i] = .{ if (instruction.op == .loop_break) owner else if (i < l.body_start or (l.continuation_start != null and i >= l.continuation_start.?)) l.condition_start else l.continuation_start orelse l.condition_start, n };
-            },
-            // Terminal merges are unreachable; their children carry the exits.
-            .branch => |b| if (b.returns) {
-                edges[i] = .{ n, n };
-            },
-            .loop => |l| if (l.returns) {
-                edges[i] = .{ n, n };
-            },
-            // Assertions keep region-specific success edges. Failure exits,
-            // so it adds no continuing-path liveness or successor.
-            else => {},
-        }
-    }
     var aliases: ?ArrayAliases = if (shared_arrays) try ArrayAliases.init(allocator, ir.?, body, edges) else null;
     defer if (aliases) |*analysis| analysis.deinit();
     const analysis: ?*const ArrayAliases = if (aliases) |*a| a else null;
