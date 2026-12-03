@@ -146,6 +146,29 @@ The build discovers all eight producer tests (9/9 including its root). Both IR
 assertion tests pass in Debug; all 134 IR tests and 45 borrow tests pass in
 ReleaseSafe. The executable build and formatting/diff checks pass.
 
+Projection reads are now covered by the opt-in producer. Copyable struct fields,
+union payloads/tags and indexed elements get independent value places; owned
+projections retain the whole parent's availability identity. Nested projections
+and readonly handle conversions preserve that provenance. Printing, length and
+cloning can read those projections without consuming the parent. Clone results
+have independent owned storage; effect-free `@TypeOf` queries still emit no read.
+
+Consuming an owned projection rejects until partial-place moves/reinitialization
+are implemented. This guard covers local initialization, arguments, returns,
+constructor inputs, selected yields and value breaks; readonly conversion cannot
+launder a projection into a fresh owner. Field/element stores require a live parent
+and consume replacement values; updating a field cannot restore a moved parent.
+These are staged availability checks, not a complete borrow/lifetime proof or a
+change to source semantics. Owned pattern-payload consumption remains incomplete.
+
+All 12 producer tests and 8 CFG move tests pass in Debug/ReleaseSafe. Four new
+projection tests cover real-source field/index/payload reads, independent scalar
+copies, explicit clones, mutation, whole-parent moves, and conservative rejection
+of partial transfers. Structurally verified IR checks projected provenance,
+assertion publication and exhaustive allocation failures. All 134 IR tests and
+45 borrow tests pass in ReleaseSafe; the build discovers all producer tests
+(13/13 including its root), and executable/formatting/diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
