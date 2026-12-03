@@ -68,6 +68,26 @@ break/continue, return, panic and noreturn successors. This is a behavior-preser
 extraction, not a change to loan rules. All 45 borrow-checker tests pass in Debug
 and ReleaseSafe, and all 132 IR tests pass in ReleaseSafe after the extraction.
 
+`src/MoveCheck.zig` now proves whole-place availability from ordered read,
+consume and initialize events over that CFG. It checks transfers and
+reinitialization, joins only reachable predecessors, catches loop-carried moves,
+and reports source-qualified use/origin spans. Copyable values remain available
+when consumed; callable-dependent places require an explicit capture-aware
+resolution, and metadata cannot downgrade an owned type to copyable. It preserves
+same-instruction evaluation order, independent owners, zero-trip paths, fresh loop
+locals, restoring continuations and terminal exits. Six tests pass in Debug and
+ReleaseSafe, with exhaustive allocation failures for the linear/branch/loop
+matrices; the build runner discovers 7/7 including its root. The executable
+build and focused shared-array/view/field-borrow CLI gates pass (162/162 steps),
+and formatting/diff checks pass.
+
+This is not source-level move enforcement yet: lowering must emit ownership
+access events at the actual transfer/evaluation points, resolve captures and
+one-shot calls, and combine availability with borrow lifetimes. Partial-place
+moves and place identity/projection need integration too. No current alias checks
+have been removed, `[]mut T` is not retired yet, and `let b = a` still has the
+previous runtime/source behavior until the coordinated migration is enabled.
+
 ## Previous implementation and validation history
 
 The previous shared-array value model is active in the frontend, C backend and

@@ -1,0 +1,341 @@
+//! Whole-place initialization and move proof over the shared instruction CFG.
+//! Accesses are supplied in evaluation order by lowering; this pass does not
+//! infer consumption from ordinary IR reads or prove borrow/capture lifetimes.
+const std = @import("std");
+const Ir = @import("Ir.zig");
+const Ownership = @import("Ownership.zig");
+const ControlFlow = @import("ControlFlow.zig");
+const TestAllocations = @import("TestAllocations.zig");
+
+pub const Place = struct {
+    ty: Ir.TypeId,
+    span: Ir.Span,
+    initialized: bool = false,
+    /// Capture-aware value flow must resolve callable-dependent ownership.
+    resolved: ?Ownership.Transfer = null,
+};
+pub const Access = struct {
+    at: Ir.ValueId,
+    place: usize,
+    kind: enum { read, consume, initialize },
+};
+pub const Conflict = struct {
+    place: usize,
+    kind: enum { uninitialized, use_after_move },
+    access: Ir.Span,
+    origin: Ir.Span,
+};
+
+const no_move = std.math.maxInt(usize);
+const uninitialized: u2 = 1;
+const moved: u2 = 2;
+const State = struct {
+    missing: u2 = 0,
+    move: usize = no_move,
+
+    fn merge(self: *State, incoming: State) bool {
+        const next: State = .{ .missing = self.missing | incoming.missing, .move = @min(self.move, incoming.move) };
+        if (std.meta.eql(self.*, next)) return false;
+        self.* = next;
+        return true;
+    }
+};
+
+fn apply(states: []State, accesses: []const Access, offset: usize, moves: []const bool) void {
+    for (accesses, offset..) |access, i| switch (access.kind) {
+        .initialize => states[access.place] = .{},
+        .consume => if (moves[access.place]) {
+            states[access.place] = .{ .missing = moved, .move = i };
+        },
+        .read => {},
+    };
+}
+
+/// The IR body must be structurally verified. Place identities are supplied by
+/// lowering, not inferred aliases. A diagnostic may name a prior loop iteration.
+pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir.Body, places: []const Place, accesses: []const Access) !?Conflict {
+    const n = body.instructions.len;
+    const moves = try allocator.alloc(bool, places.len);
+    defer allocator.free(moves);
+    for (places, moves) |place, *is_move| {
+        const inferred = ownership.get(place.ty).transfer();
+        const resolved = place.resolved orelse inferred;
+        if (inferred == .unresolved or resolved == .unresolved or resolved == .value_dependent)
+            return error.UnresolvedOwnership;
+        if (inferred != .value_dependent and inferred != resolved) return error.InvalidOwnershipAccess;
+        is_move.* = resolved == .move;
+    }
+    var previous: usize = 0;
+    for (accesses) |access| {
+        const at = @backingInt(access.at);
+        if (at >= n or access.place >= places.len or at < previous) return error.InvalidOwnershipAccess;
+        previous = at;
+    }
+    if (n == 0) return null;
+    const edges = try ControlFlow.build(allocator, body);
+    defer allocator.free(edges);
+    const offsets = try allocator.alloc(usize, std.math.add(usize, n, 1) catch return error.OutOfMemory);
+    defer allocator.free(offsets);
+    @memset(offsets, 0);
+    for (accesses) |access| offsets[@as(usize, @backingInt(access.at)) + 1] += 1;
+    for (0..n) |i| offsets[i + 1] += offsets[i];
+    const size = std.math.mul(usize, n, places.len) catch return error.OutOfMemory;
+    const states = try allocator.alloc(State, size);
+    defer allocator.free(states);
+    @memset(states, .{});
+    const scratch = try allocator.alloc(State, places.len);
+    defer allocator.free(scratch);
+    const reachable = try allocator.alloc(bool, n);
+    defer allocator.free(reachable);
+    @memset(reachable, false);
+    reachable[0] = true;
+    for (places, states[0..places.len]) |place, *state| {
+        state.* = .{ .missing = if (place.initialized) 0 else uninitialized };
+    }
+    // Missing-state union is a may analysis. Initialize kills incoming missing
+    // states; moves generate them. Unreachable siblings never affect a join.
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (0..n) |i| {
+            if (!reachable[i]) continue;
+            const incoming = states[i * places.len ..][0..places.len];
+            @memcpy(scratch, incoming);
+            apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves);
+            for (edges[i]) |successor| {
+                if (successor == n) continue;
+                const target = states[successor * places.len ..][0..places.len];
+                if (!reachable[successor]) {
+                    reachable[successor] = true;
+                    @memcpy(target, scratch);
+                    changed = true;
+                } else {
+                    for (target, scratch) |*state, value| {
+                        changed = state.merge(value) or changed;
+                    }
+                }
+            }
+        }
+    }
+    for (0..n) |i| {
+        if (!reachable[i]) continue;
+        @memcpy(scratch, states[i * places.len ..][0..places.len]);
+        for (accesses[offsets[i]..offsets[i + 1]], offsets[i]..) |access, a| {
+            const state = scratch[access.place];
+            if (access.kind != .initialize and state.missing != 0) {
+                const lacks_initialization = state.missing & uninitialized != 0;
+                return .{
+                    .place = access.place,
+                    .kind = if (lacks_initialization) .uninitialized else .use_after_move,
+                    .access = body.instructions[i].span,
+                    .origin = if (lacks_initialization) places[access.place].span else body.instructions[@backingInt(accesses[state.move].at)].span,
+                };
+            }
+            apply(scratch, accesses[a .. a + 1], a, moves);
+        }
+    }
+    return null;
+}
+
+const Tests = struct {
+    ir: Ir,
+    ownership: Ownership,
+    unit: Ir.TypeId,
+    boolean: Ir.TypeId,
+    array: Ir.TypeId,
+    callback: Ir.TypeId,
+    unit_value: Ir.ConstId,
+    yes: Ir.ConstId,
+
+    fn init(allocator: std.mem.Allocator) !Tests {
+        var ir = Ir.init(allocator);
+        errdefer ir.deinit();
+        const unit = try ir.internType(.void);
+        const boolean = try ir.internType(.boolean);
+        const array = try ir.internType(.{ .array = .{ .child = boolean } });
+        const callback = try ir.internType(.{ .function = .{ .params = &.{}, .result = array } });
+        const unit_value = try ir.internConstant(.{ .ty = unit, .value = .void });
+        const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+        return .{ .ir = ir, .ownership = try Ownership.init(allocator, &ir), .unit = unit, .boolean = boolean, .array = array, .callback = callback, .unit_value = unit_value, .yes = yes };
+    }
+
+    fn deinit(self: *Tests) void {
+        self.ownership.deinit();
+        self.ir.deinit();
+    }
+
+    fn instructions(self: Tests) [8]Ir.Instruction {
+        var code: [8]Ir.Instruction = undefined;
+        for (&code, 0..) |*instruction, i| instruction.* = .{
+            .ty = self.unit,
+            .span = .{ .source = @fromBackingInt(@intCast(i % 2)), .start = @intCast(i), .end = @intCast(i + 1) },
+            .op = .{ .constant = self.unit_value },
+        };
+        return code;
+    }
+
+    fn condition(self: Tests, instruction: *Ir.Instruction) void {
+        instruction.ty = self.boolean;
+        instruction.op = .{ .constant = self.yes };
+    }
+
+    fn place(self: Tests, initialized: bool) Place {
+        return .{ .ty = self.array, .initialized = initialized, .span = .{ .source = @fromBackingInt(3), .start = 100, .end = 101 } };
+    }
+
+    fn access(at: u32, kind: @FieldType(Access, "kind")) Access {
+        return .{ .at = @fromBackingInt(at), .place = 0, .kind = kind };
+    }
+
+    fn expect(self: Tests, allocator: std.mem.Allocator, code: []const Ir.Instruction, place_: Place, accesses: []const Access, expected: ?struct { kind: @FieldType(Conflict, "kind"), at: usize, origin: ?usize = null }) !void {
+        const conflict = try check(allocator, &self.ownership, .{ .instructions = code, .result = @fromBackingInt(@intCast(code.len - 1)) }, &.{place_}, accesses);
+        if (expected) |want| {
+            try std.testing.expect(conflict != null);
+            try std.testing.expectEqual(want.kind, conflict.?.kind);
+            try std.testing.expectEqual(code[want.at].span, conflict.?.access);
+            try std.testing.expectEqual(if (want.origin) |o| code[o].span else place_.span, conflict.?.origin);
+            try std.testing.expectEqual(@as(usize, 0), conflict.?.place);
+        } else try std.testing.expectEqual(@as(?Conflict, null), conflict);
+    }
+};
+
+fn testLinear(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const code = t.instructions();
+    const access = Tests.access;
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(2, .read) }, .{ .kind = .use_after_move, .at = 2, .origin = 1 });
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(2, .consume) }, .{ .kind = .use_after_move, .at = 2, .origin = 1 });
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(2, .initialize), access(3, .read) }, null);
+    try t.expect(allocator, &code, t.place(false), &.{access(1, .read)}, .{ .kind = .uninitialized, .at = 1 });
+    try t.expect(allocator, &code, t.place(false), &.{ access(1, .initialize), access(2, .consume) }, null);
+    // Events at one instruction still retain source evaluation order.
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(1, .read) }, .{ .kind = .use_after_move, .at = 1, .origin = 1 });
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(1, .initialize), access(1, .read) }, null);
+    var scalar = t.place(true);
+    scalar.ty = t.boolean;
+    try t.expect(allocator, &code, scalar, &.{ access(1, .consume), access(2, .consume), access(3, .read) }, null);
+}
+
+test "move flow reads transfers reinitialization copy values and evaluation order under OOM" {
+    try testLinear(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLinear, .{});
+}
+
+fn testBranches(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    var code = t.instructions();
+    t.condition(&code[0]);
+    code[5].op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 1, .else_start = 3, .then_value = @fromBackingInt(2), .else_value = @fromBackingInt(4) } };
+    const access = Tests.access;
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(3, .read) }, null);
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(3, .read), access(6, .read) }, .{ .kind = .use_after_move, .at = 6, .origin = 1 });
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(2, .initialize), access(6, .read) }, null);
+    try t.expect(allocator, &code, t.place(false), &.{ access(1, .initialize), access(6, .read) }, .{ .kind = .uninitialized, .at = 6 });
+    try t.expect(allocator, &code, t.place(false), &.{ access(1, .initialize), access(3, .initialize), access(6, .read) }, null);
+    // The moved value on a terminal sibling does not poison continuing flow.
+    code[2].op = .{ .return_value = null };
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(6, .read) }, null);
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(3, .consume), access(6, .read) }, .{ .kind = .use_after_move, .at = 6, .origin = 3 });
+    // Short-circuit RHS execution is conditional as well.
+    code = t.instructions();
+    t.condition(&code[0]);
+    code[3].op = .{ .short_circuit = .{ .kind = .@"and", .lhs = @fromBackingInt(0), .rhs_start = 1, .rhs = @fromBackingInt(2) } };
+    try t.expect(allocator, &code, t.place(true), &.{ access(1, .consume), access(4, .read) }, .{ .kind = .use_after_move, .at = 4, .origin = 1 });
+}
+
+test "move flow branches short circuits terminal siblings and definite initialization under OOM" {
+    try testBranches(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testBranches, .{});
+}
+
+fn testLoops(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    var code = t.instructions();
+    t.condition(&code[1]);
+    code[6].op = .{ .loop = .{ .condition_start = 1, .body_start = 2, .continuation_start = 4, .condition = @fromBackingInt(1), .body = @fromBackingInt(3), .continuation = @fromBackingInt(4), .else_start = 5, .else_value = @fromBackingInt(5) } };
+    const access = Tests.access;
+    try t.expect(allocator, &code, t.place(true), &.{access(2, .consume)}, .{ .kind = .use_after_move, .at = 2, .origin = 2 });
+    try t.expect(allocator, &code, t.place(true), &.{ access(2, .consume), access(4, .initialize), access(7, .read) }, null);
+    try t.expect(allocator, &code, t.place(false), &.{ access(2, .initialize), access(3, .consume) }, null);
+    // Zero iterations do not initialize an owner declared only in the body.
+    try t.expect(allocator, &code, t.place(false), &.{ access(2, .initialize), access(7, .read) }, .{ .kind = .uninitialized, .at = 7 });
+    code[3].op = .loop_continue;
+    try t.expect(allocator, &code, t.place(true), &.{ access(2, .consume), access(4, .initialize), access(7, .read) }, null);
+    // Break skips the restoring continuation, unlike continue.
+    code[3].op = .{ .loop_break = null };
+    try t.expect(allocator, &code, t.place(true), &.{ access(2, .consume), access(4, .initialize), access(7, .read) }, .{ .kind = .use_after_move, .at = 7, .origin = 2 });
+}
+
+test "move flow loop backedges fresh declarations zero trips break and continue under OOM" {
+    try testLoops(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLoops, .{});
+}
+
+test "move flow tracks independent owners and transfer destination initialization" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const code = t.instructions();
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(7) };
+    var destination = t.place(false);
+    destination.span = .{ .source = @fromBackingInt(4), .start = 200, .end = 201 };
+    const places = [_]Place{ t.place(true), destination };
+    const transferred = [_]Access{
+        .{ .at = @fromBackingInt(1), .place = 0, .kind = .consume },
+        .{ .at = @fromBackingInt(1), .place = 1, .kind = .initialize },
+        .{ .at = @fromBackingInt(2), .place = 1, .kind = .read },
+        .{ .at = @fromBackingInt(3), .place = 0, .kind = .read },
+    };
+    try std.testing.expectEqual(@as(?Conflict, null), try check(std.testing.allocator, &t.ownership, body, &places, transferred[0..3]));
+    const conflict = (try check(std.testing.allocator, &t.ownership, body, &places, &transferred)).?;
+    try std.testing.expectEqual(@as(usize, 0), conflict.place);
+    try std.testing.expectEqual(code[1].span, conflict.origin);
+    try std.testing.expectEqual(code[3].span, conflict.access);
+    const cloned = [_]Access{
+        .{ .at = @fromBackingInt(1), .place = 0, .kind = .read },
+        .{ .at = @fromBackingInt(1), .place = 1, .kind = .initialize },
+        .{ .at = @fromBackingInt(2), .place = 1, .kind = .consume },
+        .{ .at = @fromBackingInt(3), .place = 0, .kind = .read },
+    };
+    try std.testing.expectEqual(@as(?Conflict, null), try check(std.testing.allocator, &t.ownership, body, &places, &cloned));
+}
+
+test "move flow ignores dead uses after panic and noreturn calls" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    var code = t.instructions();
+    const access = Tests.access;
+    code[2].op = .{ .panic = @fromBackingInt(0) };
+    try t.expect(std.testing.allocator, &code, t.place(true), &.{ access(1, .consume), access(3, .read) }, null);
+    code[2].op = .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{}, .noreturn = true } };
+    try t.expect(std.testing.allocator, &code, t.place(true), &.{ access(1, .consume), access(3, .read) }, null);
+}
+
+test "move flow requires resolved callable ownership and rejects invalid access metadata" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const code = t.instructions();
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(7) };
+    const access = Tests.access;
+    var callable = t.place(true);
+    callable.ty = t.callback;
+    try std.testing.expectError(error.UnresolvedOwnership, check(std.testing.allocator, &t.ownership, body, &.{callable}, &.{access(1, .consume)}));
+    callable.resolved = .move;
+    try t.expect(std.testing.allocator, &code, callable, &.{ access(1, .consume), access(2, .consume) }, .{ .kind = .use_after_move, .at = 2, .origin = 1 });
+    callable.resolved = .copy;
+    try t.expect(std.testing.allocator, &code, callable, &.{ access(1, .consume), access(2, .consume) }, null);
+    var forged = t.place(true);
+    forged.resolved = .copy;
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &.{forged}, &.{}));
+    forged = t.place(true);
+    forged.ty = @fromBackingInt(9999);
+    try std.testing.expectError(error.UnresolvedOwnership, check(std.testing.allocator, &t.ownership, body, &.{forged}, &.{}));
+    const place = t.place(true);
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &.{place}, &.{access(8, .read)}));
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &.{place}, &.{ access(2, .read), access(1, .read) }));
+    var wrong = access(1, .read);
+    wrong.place = 1;
+    try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, body, &.{place}, &.{wrong}));
+}

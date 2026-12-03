@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const Ast = @import("Ast.zig");
 const Ir = @import("Ir.zig");
 const Ownership = @import("Ownership.zig");
+const MoveCheck = @import("MoveCheck.zig");
 const TypeResolver = @import("TypeResolver.zig");
 const GenericFunctions = @import("GenericFunctions.zig");
 const TypeAliases = @import("TypeAliases.zig");
@@ -1134,6 +1135,7 @@ test {
     _ = Ast;
     _ = Ir;
     _ = Ownership;
+    _ = MoveCheck;
     _ = Module;
     _ = Dependencies;
     _ = TypeResolver;
