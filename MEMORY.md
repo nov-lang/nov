@@ -323,6 +323,28 @@ verified publication and exhaustive allocation failures. All 24 producer tests a
 pass in ReleaseSafe; producer discovery passes 25/25 including its root, and the
 executable/formatting/diff checks pass. No source ownership switch is enabled.
 
+Aggregate clone-policy integration: constructors derive cloning permission from
+actual array elements, struct fields and the active union payload. Known copyable
+callables can be cloned inside supported arrays/records/unions, including nested
+arrays and array-bearing field projections of a proven-safe parent. Owning closures
+reject transitively with `UnclonableClosure`; unknown callable contents still reject
+with unresolved ownership. Policies follow owned bindings, clone results and
+selected branch/loop result merges without changing ordinary transfer rules.
+
+Mutation/replacement cannot silently invalidate an earlier cloning guarantee:
+writes introducing forbidden/unknown contents into a proven-safe root reject.
+Forbidden or unresolved roots conservatively retain their restriction after writes;
+this is not general path-sensitive or per-field clone-policy refinement. Dynamic
+callable fields, unknown parameters/call results and other opaque callable flows
+still need integration before the source ownership switch.
+
+Three new tests cover safe/owning/unknown nested contents, empty arrays, record and
+union construction, field/element writes, selected results, verified publication
+and exhaustive allocation failures. All 27 producer tests and 10 CFG move tests
+pass in Debug/ReleaseSafe. All 135 IR tests and 45 borrow tests pass in ReleaseSafe;
+producer discovery passes 28/28 including its root, and executable/formatting/diff
+checks pass. No legacy source behavior or borrowing check was changed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
