@@ -22,6 +22,7 @@ pub const Place = struct {
 };
 pub const AccessKind = enum {
     read,
+    mutate,
     consume,
     initialize,
     /// Kill a retained snapshot even when an earlier replacement already killed it.
@@ -45,8 +46,8 @@ pub const Conflict = struct {
 };
 
 /// Opt-in whole-place access producer. Owned merges transfer selected yields
-/// on their incoming edges. Consuming indexed/union projections, borrows and captures reject
-/// rather than silently producing incomplete ownership events.
+/// on their incoming edges. Indexed/union ownership transfers, borrows and
+/// closure creation reject rather than producing incomplete ownership events.
 /// The caller must structurally verify the body first. This does not enable the
 /// new source semantics or replace the separate borrow proof.
 pub const AccessProducer = struct {
@@ -60,6 +61,7 @@ pub const AccessProducer = struct {
     fields: std.AutoHashMapUnmanaged(Projection, usize) = .empty,
     snapshots: std.ArrayList(?usize) = .empty,
     retained: std.ArrayList(struct { token: usize, root: usize }) = .empty,
+    capture_places: std.ArrayList(?usize) = .empty,
 
     pub fn deinit(self: *AccessProducer) void {
         self.places.deinit(self.allocator);
@@ -68,6 +70,7 @@ pub const AccessProducer = struct {
         self.fields.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.retained.deinit(self.allocator);
+        self.capture_places.deinit(self.allocator);
         self.allocator.free(self.values);
         self.* = undefined;
     }
@@ -165,9 +168,22 @@ pub const AccessProducer = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body) !AccessProducer {
+        return initInner(allocator, ir, ownership, body, null);
+    }
+
+    pub fn initFunction(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId) !AccessProducer {
+        const function = ir.getFunction(id) orelse return error.InvalidFunctionId;
+        return initInner(allocator, ir, ownership, function.body orelse return error.MissingFunctionBody, id);
+    }
+
+    fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId) !AccessProducer {
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
+        if (id) |function| {
+            try self.capture_places.resize(allocator, ir.getFunction(function).?.captures.len);
+            @memset(self.capture_places.items, null);
+        }
         try self.projected.resize(allocator, body.instructions.len);
         @memset(self.projected.items, false);
         try self.snapshots.resize(allocator, body.instructions.len);
@@ -177,6 +193,22 @@ pub const AccessProducer = struct {
         for (body.instructions, 0..) |instruction, i| {
             const at: Ir.ValueId = @fromBackingInt(@intCast(i));
             switch (instruction.op) {
+                .capture_value, .capture_cell => |capture| {
+                    if (capture >= self.capture_places.items.len) return error.UnsupportedOwnershipOperation;
+                    if (self.capture_places.items[capture]) |place| {
+                        self.values[i] = place;
+                        try self.event(at, place, .address);
+                    } else {
+                        const transfer = ownership.get(instruction.ty).transfer();
+                        if (transfer == .unresolved or transfer == .value_dependent) return error.UnresolvedOwnership;
+                        const place = self.places.items.len;
+                        try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span });
+                        self.values[i] = place;
+                        self.capture_places.items[capture] = place;
+                        try self.event(at, place, .initialize);
+                    }
+                    continue;
+                },
                 .local_load, .array_readonly => |slot| {
                     const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
                     self.values[i] = place;
@@ -197,9 +229,12 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .local_store => |store| {
-                    try self.consume(store.value);
                     const place = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
-                    try self.invalidateSnapshots(at, place);
+                    const in_place = body.instructions[@backingInt(store.value)].op == .array_set and self.values[@backingInt(store.value)] == place;
+                    if (!in_place) {
+                        try self.consume(store.value);
+                        try self.invalidateSnapshots(at, place);
+                    }
                     try self.event(at, place, .initialize);
                 },
                 .field_read => |field| {
@@ -229,16 +264,37 @@ pub const AccessProducer = struct {
                     var parent = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
                     for (store.path) |field| parent = try self.fieldPlace(ir, parent, field, instruction.span);
                     const place = try self.fieldPlace(ir, parent, store.index, instruction.span);
-                    try self.consume(store.value);
-                    try self.invalidateSnapshots(at, place);
+                    const in_place = body.instructions[@backingInt(store.value)].op == .array_set and self.values[@backingInt(store.value)] == place;
+                    if (!in_place) {
+                        try self.consume(store.value);
+                        try self.invalidateSnapshots(at, place);
+                    }
                     try self.event(at, place, .initialize);
                 },
                 .array_set => |store| {
-                    try self.read(at, store.array);
+                    try self.readSnapshot(at, store.array);
+                    const place = self.values[@backingInt(store.array)] orelse return error.UnsupportedOwnershipOperation;
+                    try self.event(at, place, .mutate);
                     try self.read(at, store.index);
                     try self.consume(store.value);
+                    // Element replacement returns the same owner handle, not an
+                    // independent array that could bypass transfer checking.
+                    self.values[i] = place;
+                    self.projected.items[i] = self.projected.items[@backingInt(store.array)];
+                    self.snapshots.items[i] = self.snapshots.items[@backingInt(store.array)];
+                    continue;
                 },
-                .local_slot => |value| try self.consume(value),
+                .local_slot => |value| {
+                    // Lowering materializes an immutable capture in a local slot
+                    // before emitting its uses. That transport is not a user move.
+                    if (id != null and @backingInt(value) + 1 == i and body.instructions[@backingInt(value)].op == .capture_value) {
+                        const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+                        self.values[i] = place;
+                        try self.event(at, place, .address);
+                        continue;
+                    }
+                    try self.consume(value);
+                },
                 .array_literal, .record_init => |values| for (values) |value| try self.consume(value),
                 .union_init => |value| if (value.payload) |payload| try self.consume(payload),
                 .call => |call| {
@@ -302,6 +358,60 @@ pub const AccessProducer = struct {
                 return @backingInt(a.at) < @backingInt(b.at);
             }
         }.lessThan);
+        return self;
+    }
+};
+
+pub const CaptureMode = enum { copied, shared, exclusive, owned };
+
+/// Capture effects inferred from supported, structurally verified closure IR.
+/// Copy/clone eligibility here is conditional on a separate borrow/lifetime proof.
+/// This does not classify closure values flowing through other environments.
+pub const CaptureSummary = struct {
+    allocator: std.mem.Allocator,
+    modes: []CaptureMode,
+    transfer: Ownership.Transfer = .copy,
+    one_shot: bool = false,
+    cloneable: bool = true,
+
+    pub fn deinit(self: *CaptureSummary) void {
+        self.allocator.free(self.modes);
+        self.* = undefined;
+    }
+
+    pub fn init(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId) !CaptureSummary {
+        const function = ir.getFunction(id) orelse return error.InvalidFunctionId;
+        const body = function.body orelse return error.MissingFunctionBody;
+        var producer = try AccessProducer.initFunction(allocator, ir, ownership, id);
+        defer producer.deinit();
+        var self: CaptureSummary = .{ .allocator = allocator, .modes = try allocator.alloc(CaptureMode, function.captures.len) };
+        errdefer self.deinit();
+        for (function.captures, self.modes) |capture, *mode| {
+            const facts = ownership.get(capture.ty);
+            if (facts.unresolved or facts.callables) return error.UnresolvedOwnership;
+            mode.* = if (facts.exclusive_borrows) .exclusive else if (facts.transfer() == .copy and !capture.mutable and !facts.shared_borrows) .copied else .shared;
+        }
+        for (producer.accesses.items) |access| {
+            const root = producer.rootPlace(access.place);
+            for (producer.capture_places.items, 0..) |place, capture| {
+                if (place == null or place.? != root) continue;
+                const instruction = body.instructions[@backingInt(access.at)];
+                const defining_capture = switch (instruction.op) {
+                    .capture_value, .capture_cell => |index| index == capture and access.place == root,
+                    else => false,
+                };
+                if (access.kind == .consume and ownership.get(producer.places.items[access.place].ty).transfer() == .move) {
+                    self.modes[capture] = .owned;
+                    self.one_shot = true;
+                } else if (self.modes[capture] != .owned and (access.kind == .mutate or (access.kind == .initialize and !defining_capture))) {
+                    self.modes[capture] = .exclusive;
+                }
+            }
+        }
+        for (self.modes) |mode| if (mode == .owned or mode == .exclusive) {
+            self.transfer = .move;
+            self.cloneable = false;
+        };
         return self;
     }
 };
@@ -413,7 +523,7 @@ fn apply(states: []State, accesses: []const Access, offset: usize, moves: []cons
                 var descendants = tree.subtree(access.place);
                 while (descendants.next()) |place| states[place] = .{ .missing = moved, .move = i };
             },
-            .read, .address => {},
+            .read, .mutate, .address => {},
         }
     }
 }
@@ -528,6 +638,148 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         }
     }
     return null;
+}
+
+fn testCaptureSource(source: []const u8, modes: []const CaptureMode, transfer: Ownership.Transfer, one_shot: bool, cloneable: bool) !void {
+    var module = try Module.init(std.testing.allocator, "capture-ownership.nov", source);
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    if (!sema.lowering_complete) std.debug.print("incomplete capture source: {s}\n", .{source});
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verifyStructure();
+    var ownership = try Ownership.init(std.testing.allocator, &sema.ir);
+    defer ownership.deinit();
+    var found = false;
+    for (sema.ir.functions.items, 0..) |function, i| {
+        if (!function.is_closure or function.captures.len == 0) continue;
+        found = true;
+        var summary = try CaptureSummary.init(std.testing.allocator, &sema.ir, &ownership, @fromBackingInt(@intCast(i)));
+        defer summary.deinit();
+        try std.testing.expectEqualSlices(CaptureMode, modes, summary.modes);
+        try std.testing.expectEqual(transfer, summary.transfer);
+        try std.testing.expectEqual(one_shot, summary.one_shot);
+        try std.testing.expectEqual(cloneable, summary.cloneable);
+    }
+    try std.testing.expect(found);
+}
+
+test "capture ownership producer infers copied shared exclusive and owned source captures" {
+    try testCaptureSource("let main: () = {let n = 1\nlet f = () -> int {n}\n}", &.{.copied}, .copy, false, true);
+    try testCaptureSource("let main: () = {let items = [1]\nlet f = () -> uint {@len(items)}\n}", &.{.shared}, .copy, false, true);
+    try testCaptureSource("let main: () = {let items = [1]\nlet f = () -> []int {@clone(items)}\n}", &.{.shared}, .copy, false, true);
+    try testCaptureSource("let main: () = {let items = [1]\nlet f = () -> []int {items}\n}", &.{.owned}, .move, true, false);
+    try testCaptureSource("let main: () = {let mut items = [1]\nlet f = () {items[0] = 2}\n}", &.{.exclusive}, .move, false, false);
+    try testCaptureSource("let main: () = {let mut n = 1\nlet f = () {n += 1}\n}", &.{.exclusive}, .move, false, false);
+    try testCaptureSource("let R = struct {a: []int, n: int,}\nlet main: () = {let r = R.[a = [1], n = 2]\nlet f = () -> []int {r.a}\n}", &.{.owned}, .move, true, false);
+    try testCaptureSource("let R = struct {a: []int, n: int,}\nlet main: () = {let mut r = R.[a = [1], n = 2]\nlet f = () {r.n = 3}\n}", &.{.exclusive}, .move, false, false);
+    try testCaptureSource("let main: () = {let a = [1]\nlet b = [2]\nlet f = () -> []int {@println(a)\nb}\n}", &.{ .shared, .owned }, .move, true, false);
+}
+
+fn testCaptureSummaryAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const uint = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const writable = try t.ir.internType(.{ .array = .{ .child = t.boolean, .mutable = true } });
+    const shared_sig = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = uint } });
+    const owned_sig = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    const mutable_sig = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    for ([_][]const u8{ "shared", "owned", "cloned", "exclusive" }, 0..) |name, variant| {
+        const signature = if (variant == 0) shared_sig else if (variant == 3) mutable_sig else owned_sig;
+        const function = try t.ir.addFunction(name, signature, span);
+        t.ir.functions.items[@backingInt(function)].is_closure = true;
+        t.ir.functions.items[@backingInt(function)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = if (variant == 3) writable else t.array, .mutable = variant == 3 }});
+        var code = [_]Ir.Instruction{
+            .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+            .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+            .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+            .{ .ty = uint, .span = span, .op = .{ .array_len = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        };
+        var count: usize = if (variant == 1) 3 else 4;
+        if (variant == 2) {
+            code[3].ty = t.array;
+            code[3].op = .{ .value_clone = @fromBackingInt(2) };
+        } else if (variant == 3) {
+            code[0].ty = writable;
+            code[1].ty = writable;
+            code[0].op = .{ .capture_cell = 0 };
+            code[0].boxed = true;
+            code[1].op = .{ .local_load = @fromBackingInt(0) };
+            code[2].ty = integer;
+            code[2].op = .{ .constant = zero };
+            code[3].ty = t.boolean;
+            code[3].op = .{ .constant = t.yes };
+            code[4].ty = writable;
+            code[4].op = .{ .array_set = .{ .array = @fromBackingInt(1), .index = @fromBackingInt(2), .value = @fromBackingInt(3) } };
+            count = 6;
+        }
+        try t.ir.setFunctionBody(function, code[0..count], @fromBackingInt(@intCast(count - 1)));
+        var summary = try CaptureSummary.init(allocator, &t.ir, &ownership, function);
+        defer summary.deinit();
+        const expected: CaptureMode = if (variant == 1) .owned else if (variant == 3) .exclusive else .shared;
+        try std.testing.expectEqual(expected, summary.modes[0]);
+        try std.testing.expectEqual(variant == 1, summary.one_shot);
+        try std.testing.expectEqual(variant == 0 or variant == 2, summary.cloneable);
+        var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+        defer produced.deinit();
+        try std.testing.expectEqual(@as(?Conflict, null), try check(allocator, &ownership, t.ir.getFunction(function).?.body.?, produced.places.items, produced.accesses.items));
+        try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items });
+    }
+    try t.ir.verify();
+}
+
+test "capture ownership producer verified capture effects clone eligibility and allocation failures" {
+    try testCaptureSummaryAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCaptureSummaryAllocation, .{});
+}
+
+test "capture ownership producer canonicalizes repeated capture instructions and rejects unknown callable captures" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const nested = try t.ir.internType(.{ .array = .{ .child = t.array } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = nested } });
+    const function = try t.ir.addFunction("twice", signature, span);
+    t.ir.functions.items[@backingInt(function)].is_closure = true;
+    t.ir.functions.items[@backingInt(function)].captures = try std.testing.allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = nested, .span = span, .op = .{ .array_literal = &.{ @fromBackingInt(4), @fromBackingInt(5) } } },
+    };
+    try t.ir.setFunctionBody(function, &code, @fromBackingInt(6));
+    var ownership = try Ownership.init(std.testing.allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(std.testing.allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expectEqual(produced.values[0], produced.values[2]);
+    try std.testing.expectEqual(ConflictKind.use_after_move, (try check(std.testing.allocator, &ownership, t.ir.getFunction(function).?.body.?, produced.places.items, produced.accesses.items)).?.kind);
+    var module = try Module.init(std.testing.allocator, "callable-capture.nov", "let main: () = {let first = () -> int {1}\nlet second = () -> int {first()}\n}");
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verifyStructure();
+    var source_ownership = try Ownership.init(std.testing.allocator, &sema.ir);
+    defer source_ownership.deinit();
+    var found = false;
+    for (sema.ir.functions.items, 0..) |candidate, i| {
+        if (candidate.captures.len == 0) continue;
+        found = true;
+        try std.testing.expectError(error.UnresolvedOwnership, CaptureSummary.init(std.testing.allocator, &sema.ir, &source_ownership, @fromBackingInt(@intCast(i))));
+    }
+    try std.testing.expect(found);
 }
 
 fn testSource(allocator: std.mem.Allocator, source: []const u8, conflict: bool) !void {

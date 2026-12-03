@@ -236,6 +236,30 @@ Deferred, unaccepted alternative: recursively clone a closure's owned captures i
 an independent environment. This may replace the rejection rule later; do not
 implement it or silently duplicate exclusive borrowed captures.
 
+Capture inference foundation: `AccessProducer.initFunction` maps repeated
+capture instructions to canonical storage. Immutable capture-to-local transport
+is not a user move. `MoveCheck.CaptureSummary` infers copied/shared/exclusive/owned
+capture modes from supported closure-body accesses, including nested fields and
+mutation. Consuming non-copyable captures marks the closure move-only and one-shot;
+owned/exclusive captures disallow cloning. These eligibility facts remain
+conditional on a separate borrow/lifetime proof. Unknown captured callable state
+rejects rather than receiving copy permission.
+
+Array element replacement now preserves its owner's identity in this analysis;
+writing that in-place result back to its source is transport, not an owning copy.
+This prevents both spurious owning capture inference and hidden array duplication.
+Three new capture tests cover real source modes, clones versus returns, scalar and
+array/field mutation, mixed captures, canonical repeated captures, unknown callable
+captures, verified assertion publication and exhaustive allocation failures.
+All 18 producer tests and 10 CFG move tests pass in Debug/ReleaseSafe; all 135 IR
+tests and 45 borrow tests pass in ReleaseSafe. Producer discovery passes 19/19
+including its root; executable/formatting/diff checks pass.
+
+This does not yet resolve callable values at closure creation/call sites or enforce
+one-shot calls and owning-closure clone rejection in source programs. Transitive
+captured closures/aggregate clone eligibility, capture lifetimes and creation-time
+owner transfers still need integration; no legacy checks have been removed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
