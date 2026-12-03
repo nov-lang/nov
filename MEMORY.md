@@ -101,6 +101,24 @@ shared-array proof; merely attaching metadata does not enable owned semantics.
 Before that switch, lowering must establish complete event coverage and the
 connection between logical places and actual transfers/borrows.
 
+`MoveCheck.LinearAccesses` now derives storage identities and availability events
+from structurally verified straight-line IR. Loads and readonly handle conversions
+retain the owner identity; clone results and new storage have independent places.
+Owned local initialization, assignment, constructor elements, arguments and implicit
+body results consume at operand evaluation, not at a later call/store instruction.
+Printing, length and cloning do not consume their inputs. The producer rejects
+unsupported operations (including control flow, projections, borrows, globals and
+captures) and unresolved callable ownership instead of returning partial coverage.
+It is opt-in and does not publish assertions or enable source move enforcement;
+borrow lifetime integration and broader producer coverage remain required.
+
+Three producer tests pass in Debug/ReleaseSafe, covering real Nov-source moves,
+reinitialization, nested array construction, return transfers, clone/read behavior,
+effect-free `@TypeOf`, and argument evaluation ordering, plus exhaustive producer
+allocation failures and unsupported-operation cleanup. The six CFG move tests
+also pass in both modes. All 134 IR tests and 45 borrow tests pass in ReleaseSafe,
+and the executable build passes. No legacy ownership checks were changed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

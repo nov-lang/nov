@@ -6,6 +6,8 @@ const Ir = @import("Ir.zig");
 const Ownership = @import("Ownership.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const TestAllocations = @import("TestAllocations.zig");
+const Module = @import("Module.zig");
+const Lowering = @import("Lowering.zig");
 
 pub const Place = struct {
     ty: Ir.TypeId,
@@ -26,6 +28,98 @@ pub const Conflict = struct {
     kind: ConflictKind,
     access: Ir.Span,
     origin: Ir.Span,
+};
+
+/// Opt-in producer for straight-line, whole-value IR. Unsupported projections,
+/// borrows, captures and control flow reject instead of yielding a partial proof.
+/// The caller must structurally verify the body first. This does not enable the
+/// new source semantics or replace the separate borrow proof.
+pub const LinearAccesses = struct {
+    allocator: std.mem.Allocator,
+    places: std.ArrayList(Place) = .empty,
+    accesses: std.ArrayList(Access) = .empty,
+    /// A load names its storage place, not a new independent owner.
+    values: []?usize,
+
+    pub fn deinit(self: *LinearAccesses) void {
+        self.places.deinit(self.allocator);
+        self.accesses.deinit(self.allocator);
+        self.allocator.free(self.values);
+        self.* = undefined;
+    }
+
+    fn event(self: *LinearAccesses, at: Ir.ValueId, place: usize, kind: AccessKind) !void {
+        try self.accesses.append(self.allocator, .{ .at = at, .place = place, .kind = kind });
+    }
+
+    fn read(self: *LinearAccesses, at: Ir.ValueId, value: Ir.ValueId) !void {
+        const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+        try self.event(at, place, .read);
+    }
+
+    fn consume(self: *LinearAccesses, value: Ir.ValueId) !void {
+        const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+        // Charge the transfer when this operand was evaluated, not at the later
+        // call/store/constructor, which may follow other side-effecting operands.
+        try self.event(value, place, .consume);
+    }
+
+    pub fn init(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir.Body) !LinearAccesses {
+        var self: LinearAccesses = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
+        errdefer self.deinit();
+        @memset(self.values, null);
+        for (body.instructions, 0..) |instruction, i| {
+            const at: Ir.ValueId = @fromBackingInt(@intCast(i));
+            switch (instruction.op) {
+                .local_load, .array_readonly => |slot| {
+                    const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
+                    self.values[i] = place;
+                    try self.event(at, place, .read);
+                    continue;
+                },
+                .local_store => |store| {
+                    try self.consume(store.value);
+                    const place = self.values[@backingInt(store.slot)] orelse return error.UnsupportedOwnershipOperation;
+                    try self.event(at, place, .initialize);
+                    continue;
+                },
+                .local_slot => |value| try self.consume(value),
+                .array_literal, .record_init => |values| for (values) |value| try self.consume(value),
+                .union_init => |value| if (value.payload) |payload| try self.consume(payload),
+                .call => |call| {
+                    if (call.noreturn) return error.UnsupportedOwnershipOperation;
+                    for (call.args) |arg| try self.consume(arg);
+                },
+                .function_ref => continue,
+                .value_clone, .array_clone, .array_len, .to_string => |value| try self.read(at, value),
+                .print => |print| for (print.args) |arg| try self.read(at, arg),
+                .unary => |unary| try self.read(at, unary.operand),
+                .binary => |binary| {
+                    try self.read(at, binary.lhs);
+                    try self.read(at, binary.rhs);
+                },
+                .constant, .parameter => {},
+                else => return error.UnsupportedOwnershipOperation,
+            }
+            const transfer = ownership.get(instruction.ty).transfer();
+            if (transfer == .unresolved or transfer == .value_dependent)
+                return error.UnresolvedOwnership;
+            const place = self.places.items.len;
+            try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span });
+            self.values[i] = place;
+            try self.event(at, place, .initialize);
+        }
+        // The implicit body result transfers ownership just like an owned argument.
+        try self.consume(body.result);
+        // Stable ordering retains initialize-before-consume for fresh temporaries.
+        // Loads already have read events before any consumption at that point.
+        std.mem.sort(Access, self.accesses.items, {}, struct {
+            fn lessThan(_: void, a: Access, b: Access) bool {
+                return @backingInt(a.at) < @backingInt(b.at);
+            }
+        }.lessThan);
+        return self;
+    }
 };
 
 const no_move = std.math.maxInt(usize);
@@ -137,6 +231,94 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         }
     }
     return null;
+}
+
+fn testLinearSource(allocator: std.mem.Allocator, source: []const u8, conflict: bool) !void {
+    var module = try Module.init(allocator, "owned-linear.nov", source);
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    if (!sema.lowering_complete) std.debug.print("incomplete source: {s}\n", .{source});
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verifyStructure();
+    var ownership = try Ownership.init(allocator, &sema.ir);
+    defer ownership.deinit();
+    for (sema.ir.functions.items) |function| {
+        if (!std.mem.eql(u8, function.name, "main")) continue;
+        const body = function.body.?;
+        var produced = try LinearAccesses.init(allocator, &ownership, body);
+        defer produced.deinit();
+        const result = try check(allocator, &ownership, body, produced.places.items, produced.accesses.items);
+        try std.testing.expectEqual(conflict, result != null);
+        if (result) |found| {
+            try std.testing.expectEqual(ConflictKind.use_after_move, found.kind);
+            try std.testing.expect(found.origin.start < found.access.start);
+        }
+        return;
+    }
+    return error.MissingMain;
+}
+
+test "linear ownership producer maps real source storage transfers clones and reinitialization" {
+    const cases = [_]struct { source: []const u8, conflict: bool }{
+        .{ .source = "let main: () = { let a = [1]\nlet b = a\n@println(a) }", .conflict = true },
+        .{ .source = "let main: () = { let a = [1]\nlet b = a\n@println(b) }", .conflict = false },
+        .{ .source = "let main: () = { let a = [1]\nlet b = @clone(a)\n@println(a, b) }", .conflict = false },
+        .{ .source = "let main: () = { let mut a = [1]\nlet b = a\na = [2]\n@println(a, b) }", .conflict = false },
+        .{ .source = "let main: () = { let a = [1]\n@println(@len(a))\n@println(a) }", .conflict = false },
+        .{ .source = "let main: () = { let a = [1]\nlet b = a\n@println(@TypeOf(a))\n@println(b) }", .conflict = false },
+        .{ .source = "let main: () = { let a = 1\nlet b = a\n@println(a, b) }", .conflict = false },
+        .{ .source = "let main: () = { let a = [1]\nlet b = [a]\n@println(a) }", .conflict = true },
+
+        .{ .source = "let main: () -> []int = { let a = [1]\nlet b = a\na }", .conflict = true },
+        .{ .source = "let main: () -> []int = { let a = [1]\nlet b = a\nb }", .conflict = false },
+    };
+    for (cases) |case| try testLinearSource(std.testing.allocator, case.source, case.conflict);
+}
+
+test "linear ownership producer moves arguments at evaluation before later operands" {
+    const prefix = "let consume: (a: []int, n: uint) = {}\n";
+    try testLinearSource(std.testing.allocator, prefix ++ "let main: () = { let a = [1]\nconsume(a, @len(a)) }", true);
+    try testLinearSource(std.testing.allocator, prefix ++ "let main: () = { let a = [1]\nconsume(@clone(a), @len(a)) }", false);
+}
+
+fn testLinearProducerAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span = t.place(false).span;
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(2) } },
+    };
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(3) };
+    var produced = try LinearAccesses.init(allocator, &t.ownership, body);
+    defer produced.deinit();
+    try std.testing.expectEqual(produced.values[1], produced.values[2]);
+    try std.testing.expect(produced.values[2].? != produced.values[3].?);
+    try std.testing.expectEqual(@as(?Conflict, null), try check(allocator, &t.ownership, body, produced.places.items, produced.accesses.items));
+    var unsupported = code;
+    for ([_]Ir.Operation{
+        .{ .capture_value = 0 },
+        .{ .field_read = .{ .base = @fromBackingInt(2), .index = 0 } },
+        .{ .borrow_reserve = @fromBackingInt(1) },
+        .{ .global_slot = @fromBackingInt(0) },
+        .loop_continue,
+    }) |operation| {
+        unsupported[3].op = operation;
+        var unexpected = LinearAccesses.init(allocator, &t.ownership, .{ .instructions = &unsupported, .result = @fromBackingInt(3) }) catch |err| switch (err) {
+            error.UnsupportedOwnershipOperation => continue,
+            else => return err,
+        };
+        unexpected.deinit();
+        return error.ExpectedUnsupportedOwnershipOperation;
+    }
+}
+
+test "linear ownership producer allocation failures and unsupported coverage" {
+    try testLinearProducerAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLinearProducerAllocation, .{});
 }
 
 const Tests = struct {
