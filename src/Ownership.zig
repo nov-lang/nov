@@ -14,6 +14,7 @@ pub const Transfer = enum { copy, move, value_dependent, unresolved };
 pub const Facts = struct {
     owns_arrays: bool = false,
     callables: bool = false,
+    clone_callables: bool = false,
     shared_borrows: bool = false,
     exclusive_borrows: bool = false,
     unresolved: bool = false,
@@ -28,6 +29,7 @@ pub const Facts = struct {
     fn include(self: *Facts, child: Facts) void {
         self.owns_arrays = self.owns_arrays or child.owns_arrays;
         self.callables = self.callables or child.callables;
+        self.clone_callables = self.clone_callables or child.clone_callables;
         self.shared_borrows = self.shared_borrows or child.shared_borrows;
         self.exclusive_borrows = self.exclusive_borrows or child.exclusive_borrows;
         self.unresolved = self.unresolved or child.unresolved;
@@ -51,10 +53,12 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !Ownership {
             switch (ty) {
                 .array => |array| {
                     next.owns_arrays = true;
+                    next.clone_callables = self.get(array.child).clone_callables;
                     next.unresolved = ir.getType(array.child) == null;
                 },
                 .array_view => |child| {
                     next.shared_borrows = true;
+                    next.clone_callables = self.get(child).clone_callables;
                     next.unresolved = ir.getType(child) == null;
                 },
                 .reference => |reference| {
@@ -64,6 +68,7 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !Ownership {
                 },
                 .function => |function| {
                     next.callables = true;
+                    next.clone_callables = true;
                     next.unresolved = ir.getType(function.result) == null;
                     for (function.params) |param| {
                         next.unresolved = next.unresolved or ir.getType(param) == null;
@@ -116,6 +121,8 @@ fn testOwnershipFacts(allocator: std.mem.Allocator) !void {
     const shared = try ir.internType(.{ .reference = .{ .child = array, .mutable = false } });
     const exclusive = try ir.internType(.{ .reference = .{ .child = array, .mutable = true } });
     const callback = try ir.internType(.{ .function = .{ .params = &.{array}, .result = array } });
+    const callbacks = try ir.internType(.{ .array = .{ .child = callback } });
+    const callback_view = try ir.internType(.{ .array_view = callback });
     const plain = try ir.internType(.{ .record = .{ .identity = 2, .fields = &.{} } });
     const owned = try ir.internType(.{ .record = .{ .identity = 3, .fields = &.{} } });
     const wrapper = try ir.internType(.{ .record = .{ .identity = 4, .fields = &.{} } });
@@ -143,6 +150,10 @@ fn testOwnershipFacts(allocator: std.mem.Allocator) !void {
     }
     try std.testing.expectEqual(Transfer.move, ownership.get(exclusive).transfer());
     try std.testing.expect(!ownership.get(exclusive).owns_arrays);
+    try std.testing.expect(!ownership.get(nested).clone_callables);
+    try std.testing.expectEqual(Transfer.move, ownership.get(callbacks).transfer());
+    try std.testing.expectEqual(Transfer.copy, ownership.get(callback_view).transfer());
+    for ([_]Ir.TypeId{ callback, callable, callbacks, callback_view }) |ty| try std.testing.expect(ownership.get(ty).clone_callables);
     for ([_]Ir.TypeId{ callback, callable }) |ty| {
         try std.testing.expectEqual(Transfer.value_dependent, ownership.get(ty).transfer());
         try std.testing.expect(!ownership.get(ty).owns_arrays);

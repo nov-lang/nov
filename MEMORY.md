@@ -276,6 +276,32 @@ and forced GC` fixture is currently rejected for writing through `a: []int`
 (`immutable_assignment`); it was left unchanged rather than fixing unrelated
 fixture capabilities in this step.
 
+Known-callable integration: the producer now resolves free functions and known
+closure values through immutable local storage. Creation transfers immutable owned
+captures and copies ordinary scalar captures; owning closures/aliases move, and
+one-shot calls consume their receiver at evaluation before later arguments.
+Repeated calls reject across branches/loops, while fresh loop-local closures and
+copyable closures remain reusable. Direct clones of owning closures reject with
+`UnclonableClosure` in this staged API. Capture summaries now also check body
+availability, rejecting bodies that consume one capture twice.
+
+Type facts separately record recursive callable-containing clone layouts without
+changing their transfer classification. Cloning aggregates containing unresolved
+callable state rejects, rather than bypassing owning-closure restrictions. Borrowed
+environments, owned captures in mutable shared cells, nested closure creation during
+capture inference, callable rebinding/merges, unknown higher-order parameters and
+callable returns remain unsupported. Nested inference rejects rather than recursing
+without a bound; these restrictions do not approve new capture or lifetime rules.
+
+Three new callable producer tests cover real-source creation/aliases, one-shot CFG
+calls, receiver/argument ordering, copyable clones, conservative failures, published
+IR assertions and exhaustive allocation failures. All 21 producer tests and 10 CFG
+move tests pass in Debug/ReleaseSafe, and all 3 ownership-fact tests pass in both
+modes. All 135 IR tests and 45 borrow tests pass in ReleaseSafe; producer discovery
+passes 22/22 including its root, and executable/formatting/diff checks pass.
+Source enforcement remains disabled until general callable flow, borrowed-capture
+lifetimes and mutable-environment migration are integrated.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
