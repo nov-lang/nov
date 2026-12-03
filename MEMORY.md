@@ -120,21 +120,31 @@ allocation failures and unsupported-operation cleanup. The six CFG move tests
 also pass in both modes. All 134 IR tests and 45 borrow tests pass in ReleaseSafe,
 and the executable build passes. No legacy ownership checks were changed.
 
-The producer now handles statement branches/loops, short circuits, explicit
-returns, break/continue, panic, assertions and noreturn calls using the shared CFG.
-Copyable merge results have fresh result places. Owned branch/loop result merges
-still reject: their selected yields need path-specific transfers before this
-coverage can be enabled. Store instructions also retain their unit result place,
-so assignment-ending blocks can participate in control flow. Availability
-assertions remain opt-in, with no change to legacy source or borrowing rules.
+The producer handles branches/loops, short circuits, explicit returns,
+break/continue, panic, assertions and noreturn calls using the shared CFG.
+Merge results have fresh result places. Owned branch yields and loop exhaustion
+yields transfer only on incoming edges that reach their merge; value breaks
+consume at the break. Terminal arms do not transfer a merge result. This covers
+nested owned results and outer values yielded by a single empty arm/exhaustion.
+Both-empty owned branches still reject because their choices share one
+indistinguishable CFG edge. Store instructions retain their unit result place,
+so assignment-ending blocks participate in control flow.
 
-Six producer tests pass in Debug/ReleaseSafe. New real-source cases cover moves
-on one or both branches, terminal siblings, loop-carried moves, fresh loop locals,
-restoration, zero-trip paths, break/continue, restoring continuations, short
-circuits, explicit owned returns and rejection of owned merges. Structurally
-verified branch/loop IR also exercises exhaustive allocation failures. The six
-CFG move tests pass in both modes; all 134 IR tests and 45 borrow tests pass in
-ReleaseSafe, and the executable build passes.
+Access events may name a successor. Edge events execute after ordinary events
+and only on that successor; nonexistent/out-of-range/exit-sentinel edges reject.
+Move assertions own and revalidate this metadata, retaining previous tables on
+invalid replacement or OOM. Availability assertions remain opt-in, with no change
+to legacy source or borrowing rules and no claim of complete transfer coverage.
+
+Eight producer tests and eight CFG move tests pass in Debug/ReleaseSafe. Real
+source coverage includes branch/loop moves and restoration, terminal siblings,
+zero-trip paths, fresh loop locals, restoring continuations, short circuits,
+owned returns and selected/nested owned results. Structurally verified IR tests
+cover outer yields, empty arms, assertion publication and exhaustive allocation
+failures; edge-event tests check selection, phase ordering and initialization.
+The build discovers all eight producer tests (9/9 including its root). Both IR
+assertion tests pass in Debug; all 134 IR tests and 45 borrow tests pass in
+ReleaseSafe. The executable build and formatting/diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

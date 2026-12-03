@@ -4053,7 +4053,11 @@ fn testMoveAssertionOwnership(allocator: std.mem.Allocator) !void {
     invalid_accesses = accesses;
     invalid_accesses[1].place = 2;
     try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(good, .{ .places = &places, .accesses = &invalid_accesses }));
+    invalid_accesses = accesses;
+    invalid_accesses[1].successor = 5;
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.setMoveAssertions(good, .{ .places = &places, .accesses = &invalid_accesses }));
     // Replacement must retain the old allocations until both new tables exist.
+    accesses[1].successor = 3;
     {
         errdefer {
             const retained = ir.getFunction(good).?.move_assertions.?;
@@ -4067,6 +4071,12 @@ fn testMoveAssertionOwnership(allocator: std.mem.Allocator) !void {
     try std.testing.expect(replacement.accesses.ptr != owned.accesses.ptr);
     // Verification rechecks owned metadata rather than trusting publication.
     const mutable_accesses = @constCast(replacement.accesses);
+    try std.testing.expectEqual(@as(?usize, 3), mutable_accesses[1].successor);
+    accesses[1].successor = 5;
+    try std.testing.expectEqual(@as(?usize, 3), mutable_accesses[1].successor);
+    mutable_accesses[1].successor = 5;
+    try expectMoveAssertionError(error.InvalidOwnershipAccess, ir.verify());
+    mutable_accesses[1].successor = 3;
     mutable_accesses[3].kind = .read;
     try ir.verifyStructure();
     try expectMoveAssertionError(error.UseAfterMove, ir.verify());

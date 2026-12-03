@@ -22,6 +22,8 @@ pub const Access = struct {
     at: Ir.ValueId,
     place: usize,
     kind: AccessKind,
+    /// Execute after ordinary instruction events, only on this CFG successor.
+    successor: ?usize = null,
 };
 pub const Conflict = struct {
     place: usize,
@@ -30,9 +32,9 @@ pub const Conflict = struct {
     origin: Ir.Span,
 };
 
-/// Opt-in whole-place access producer. Copyable control-flow results are
-/// supported; owned merges, projections, borrows and captures reject rather
-/// than silently producing incomplete ownership events.
+/// Opt-in whole-place access producer. Owned merges transfer selected yields
+/// on their incoming edges. Unsupported projections, borrows and captures reject
+/// rather than silently producing incomplete ownership events.
 /// The caller must structurally verify the body first. This does not enable the
 /// new source semantics or replace the separate borrow proof.
 pub const AccessProducer = struct {
@@ -65,10 +67,30 @@ pub const AccessProducer = struct {
         try self.event(value, place, .consume);
     }
 
+    fn yieldEdges(self: *AccessProducer, body: Ir.Body, edges: []const [2]usize, value: Ir.ValueId, start: usize, end: usize, merge: usize) !void {
+        if (Ir.terminates(body, value)) return;
+        const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+        // Empty arms/exhaustion transfer on the edge that skips their region.
+        for ((if (start == end) start - 1 else start)..end) |i| {
+            for (edges[i]) |successor| {
+                if (successor != merge) continue;
+                try self.accesses.append(self.allocator, .{
+                    .at = @fromBackingInt(@intCast(i)),
+                    .place = place,
+                    .kind = .consume,
+                    .successor = merge,
+                });
+                break;
+            }
+        }
+    }
+
     pub fn init(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir.Body) !AccessProducer {
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
+        const edges = try ControlFlow.build(allocator, body);
+        defer allocator.free(edges);
         for (body.instructions, 0..) |instruction, i| {
             const at: Ir.ValueId = @fromBackingInt(@intCast(i));
             switch (instruction.op) {
@@ -97,17 +119,27 @@ pub const AccessProducer = struct {
                     try self.read(at, binary.lhs);
                     try self.read(at, binary.rhs);
                 },
-                .branch, .loop => {
-                    // Owned phi results need path-specific transfers from their
-                    // yields, not unconditional consumption at the merge.
-                    if (ownership.get(instruction.ty).transfer() != .copy)
-                        return error.UnsupportedOwnershipOperation;
+                .branch => |branch| {
+                    if (ownership.get(instruction.ty).transfer() == .move) {
+                        // Both empty arms share one indistinguishable edge. The
+                        // CFG must distinguish those choices before owning yields
+                        // can be attached without consuming both alternatives.
+                        if (branch.then_start == i) return error.UnsupportedOwnershipOperation;
+                        try self.yieldEdges(body, edges, branch.then_value, branch.then_start, branch.else_start, i);
+                        if (branch.else_value) |value|
+                            try self.yieldEdges(body, edges, value, branch.else_start, i, i);
+                    }
+                },
+                .loop => |loop| {
+                    if (ownership.get(instruction.ty).transfer() == .move) {
+                        if (loop.else_value) |value|
+                            try self.yieldEdges(body, edges, value, loop.else_start.?, i, i);
+                    }
                 },
                 .return_value => |value| if (value) |operand| try self.consume(operand),
                 .loop_break => |value| if (value) |operand| {
-                    if (ownership.get(body.instructions[@backingInt(operand)].ty).transfer() != .copy)
-                        return error.UnsupportedOwnershipOperation;
-                    try self.consume(operand);
+                    const place = self.values[@backingInt(operand)] orelse return error.UnsupportedOwnershipOperation;
+                    try self.event(at, place, .consume);
                 },
                 .panic => |value| try self.read(at, value),
                 .assertion => |assertion| {
@@ -153,14 +185,36 @@ const State = struct {
     }
 };
 
-fn apply(states: []State, accesses: []const Access, offset: usize, moves: []const bool) void {
-    for (accesses, offset..) |access, i| switch (access.kind) {
-        .initialize => states[access.place] = .{},
-        .consume => if (moves[access.place]) {
-            states[access.place] = .{ .missing = moved, .move = i };
-        },
-        .read => {},
-    };
+fn apply(states: []State, accesses: []const Access, offset: usize, moves: []const bool, successor: ?usize) void {
+    for (accesses, offset..) |access, i| {
+        if (access.successor != successor) continue;
+        switch (access.kind) {
+            .initialize => states[access.place] = .{},
+            .consume => if (moves[access.place]) {
+                states[access.place] = .{ .missing = moved, .move = i };
+            },
+            .read => {},
+        }
+    }
+}
+
+fn findConflict(states: []State, all_accesses: []const Access, start: usize, end: usize, moves: []const bool, successor: ?usize, body: Ir.Body, places: []const Place) ?Conflict {
+    const accesses = all_accesses[start..end];
+    for (accesses, start..) |access, a| {
+        if (access.successor != successor) continue;
+        const state = states[access.place];
+        if (access.kind != .initialize and state.missing != 0) {
+            const lacks_initialization = state.missing & uninitialized != 0;
+            return .{
+                .place = access.place,
+                .kind = if (lacks_initialization) .uninitialized else .use_after_move,
+                .access = body.instructions[@backingInt(access.at)].span,
+                .origin = if (lacks_initialization) places[access.place].span else body.instructions[@backingInt(all_accesses[state.move].at)].span,
+            };
+        }
+        apply(states, all_accesses[a .. a + 1], a, moves, successor);
+    }
+    return null;
 }
 
 /// The IR body must be structurally verified. Place identities are supplied by
@@ -186,6 +240,11 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
     if (n == 0) return null;
     const edges = try ControlFlow.build(allocator, body);
     defer allocator.free(edges);
+    for (accesses) |access| if (access.successor) |successor| {
+        const outgoing = edges[@backingInt(access.at)];
+        if (successor >= n or (outgoing[0] != successor and outgoing[1] != successor))
+            return error.InvalidOwnershipAccess;
+    };
     const offsets = try allocator.alloc(usize, std.math.add(usize, n, 1) catch return error.OutOfMemory);
     defer allocator.free(offsets);
     @memset(offsets, 0);
@@ -212,10 +271,11 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         for (0..n) |i| {
             if (!reachable[i]) continue;
             const incoming = states[i * places.len ..][0..places.len];
-            @memcpy(scratch, incoming);
-            apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves);
             for (edges[i]) |successor| {
                 if (successor == n) continue;
+                @memcpy(scratch, incoming);
+                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, null);
+                apply(scratch, accesses[offsets[i]..offsets[i + 1]], offsets[i], moves, successor);
                 const target = states[successor * places.len ..][0..places.len];
                 if (!reachable[successor]) {
                     reachable[successor] = true;
@@ -231,19 +291,15 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
     }
     for (0..n) |i| {
         if (!reachable[i]) continue;
-        @memcpy(scratch, states[i * places.len ..][0..places.len]);
-        for (accesses[offsets[i]..offsets[i + 1]], offsets[i]..) |access, a| {
-            const state = scratch[access.place];
-            if (access.kind != .initialize and state.missing != 0) {
-                const lacks_initialization = state.missing & uninitialized != 0;
-                return .{
-                    .place = access.place,
-                    .kind = if (lacks_initialization) .uninitialized else .use_after_move,
-                    .access = body.instructions[i].span,
-                    .origin = if (lacks_initialization) places[access.place].span else body.instructions[@backingInt(accesses[state.move].at)].span,
-                };
-            }
-            apply(scratch, accesses[a .. a + 1], a, moves);
+        const incoming = states[i * places.len ..][0..places.len];
+        const events = accesses[offsets[i]..offsets[i + 1]];
+        @memcpy(scratch, incoming);
+        if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, null, body, places)) |conflict| return conflict;
+        for (edges[i], 0..) |successor, edge| {
+            if (successor == n or (edge == 1 and successor == edges[i][0])) continue;
+            @memcpy(scratch, incoming);
+            apply(scratch, events, offsets[i], moves, null);
+            if (findConflict(scratch, accesses, offsets[i], offsets[i + 1], moves, successor, body, places)) |conflict| return conflict;
         }
     }
     return null;
@@ -329,7 +385,7 @@ test "CFG ownership producer branches loops short circuits and terminal paths" {
     }
 }
 
-test "CFG ownership producer owned returns noreturn calls and unsupported owned merges" {
+test "CFG ownership producer owned returns noreturn calls and fresh owned merges" {
     try testSource(std.testing.allocator, "let main: (flag: bool) -> []int = {let a = [1]\nif flag {return a}\na}", false);
     try testSource(std.testing.allocator, "let main: (flag: bool) -> []int = {let a = [1]\nif flag {let b = a\nreturn a}\na}", true);
     try testSource(std.testing.allocator, "@[noreturn]\nlet stop: () = @panic(\"stop\")\n" ++
@@ -337,18 +393,83 @@ test "CFG ownership producer owned returns noreturn calls and unsupported owned 
     for ([_][]const u8{
         "let main: (flag: bool) -> []int = if flag {[1]} else {[2]}",
         "let main: () -> []int = loop {break [1]}",
-    }) |source| {
-        var module = try Module.init(std.testing.allocator, "owned-merge.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
-        defer sema.deinit();
-        try std.testing.expect(sema.lowering_complete);
-        try sema.ir.verifyStructure();
-        var ownership = try Ownership.init(std.testing.allocator, &sema.ir);
-        defer ownership.deinit();
-        const body = sema.ir.functions.items[0].body.?;
-        try std.testing.expectError(error.UnsupportedOwnershipOperation, AccessProducer.init(std.testing.allocator, &ownership, body));
+    }) |source| try testSource(std.testing.allocator, source, false);
+}
+
+test "CFG ownership producer transfers selected owned branch and loop yields" {
+    const prefix = "let main: (flag: bool) = {let mut a = [1]\n";
+    const cases = [_]struct { body: []const u8, conflict: bool }{
+        .{ .body = "let b = if flag {a} else {a}\n@println(b)", .conflict = false },
+        .{ .body = "let b = if flag {a} else {@clone(a)}\n@println(a)", .conflict = true },
+        .{ .body = "let b = if flag {@clone(a)} else {@clone(a)}\n@println(a, b)", .conflict = false },
+        .{ .body = "let b = if flag {a} else {a}\na = [2]\n@println(a, b)", .conflict = false },
+        .{ .body = "let b = if flag {if flag {a} else {@clone(a)}} else {@clone(a)}\n@println(a)", .conflict = true },
+        .{ .body = "let b = if flag {return} else {a}\n@println(b)", .conflict = false },
+        .{ .body = "let b = loop {break a}\n@println(b)", .conflict = false },
+        .{ .body = "let b = loop {break a}\n@println(a)", .conflict = true },
+        .{ .body = "let b = loop flag {break a} else {@clone(a)}\n@println(a)", .conflict = true },
+        .{ .body = "let b = loop flag {break @clone(a)} else {@clone(a)}\n@println(a, b)", .conflict = false },
+        .{ .body = "let b = loop {break loop {break a}}\n@println(b)", .conflict = false },
+        .{ .body = "let b = loop flag {break [2]} else {a}\n@println(a)", .conflict = true },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body, "\n}" });
+        defer std.testing.allocator.free(source);
+        try testSource(std.testing.allocator, source, case.conflict);
     }
+}
+
+fn testOwnedYieldAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    t.ir.source_len = 100;
+    const span: Ir.Span = .{ .source = @fromBackingInt(0), .start = 0, .end = 10 };
+    const function = try t.ir.addFunction("empty_then", signature, span);
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+        .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .branch = .{
+            .condition = @fromBackingInt(2),
+            .then_start = 3,
+            .else_start = 3,
+            .then_value = @fromBackingInt(0),
+            .else_value = @fromBackingInt(3),
+        } } },
+    };
+    try t.ir.setFunctionBody(function, &code, @fromBackingInt(4));
+    const body = t.ir.getFunction(function).?.body.?;
+    var produced = try AccessProducer.init(allocator, &t.ownership, body);
+    defer produced.deinit();
+    var selected = false;
+    for (produced.accesses.items) |access| {
+        if (access.place != produced.values[0].? or access.kind != .consume) continue;
+        selected = true;
+        try std.testing.expectEqual(@as(u32, 2), @backingInt(access.at));
+        try std.testing.expectEqual(@as(?usize, 4), access.successor);
+    }
+    try std.testing.expect(selected);
+    try std.testing.expectEqual(@as(?Conflict, null), try check(allocator, &t.ownership, body, produced.places.items, produced.accesses.items));
+    try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items });
+    try t.ir.verify();
+    const ambiguous = try t.ir.addFunction("empty_both", signature, span);
+    var empty = code[0..4].*;
+    empty[3] = code[4];
+    empty[3].op.branch.else_value = @fromBackingInt(1);
+    try t.ir.setFunctionBody(ambiguous, &empty, @fromBackingInt(3));
+    var unexpected = AccessProducer.init(allocator, &t.ownership, t.ir.getFunction(ambiguous).?.body.?) catch |err| switch (err) {
+        error.UnsupportedOwnershipOperation => return,
+        else => return err,
+    };
+    unexpected.deinit();
+    return error.ExpectedUnsupportedOwnershipOperation;
+}
+
+test "CFG ownership producer outer yields empty arms and allocation failures" {
+    try testOwnedYieldAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOwnedYieldAllocation, .{});
 }
 
 fn testCfgProducerAllocation(allocator: std.mem.Allocator) !void {
@@ -521,6 +642,42 @@ fn testLinear(allocator: std.mem.Allocator) !void {
 test "move flow reads transfers reinitialization copy values and evaluation order under OOM" {
     try testLinear(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLinear, .{});
+}
+
+fn testEdgeAccesses(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    var code = t.instructions();
+    t.condition(&code[0]);
+    code[5].op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 1, .else_start = 3, .then_value = @fromBackingInt(2), .else_value = @fromBackingInt(4) } };
+    const moved_then: Access = .{ .at = @fromBackingInt(0), .place = 0, .kind = .consume, .successor = 1 };
+    try t.expect(allocator, &code, t.place(true), &.{ moved_then, Tests.access(3, .read) }, null);
+    try t.expect(allocator, &code, t.place(true), &.{ moved_then, Tests.access(6, .read) }, .{ .kind = .use_after_move, .at = 6, .origin = 0 });
+    var initialized_then = moved_then;
+    initialized_then.kind = .initialize;
+    var initialized_else = initialized_then;
+    initialized_else.successor = 3;
+    try t.expect(allocator, &code, t.place(false), &.{ initialized_then, Tests.access(6, .read) }, .{ .kind = .uninitialized, .at = 6 });
+    try t.expect(allocator, &code, t.place(false), &.{ initialized_then, initialized_else, Tests.access(6, .read) }, null);
+    // Edge phases execute after all ordinary events, irrespective of table order.
+    var read_then = moved_then;
+    read_then.kind = .read;
+    try t.expect(allocator, &code, t.place(true), &.{ read_then, Tests.access(0, .consume) }, .{ .kind = .use_after_move, .at = 0, .origin = 0 });
+}
+
+test "move flow edge events preserve path selection phase order and initialization under OOM" {
+    try testEdgeAccesses(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testEdgeAccesses, .{});
+}
+
+test "move flow rejects nonexistent exit and out of range edge events" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const code = t.instructions();
+    for ([_]usize{ 3, code.len, code.len + 1 }) |successor| {
+        const events = [_]Access{.{ .at = @fromBackingInt(0), .place = 0, .kind = .consume, .successor = successor }};
+        try std.testing.expectError(error.InvalidOwnershipAccess, check(std.testing.allocator, &t.ownership, .{ .instructions = &code, .result = @fromBackingInt(7) }, &.{t.place(true)}, &events));
+    }
 }
 
 fn testBranches(allocator: std.mem.Allocator) !void {
