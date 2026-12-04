@@ -466,6 +466,27 @@ reverification, plus exhaustive allocation failures. All 54 MoveCheck-filtered t
 pass in Debug/ReleaseSafe. All 46 borrow tests and 136 IR tests pass in ReleaseSafe;
 executable build, formatting and diff checks pass.
 
+Non-consuming borrowed clones: direct `@clone(p.*)` now preserves the original
+owner and creates an independent cloned owner through shared/mutable incoming
+formals and stable shared/mutable references to whole local slots. The borrowed
+read aliases its owner only for the immediately following clone instruction; an
+exhaustive operand-use check rejects duplicate, mixed, escaping or delayed uses.
+Adjacency prevents owner replacement, calls or loan-expiry effects between read
+and clone. This is not general derived borrowed-value lifetime tracking.
+
+Nested callable clone policies remain enforced: owned captures reject transitively,
+and unresolved callable-containing pointees remain conservative. CFG bodies,
+local reference rebinding, projected/indexed and snapshot-backed references remain
+unsupported for this path. Existing temporary move-out and loan checks are retained;
+no source ownership switch is enabled.
+
+Two new tests cover lowered source and IR, shared/mutable local/incoming references,
+original-owner availability, clone independence, callable policies, malformed uses,
+intervening move/write/call gaps, publication/reverification and exhaustive
+allocation failures including atomic republication. MoveCheck, BorrowCheck and IR
+filtered unit suites pass in Debug/ReleaseSafe. Executable build, formatting and
+diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
