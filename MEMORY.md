@@ -507,6 +507,29 @@ regression covers conservative footprint fallbacks. MoveCheck and BorrowCheck
 filtered suites pass in Debug/ReleaseSafe; all 47 borrow tests and 136 IR tests pass
 in ReleaseSafe. Executable build, formatting and diff checks pass.
 
+Borrowed array-element clones: adjacent, single-use `@clone(p.*)` now accepts
+references to owned elements of stable whole local arrays, including nested array
+and aggregate elements. The borrowed descriptor retains the array parent's owner
+identity until cloning; its clone gets independent ownership. The parent's recursive
+clone policy must prove safety; owning callable captures reject and unresolved
+callable contents remain conservative. Indexed loans retain array-wide protection.
+
+A conservative stability whitelist rejects mutation, replacement, calls and printing
+between snapshot/reservation and clone. Printing is not inert: generated formatting
+can call user-defined converters. Structural verification already requires indexed
+snapshots to load the exact reserved slot immediately before reservation; new
+regressions reject wrong-owner, aliased, cloned, earlier and projected snapshots.
+Indexed field projections, iteration references, rebinding, CFG bodies and selected
+callable-dependent transfers remain unsupported. Temporary move-out stays
+whole-target-only, and no source ownership switch is enabled.
+
+New source/IR tests cover owner availability, clone independence, mutation/move
+conflicts, snapshot provenance, formatter effects, callable policies, descriptor
+single-use/adjacency, assertion publication/reverification and exhaustive allocation
+failures. MoveCheck and snapshot-provenance filtered suites pass in Debug/ReleaseSafe;
+all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build, formatting
+and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
