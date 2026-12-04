@@ -409,10 +409,10 @@ IR assertions optionally own a fourth table of reference loans, copied atomicall
 with the other tables. An explicit table requires coverage of local reservations;
 missing, malformed and duplicate entries reject. Verification recomputes liveness.
 A null table retains legacy reference checking without claiming owner coverage.
-Incoming references and non-copyable dereferences remain unsupported by the staged
-producer: a borrowed read must not silently become a fresh owning value. Derived
-borrowed-value lifetimes, reference writes of owned values, reborrows and borrowed
-capture environments still need integration.
+At this checkpoint incoming references and non-copyable dereferences remained
+unsupported by the staged producer; the following step adds restricted incoming
+reference support. Derived borrowed-value lifetimes, local reference writes of
+owned values, reborrows and borrowed capture environments still need integration.
 
 Three new reference producer tests cover owner freezing/expiry, argument snapshots,
 rebinding, branches/loops, qualified conflicts, assertion publication/reverification
@@ -421,12 +421,28 @@ pass in Debug/ReleaseSafe; build discovery passes 38/38 including its root. All 
 borrow tests pass in Debug/ReleaseSafe, all 3 IR assertion tests pass in Debug and
 all 136 IR tests pass in ReleaseSafe. Executable, formatting and diff checks pass.
 
-Pending design choice before migrating `std.mem`: either allow checked temporary
-move-out through `&mut T`, requiring restoration before every return or exposure,
-or reject ordinary non-copyable dereference moves and provide dedicated safe
-replacement/swap primitives. Shared references cannot move out in either model.
-The current pure-Nov `swap`, `replace` and `take` need this settled for owned arrays;
-no new primitive or `@move` builtin is approved by this checkpoint.
+Approved and implemented, restricted temporary move-out: whole-pointee moves
+through incoming `&mut T` parameters are accepted in straight-line bodies when
+every target is restored before observation, calls, forwarding or exit. Extracted
+values have independent ownership places; restoring the target never revives a
+transferred extracted value. Multiple distinct mutable formals support the pure-Nov
+`std.mem.swap` pattern as well as `replace`. Distinctness relies on the existing
+caller borrow proof, which rejects overlapping mutable reference arguments.
+
+This is deliberately not general temporary move-out: bodies containing CFG regions,
+captured/global storage or reference forwarding reject. While any hole is open,
+only inert local transport, permitted distinct mutable-formal reads and exact-target
+restoration are accepted. Shared references cannot move out. Local non-copyable
+dereferences and callable-dependent pointees remain unsupported. No unsafe API,
+new primitive, `@move` builtin or source-semantics switch was introduced.
+
+Three new temporary-reference-move tests cover source-shaped replace/swap,
+simultaneous holes, missing/wrong restoration, rereads, calls/observations/exits,
+shared reads, duplicate local/forwarded mutable arguments, moved-value reuse,
+assertion publication/reverification and exhaustive allocation failures. The full
+MoveCheck-filtered unit suite passes in Debug/ReleaseSafe, as do the focused caller
+reference-loan and forwarding-permission regressions. Executable build, formatting
+and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

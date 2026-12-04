@@ -293,7 +293,77 @@ pub const AccessProducer = struct {
         return initInner(allocator, ir, ownership, function.body orelse return error.MissingFunctionBody, id, false);
     }
 
+    // This is deliberately not a CFG or alias proof. A hole may only cross
+    // inert value/storage transport, and even surrounding CFG is excluded: IR
+    // region instructions are not laid out in runtime execution order.
+    fn validateTemporaryMoves(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body) ProducerError!void {
+        var temporary_moves = false;
+        for (body.instructions) |instruction| {
+            if (instruction.op == .borrow_read and ownership.get(instruction.ty).transfer() != .copy) temporary_moves = true;
+        }
+        if (!temporary_moves) return;
+
+        for (body.instructions) |instruction| switch (instruction.op) {
+            .branch,
+            .loop,
+            .short_circuit,
+            .loop_break,
+            .loop_continue,
+            // Captured/global storage may alias the incoming pointee.
+            .capture_value,
+            .capture_cell,
+            .closure_init,
+            .global_slot,
+            .reference_argument,
+            => return error.UnsupportedOwnershipOperation,
+
+            else => {},
+        };
+        // checkReferences retains argument loans through calls and rejects
+        // overlapping mutable targets. Distinct formal origins therefore name
+        // disjoint pointees, provided the caller runs the separate borrow proof.
+        // Structural verification permits only one materialization per formal.
+        const holes = try allocator.alloc(bool, body.instructions.len);
+        defer allocator.free(holes);
+        @memset(holes, false);
+        var hole_count: usize = 0;
+        for (body.instructions) |instruction| {
+            switch (instruction.op) {
+                .borrow_read => |borrow| {
+                    const moving = ownership.get(instruction.ty).transfer() != .copy;
+                    if (!moving and hole_count == 0) continue;
+                    const target = @backingInt(borrow);
+                    const op = body.instructions[target].op;
+                    if (op != .reference_parameter or holes[target]) return error.UnsupportedOwnershipOperation;
+                    const reference = ir.getType(op.reference_parameter.ty).?.reference;
+                    // Shared reads and local loans are not part of the distinct
+                    // mutable-formal guarantee, even for copy-valued reads.
+                    if (!reference.mutable) return error.UnsupportedOwnershipOperation;
+                    if (moving) {
+                        if (ownership.get(reference.child).transfer() != .move or ownership.get(reference.child).clone_callables)
+                            return error.UnsupportedOwnershipOperation;
+                        holes[target] = true;
+                        hole_count += 1;
+                    }
+                },
+                .borrow_store => |store| {
+                    if (hole_count == 0) continue;
+                    const target = @backingInt(store.borrow);
+                    const op = body.instructions[target].op;
+                    if (op != .reference_parameter or store.path.len != 0 or !holes[target])
+                        return error.UnsupportedOwnershipOperation;
+                    holes[target] = false;
+                    hole_count -= 1;
+                },
+                .local_slot, .local_load, .local_store, .constant, .parameter, .reference_parameter => {},
+                else => if (hole_count != 0) return error.UnsupportedOwnershipOperation,
+            }
+        }
+        if (hole_count != 0) return error.UnsupportedOwnershipOperation;
+    }
+
     fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool) ProducerError!AccessProducer {
+        try validateTemporaryMoves(allocator, ir, ownership, body);
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
@@ -333,14 +403,37 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .reference_slot, .reference_load, .reference_rebind, .reference_argument => continue,
-                .borrow_read => {
-                    // A non-copy dereference needs derived-value loan liveness;
-                    // materializing it as an owning value would silently alias.
-                    if (ownership.get(instruction.ty).transfer() != .copy) return error.UnsupportedOwnershipOperation;
+                .reference_parameter => |parameter| {
+                    // The instruction itself is unit; the descriptor owns the
+                    // pointee type and permission. Structural verification
+                    // requires one materialization per formal.
+                    const child = ir.getType(parameter.ty).?.reference.child;
+                    const transfer = ownership.get(child).transfer();
+                    if (transfer == .unresolved or transfer == .value_dependent) return error.UnresolvedOwnership;
+                    const place = self.places.items.len;
+                    try self.places.append(allocator, .{ .ty = child, .span = instruction.span, .initialized = true });
+                    self.values[i] = place;
+                    continue;
+                },
+                .borrow_read => |borrow| {
+                    if (body.instructions[@backingInt(borrow)].op == .reference_parameter) {
+                        const place = self.values[@backingInt(borrow)].?;
+                        const moving = ownership.get(instruction.ty).transfer() != .copy;
+                        try self.event(at, place, if (moving) .consume else .read);
+                    } else if (ownership.get(instruction.ty).transfer() != .copy) return error.UnsupportedOwnershipOperation;
                 },
                 .borrow_store => |store| {
-                    if (ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy) return error.UnsupportedOwnershipOperation;
-                    try self.consume(store.value);
+                    if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter) {
+                        if (store.path.len != 0) return error.UnsupportedOwnershipOperation;
+                        const place = self.values[@backingInt(store.borrow)].?;
+                        try self.validateFacts(ir, ownership, self.values[@backingInt(store.value)].?, place, 0);
+                        try self.validateCloneWrite(ownership, place, store.value);
+                        try self.consume(store.value);
+                        try self.event(at, place, .initialize);
+                    } else {
+                        if (ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy) return error.UnsupportedOwnershipOperation;
+                        try self.consume(store.value);
+                    }
                 },
                 .capture_value, .capture_cell => |capture| {
                     if (ir.getType(instruction.ty).? == .array_view) return error.UnsupportedOwnershipOperation;
@@ -1518,6 +1611,236 @@ test "reference ownership producer follows rebind snapshots branches and loop li
     try testOwnerBorrowSource(inspect ++ "let main: (flag: bool) = {let items = [1]\nlet p = &items\nloop flag {let moved = items\ninspect(p)\nbreak}}", .borrowed);
     try testOwnerBorrowSource(inspect ++ "let main: (flag: bool) = {let items = [1]\nlet p = &items\nloop flag {inspect(p)}\nlet moved = items\n@println(moved)}", null);
     try testOwnerBorrowSource(inspect ++ "let main: (flag: bool) = {loop flag {let items = [1]\nlet p = &items\ninspect(p)\nlet moved = items\n@println(moved)}}", null);
+}
+
+fn expectTemporaryMoveRejection(result: ProducerError!AccessProducer) !void {
+    var unexpected = result catch |err| {
+        if (err == error.OutOfMemory) return err;
+        return std.testing.expectEqual(error.UnsupportedOwnershipOperation, err);
+    };
+    unexpected.deinit();
+    return error.ExpectedProducerError;
+}
+
+fn testTemporaryReferenceMove(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const reference = try t.ir.internType(.{ .reference = .{ .child = t.array, .mutable = true } });
+    const shared = try t.ir.internType(.{ .reference = .{ .child = t.array, .mutable = false } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ reference, t.array }, .result = t.array } });
+    const shared_signature = try t.ir.internType(.{ .function = .{ .params = &.{ shared, t.array }, .result = t.array } });
+    const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const callee = try t.ir.addFunction("callback", callback, span);
+    try t.ir.publishFunctionBody(callee, &.{.{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } }}, @fromBackingInt(0));
+    var code = [_]Ir.Instruction{
+        .{ .ty = callback, .span = span, .op = .{ .function_ref = callee } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_parameter = .{ .index = 0, .ty = reference } } },
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(1), .value = @fromBackingInt(2), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(1), .value = @fromBackingInt(8), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+    };
+    // Two successive move/restore intervals; the second restores its own value.
+    const function = try t.ir.addFunction("replace", signature, span);
+    try t.ir.publishFunctionBody(function, &code, @fromBackingInt(10));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+
+    try std.testing.expect(produced.values[1] != produced.values[3]);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+
+    for (0..8) |variant| {
+        var invalid = code;
+        var sig = signature;
+        switch (variant) {
+            0 => invalid[7].op = .{ .constant = t.unit_value }, // Missing restoration before the next read.
+            1 => {
+                sig = shared_signature;
+                invalid[1].op.reference_parameter.ty = shared;
+
+                invalid[7].op = .{ .constant = t.unit_value };
+                invalid[9].op = .{ .constant = t.unit_value };
+            },
+            2 => invalid[5].op = .{ .print = .{ .args = &.{@fromBackingInt(3)}, .newline = false } },
+            3 => invalid[5].op = .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{} } },
+            4 => invalid[5].op = .{ .return_value = @fromBackingInt(3) },
+            5 => invalid[5].op = .{ .reference_argument = .{ .borrow = @fromBackingInt(1), .ty = reference } },
+            6 => {
+                invalid[5].ty = t.array;
+                invalid[5].op = .{ .borrow_read = @fromBackingInt(1) };
+            },
+            7 => invalid[9].op = .{ .constant = t.unit_value }, // Hole at implicit exit.
+            else => unreachable,
+        }
+        const names = [_][]const u8{ "missing", "shared", "observation", "call", "return", "forward", "reread", "exit" };
+        const rejected = try t.ir.addFunction(names[variant], sig, span);
+        const body: Ir.Body = .{ .instructions = if (variant == 4) invalid[0..6] else &invalid, .result = @fromBackingInt(if (variant == 4) 5 else 10) };
+        try t.ir.verifyBodyStructure(rejected, body);
+        try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, body));
+    }
+    // Restoring the pointee must not resurrect the extracted value after it
+    // was separately transferred back into that pointee.
+    var reused = code;
+    reused[8].op = .{ .local_load = @fromBackingInt(4) };
+    const reused_body: Ir.Body = .{ .instructions = &reused, .result = @fromBackingInt(10) };
+    try t.ir.verifyBodyStructure(function, reused_body);
+    var reused_producer = try AccessProducer.init(allocator, &t.ir, &ownership, reused_body);
+    defer reused_producer.deinit();
+    const conflict = (try checkWithLoans(allocator, &t.ir, &ownership, reused_body, reused_producer.places.items, reused_producer.accesses.items, reused_producer.view_loans.items, reused_producer.reference_loans.items)).?;
+    try std.testing.expectEqual(ConflictKind.use_after_move, conflict.kind);
+
+    // A branch anywhere is outside this proof, even if restoration is lexical.
+    code[0] = .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } };
+    code[10] = .{ .ty = t.unit, .span = span, .op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 10, .else_start = 10, .then_value = @fromBackingInt(7), .else_value = null } } };
+    const branch_signature = try t.ir.internType(.{ .function = .{ .params = &.{ reference, t.array }, .result = t.unit } });
+    const branch_function = try t.ir.addFunction("branch", branch_signature, span);
+    try t.ir.verifyBodyStructure(branch_function, .{ .instructions = &code, .result = @fromBackingInt(10) });
+    try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, .{ .instructions = &code, .result = @fromBackingInt(10) }));
+}
+
+test "temporary reference move straight line incoming replace restoration and OOM" {
+    try testTemporaryReferenceMove(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTemporaryReferenceMove, .{});
+}
+
+test "temporary reference move source replace swap and conservative local rejection" {
+    try testSource(std.testing.allocator, "let main: (dst: &mut []int, src: []int) -> []int = {let result = dst.*\ndst.* = src\nresult}", false);
+    try testProducerError(std.testing.allocator, "let main: () = {let mut dst = [1]\nlet p = &dst\nlet result = p.*\np.* = [2]\n@println(result)}", error.UnsupportedOwnershipOperation);
+    try testSource(std.testing.allocator, "let main: (a: &mut []int, b: &mut []int) = {let tmp = a.*\na.* = b.*\nb.* = tmp}", false);
+}
+
+fn testTemporaryReferenceSwap(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const reference = try t.ir.internType(.{ .reference = .{ .child = t.array, .mutable = true } });
+    const shared = try t.ir.internType(.{ .reference = .{ .child = t.boolean, .mutable = false } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ reference, reference, shared }, .result = t.unit } });
+    const writable_scalar = try t.ir.internType(.{ .reference = .{ .child = t.boolean, .mutable = true } });
+    const scalar_signature = try t.ir.internType(.{ .function = .{ .params = &.{ reference, reference, writable_scalar }, .result = t.unit } });
+    const function = try t.ir.addFunction("swap", signature, span);
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_parameter = .{ .index = 0, .ty = reference } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_parameter = .{ .index = 1, .ty = reference } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_parameter = .{ .index = 2, .ty = shared } } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(0), .value = @fromBackingInt(6), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(1), .value = @fromBackingInt(8), .path = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+    };
+    try t.ir.publishFunctionBody(function, &code, @fromBackingInt(10));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expect(produced.values[0] != produced.values[1]);
+    try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items });
+    try t.ir.verify();
+    for (0..9) |variant| {
+        var invalid = code;
+        switch (variant) {
+            0 => invalid[9].op = .{ .constant = t.unit_value },
+            1 => invalid[9].op.borrow_store.borrow = @fromBackingInt(0),
+            2 => invalid[6].op.borrow_read = @fromBackingInt(0),
+            3 => invalid[9].op.borrow_store.value = @fromBackingInt(6),
+            4 => invalid[10].op = .{ .print = .{ .args = &.{@fromBackingInt(8)}, .newline = false } },
+            5 => invalid[5].op = .{ .print = .{ .args = &.{@fromBackingInt(3)}, .newline = false } },
+            6 => invalid[5].op = .{ .reference_argument = .{ .borrow = @fromBackingInt(1), .ty = reference } },
+            7 => invalid[5] = .{ .ty = t.boolean, .span = span, .op = .{ .borrow_read = @fromBackingInt(2) } },
+            8 => invalid[7].op = .{ .constant = t.unit_value },
+            else => unreachable,
+        }
+        const body: Ir.Body = .{ .instructions = &invalid, .result = @fromBackingInt(10) };
+        try t.ir.verifyBodyStructure(function, body);
+        if (variant == 3 or variant == 4) {
+            var reused = try AccessProducer.init(allocator, &t.ir, &ownership, body);
+            defer reused.deinit();
+            const conflict = (try checkWithLoans(allocator, &t.ir, &ownership, body, reused.places.items, reused.accesses.items, reused.view_loans.items, reused.reference_loans.items)).?;
+            try std.testing.expectEqual(ConflictKind.use_after_move, conflict.kind);
+        } else try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, body));
+    }
+
+    var scalar_code = code;
+    scalar_code[2].op.reference_parameter.ty = writable_scalar;
+    scalar_code[5] = .{ .ty = t.boolean, .span = span, .op = .{ .borrow_read = @fromBackingInt(2) } };
+    const scalar_function = try t.ir.addFunction("swap_with_distinct_scalar_read", scalar_signature, span);
+    try t.ir.publishFunctionBody(scalar_function, &scalar_code, @fromBackingInt(10));
+    var scalar_producer = try AccessProducer.initFunction(allocator, &t.ir, &ownership, scalar_function);
+    defer scalar_producer.deinit();
+    try t.ir.setMoveAssertions(scalar_function, .{ .places = scalar_producer.places.items, .accesses = scalar_producer.accesses.items, .reference_loans = scalar_producer.reference_loans.items });
+    try t.ir.verify();
+
+    // Exercise the caller guarantee rather than assuming different formals are
+    // distinct: forwarding one mutable target twice must fail both borrow paths.
+    const caller = try t.ir.addFunction("forward", signature, span);
+    var forwarded = [_]Ir.Instruction{
+        code[0],                                                                                                              code[1],                                                                                                                                                         code[2],
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(0), .ty = reference } } }, .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(1), .ty = reference } } },                                            .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(2), .ty = shared } } },
+        .{ .ty = signature, .span = span, .op = .{ .function_ref = function } },                                              .{ .ty = t.unit, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(6), .args = &.{ @fromBackingInt(3), @fromBackingInt(4), @fromBackingInt(5) } } } },
+    };
+    const caller_body: Ir.Body = .{ .instructions = &forwarded, .result = @fromBackingInt(7) };
+    try t.ir.verifyBodyStructure(caller, caller_body);
+    try std.testing.expect(try BorrowCheck.check(allocator, caller_body) == null);
+    try std.testing.expect(try BorrowCheck.checkSharedArrays(allocator, caller_body, &t.ir) == null);
+    forwarded[4].op.reference_argument.borrow = @fromBackingInt(0);
+    try t.ir.verifyBodyStructure(caller, caller_body);
+    try std.testing.expect(try BorrowCheck.check(allocator, caller_body) != null);
+    try std.testing.expect(try BorrowCheck.checkSharedArrays(allocator, caller_body, &t.ir) != null);
+    forwarded[4].op.reference_argument.borrow = @fromBackingInt(1);
+    try t.ir.publishFunctionBody(caller, &forwarded, @fromBackingInt(7));
+    try t.ir.verify();
+
+    const local_signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const local = try t.ir.addFunction("local", local_signature, span);
+    var local_code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(2), .index = null, .mutable = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(3), .ty = reference } } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(6) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = null, .mutable = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(8), .ty = reference } } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_slot = @fromBackingInt(10) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(11) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(12), .index = null, .mutable = false } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_argument = .{ .borrow = @fromBackingInt(13), .ty = shared } } },
+        .{ .ty = signature, .span = span, .op = .{ .function_ref = function } },
+        .{ .ty = t.unit, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(15), .args = &.{ @fromBackingInt(4), @fromBackingInt(9), @fromBackingInt(14) } } } },
+    };
+    const local_body: Ir.Body = .{ .instructions = &local_code, .result = @fromBackingInt(16) };
+    try t.ir.verifyBodyStructure(local, local_body);
+    try std.testing.expect(try BorrowCheck.check(allocator, local_body) == null);
+    try std.testing.expect(try BorrowCheck.checkSharedArrays(allocator, local_body, &t.ir) == null);
+    local_code[7].op.borrow_reserve = @fromBackingInt(1);
+    try t.ir.verifyBodyStructure(local, local_body);
+    try std.testing.expect(try BorrowCheck.check(allocator, local_body) != null);
+    try std.testing.expect(try BorrowCheck.checkSharedArrays(allocator, local_body, &t.ir) != null);
+    local_code[7].op.borrow_reserve = @fromBackingInt(6);
+    try t.ir.publishFunctionBody(local, &local_code, @fromBackingInt(16));
+    try t.ir.verify();
+}
+
+test "temporary reference move swap per pointee restoration caller distinctness and OOM" {
+    try testTemporaryReferenceSwap(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTemporaryReferenceSwap, .{});
 }
 
 fn testReferenceOwnerAllocation(allocator: std.mem.Allocator) !void {
