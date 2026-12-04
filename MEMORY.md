@@ -397,6 +397,37 @@ tests pass in ReleaseSafe, and the executable build passes. No source switch or
 removal of existing borrowing checks has occurred. Shared-reference owner moves,
 reference writes/reborrows, traversals and borrowed-capture integration remain.
 
+Owner/borrow integration, reference step: local reference reservations now carry
+owner loans. Shared reference reaching definitions and last-use liveness are reused
+by ownership checking, including reference rebinding, loaded argument snapshots,
+branches and loops. Live references prevent overlapping owner moves, replacement
+and mutation; copyable reads/writes remain supported. Mutable borrow activation
+contributes exclusive capture inference without conflicting with its own loan.
+Existing reference permissions, alias and call-effect checks remain intact.
+
+IR assertions optionally own a fourth table of reference loans, copied atomically
+with the other tables. An explicit table requires coverage of local reservations;
+missing, malformed and duplicate entries reject. Verification recomputes liveness.
+A null table retains legacy reference checking without claiming owner coverage.
+Incoming references and non-copyable dereferences remain unsupported by the staged
+producer: a borrowed read must not silently become a fresh owning value. Derived
+borrowed-value lifetimes, reference writes of owned values, reborrows and borrowed
+capture environments still need integration.
+
+Three new reference producer tests cover owner freezing/expiry, argument snapshots,
+rebinding, branches/loops, qualified conflicts, assertion publication/reverification
+and exhaustive allocation failures. All 37 producer tests and 10 CFG move tests
+pass in Debug/ReleaseSafe; build discovery passes 38/38 including its root. All 46
+borrow tests pass in Debug/ReleaseSafe, all 3 IR assertion tests pass in Debug and
+all 136 IR tests pass in ReleaseSafe. Executable, formatting and diff checks pass.
+
+Pending design choice before migrating `std.mem`: either allow checked temporary
+move-out through `&mut T`, requiring restoration before every return or exposure,
+or reject ordinary non-copyable dereference moves and provide dedicated safe
+replacement/swap primitives. Shared references cannot move out in either model.
+The current pure-Nov `swap`, `replace` and `take` need this settled for owned arrays;
+no new primitive or `@move` builtin is approved by this checkpoint.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

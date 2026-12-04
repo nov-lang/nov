@@ -2,6 +2,8 @@
 //! used: regions supply edges, and stores are uses through RHS evaluation.
 const std = @import("std");
 const Ir = @import("Ir.zig");
+const MoveCheck = @import("MoveCheck.zig");
+const Ownership = @import("Ownership.zig");
 const ArrayAliases = @import("ArrayAliases.zig");
 const CallEffects = @import("CallEffects.zig");
 const ControlFlow = @import("ControlFlow.zig");
@@ -1926,115 +1928,292 @@ const BitRows = struct {
 
 // Forward reaching targets and backward SSA/slot liveness are separate: pushing
 // a snapshot's union of origins backwards through a rebind loses path precision.
-fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize, ir: ?*const Ir, aliases: ?*const ArrayAliases, effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
-    const n = body.instructions.len;
-    const slot_ids = try allocator.alloc(usize, n);
-    defer allocator.free(slot_ids);
-    const origin_ids = try allocator.alloc(usize, n);
-    defer allocator.free(origin_ids);
-    @memset(slot_ids, n);
-    @memset(origin_ids, n);
-    var slot_count: usize = 0;
-    var origin_count: usize = 0;
-    for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-        .reference_slot => {
-            slot_ids[i] = slot_count;
-            slot_count += 1;
-        },
-        .borrow_reserve, .reference_parameter => {
-            origin_ids[i] = origin_count;
-            origin_count += 1;
-        },
-        else => {},
-    };
-    const reach_rows = std.math.mul(usize, n, slot_count) catch return error.OutOfMemory;
-    const reaching = try BitRows.init(allocator, reach_rows, origin_count);
-    defer allocator.free(reaching.data);
-    const origins = try BitRows.init(allocator, n, origin_count);
-    defer allocator.free(origins.data);
-    for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-        .borrow_reserve, .reference_parameter => origins.row(i).set(origin_ids[i]),
-        .borrow_start => |b| origins.row(i).set(origin_ids[@backingInt(b.reservation)]),
-        else => {},
-    };
-    const reachable = try allocator.alloc(bool, n);
-    defer allocator.free(reachable);
-    @memset(reachable, false);
-    reachable[0] = true;
-    var changed = true;
-    while (changed) {
-        changed = false;
-        for (body.instructions, 0..) |instruction, i| {
-            if (!reachable[i]) continue;
-            const definition: ?struct { slot: usize, borrow: Ir.ValueId } = switch (instruction.op) {
-                .reference_slot => |b| .{ .slot = slot_ids[i], .borrow = b },
-                .reference_rebind => |b| .{ .slot = slot_ids[@backingInt(b.slot)], .borrow = b.borrow },
-                else => null,
-            };
-            if (instruction.op == .reference_argument) {
-                changed = origins.row(i).merge(origins.row(@backingInt(instruction.op.reference_argument.borrow))) or changed;
-            }
-            if (instruction.op == .reference_load) {
-                const slot = slot_ids[@backingInt(instruction.op.reference_load)];
-                changed = origins.row(i).merge(reaching.row(i * slot_count + slot)) or changed;
-            }
-            for (edges[i]) |next| {
-                if (next == n) continue;
-                if (!reachable[next]) {
-                    reachable[next] = true;
-                    changed = true;
+const ReferenceFlow = struct {
+    allocator: std.mem.Allocator,
+    slot_ids: []usize,
+    origin_ids: []usize,
+    slot_count: usize,
+    reaching: BitRows,
+    origins: BitRows,
+    reachable: []bool,
+    live: BitRows,
+
+    fn init(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize) Ir.VerifyError!ReferenceFlow {
+        const n = body.instructions.len;
+        const slot_ids = try allocator.alloc(usize, n);
+        errdefer allocator.free(slot_ids);
+        const origin_ids = try allocator.alloc(usize, n);
+        errdefer allocator.free(origin_ids);
+        @memset(slot_ids, n);
+        @memset(origin_ids, n);
+        var slot_count: usize = 0;
+        var origin_count: usize = 0;
+        for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+            .reference_slot => {
+                slot_ids[i] = slot_count;
+                slot_count += 1;
+            },
+            .borrow_reserve, .reference_parameter => {
+                origin_ids[i] = origin_count;
+                origin_count += 1;
+            },
+            else => {},
+        };
+        const reach_rows = std.math.mul(usize, n, slot_count) catch return error.OutOfMemory;
+        const reaching = try BitRows.init(allocator, reach_rows, origin_count);
+        errdefer allocator.free(reaching.data);
+        const origins = try BitRows.init(allocator, n, origin_count);
+        errdefer allocator.free(origins.data);
+        for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
+            .borrow_reserve, .reference_parameter => origins.row(i).set(origin_ids[i]),
+            .borrow_start => |b| origins.row(i).set(origin_ids[@backingInt(b.reservation)]),
+            else => {},
+        };
+        const reachable = try allocator.alloc(bool, n);
+        errdefer allocator.free(reachable);
+        @memset(reachable, false);
+        if (n != 0) reachable[0] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (body.instructions, 0..) |instruction, i| {
+                if (!reachable[i]) continue;
+                const definition: ?struct { slot: usize, borrow: Ir.ValueId } = switch (instruction.op) {
+                    .reference_slot => |b| .{ .slot = slot_ids[i], .borrow = b },
+                    .reference_rebind => |b| .{ .slot = slot_ids[@backingInt(b.slot)], .borrow = b.borrow },
+                    else => null,
+                };
+                if (instruction.op == .reference_argument) {
+                    changed = origins.row(i).merge(origins.row(@backingInt(instruction.op.reference_argument.borrow))) or changed;
                 }
-                for (0..slot_count) |slot| {
-                    const source = if (definition != null and definition.?.slot == slot)
-                        origins.row(@backingInt(definition.?.borrow))
-                    else
-                        reaching.row(i * slot_count + slot);
-                    changed = reaching.row(next * slot_count + slot).merge(source) or changed;
+                if (instruction.op == .reference_load) {
+                    const slot = slot_ids[@backingInt(instruction.op.reference_load)];
+                    changed = origins.row(i).merge(reaching.row(i * slot_count + slot)) or changed;
+                }
+                for (edges[i]) |next| {
+                    if (next == n) continue;
+                    if (!reachable[next]) {
+                        reachable[next] = true;
+                        changed = true;
+                    }
+                    for (0..slot_count) |slot| {
+                        const source = if (definition != null and definition.?.slot == slot)
+                            origins.row(@backingInt(definition.?.borrow))
+                        else
+                            reaching.row(i * slot_count + slot);
+                        changed = reaching.row(next * slot_count + slot).merge(source) or changed;
+                    }
                 }
             }
         }
+
+        // Value IDs share a bitset: slots are mutable definitions, other capability
+        // IDs are SSA definitions. Both kill at definition, including on backedges.
+        const live = try BitRows.init(allocator, n + 1, n);
+        errdefer allocator.free(live.data);
+        const scratch = try BitRows.init(allocator, 1, n);
+        defer allocator.free(scratch.data);
+        changed = true;
+        while (changed) {
+            changed = false;
+            var i = n;
+            while (i > 0) {
+                i -= 1;
+                if (!reachable[i]) continue;
+                const bits = scratch.row(0);
+                @memset(bits.words, 0);
+                for (edges[i]) |next| _ = bits.merge(live.row(next));
+                bits.unset(i);
+                switch (body.instructions[i].op) {
+                    .borrow_start => |b| bits.set(@backingInt(b.reservation)),
+                    .reference_slot => |b| bits.set(@backingInt(b)),
+                    .reference_rebind => |b| {
+                        bits.unset(@backingInt(b.slot));
+                        bits.set(@backingInt(b.borrow));
+                    },
+                    .reference_load => |slot| bits.set(@backingInt(slot)),
+                    .borrow_read => |b| bits.set(@backingInt(b)),
+                    .borrow_store => |b| bits.set(@backingInt(b.borrow)),
+                    .array_clear => |c| switch (c.target) {
+                        .borrow => |b| bits.set(@backingInt(b)),
+                        .slot => {},
+                    },
+                    .reference_argument => |b| bits.set(@backingInt(b.borrow)),
+                    .call => |call| for (call.args) |arg| {
+                        if (body.instructions[@backingInt(arg)].op == .reference_argument) bits.set(@backingInt(arg));
+                    },
+                    else => {},
+                }
+                changed = live.row(i).merge(bits) or changed;
+            }
+        }
+
+        return .{
+            .allocator = allocator,
+            .slot_ids = slot_ids,
+            .origin_ids = origin_ids,
+            .slot_count = slot_count,
+            .reaching = reaching,
+            .origins = origins,
+            .reachable = reachable,
+            .live = live,
+        };
     }
 
-    // Value IDs share a bitset: slots are mutable definitions, other capability
-    // IDs are SSA definitions. Both kill at definition, including on backedges.
-    const live = try BitRows.init(allocator, n + 1, n);
-    defer allocator.free(live.data);
-    const scratch = try BitRows.init(allocator, 1, n);
-    defer allocator.free(scratch.data);
-    changed = true;
-    while (changed) {
-        changed = false;
-        var i = n;
-        while (i > 0) {
-            i -= 1;
-            if (!reachable[i]) continue;
-            const bits = scratch.row(0);
-            @memset(bits.words, 0);
-            for (edges[i]) |next| _ = bits.merge(live.row(next));
-            bits.unset(i);
-            switch (body.instructions[i].op) {
-                .borrow_start => |b| bits.set(@backingInt(b.reservation)),
-                .reference_slot => |b| bits.set(@backingInt(b)),
-                .reference_rebind => |b| {
-                    bits.unset(@backingInt(b.slot));
-                    bits.set(@backingInt(b.borrow));
-                },
-                .reference_load => |slot| bits.set(@backingInt(slot)),
-                .borrow_read => |b| bits.set(@backingInt(b)),
-                .borrow_store => |b| bits.set(@backingInt(b.borrow)),
-                .array_clear => |c| switch (c.target) {
-                    .borrow => |b| bits.set(@backingInt(b)),
-                    .slot => {},
-                },
-                .reference_argument => |b| bits.set(@backingInt(b.borrow)),
-                .call => |call| for (call.args) |arg| {
-                    if (body.instructions[@backingInt(arg)].op == .reference_argument) bits.set(@backingInt(arg));
-                },
-                else => {},
+    fn deinit(self: *ReferenceFlow) void {
+        self.allocator.free(self.slot_ids);
+        self.allocator.free(self.origin_ids);
+        self.allocator.free(self.reaching.data);
+        self.allocator.free(self.origins.data);
+        self.allocator.free(self.reachable);
+        self.allocator.free(self.live.data);
+        self.* = undefined;
+    }
+
+    fn liveAt(self: *const ReferenceFlow, body: Ir.Body, reservation: usize, instruction: usize) bool {
+        if (!self.reachable[instruction]) return false;
+        const loan = self.origin_ids[reservation];
+        for (body.instructions, 0..) |capability, cap| {
+            if (!self.live.row(instruction).has(cap)) continue;
+            const targets = if (capability.op == .reference_slot)
+                self.reaching.row(instruction * self.slot_count + self.slot_ids[cap])
+            else
+                self.origins.row(cap);
+            if (targets.has(loan)) return true;
+        }
+        return false;
+    }
+};
+
+/// Adds reference owner-transfer freezing after availability and metadata
+/// validation; reference permissions, aliasing and effects remain separate checks.
+pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, places: []const MoveCheck.Place, accesses: []const MoveCheck.Access, loans: []const MoveCheck.ReferenceLoan) Ir.VerifyError!?MoveCheck.Conflict {
+    if (loans.len == 0) return null;
+    _ = ir;
+    const n = body.instructions.len;
+    for (loans) |loan| {
+        const origin = @backingInt(loan.origin);
+        if (origin >= n or loan.owner >= places.len) return error.InvalidOwnershipAccess;
+        if (body.instructions[origin].op != .borrow_reserve) return error.InvalidOwnershipAccess;
+    }
+    for (accesses) |access| {
+        if (@backingInt(access.at) >= n or access.place >= places.len) return error.InvalidOwnershipAccess;
+    }
+    const edges = try ControlFlow.build(allocator, body);
+    defer allocator.free(edges);
+    var flow = try ReferenceFlow.init(allocator, body, edges);
+    defer flow.deinit();
+    const active = try allocator.alloc(bool, n + 1);
+    defer allocator.free(active);
+    for (loans) |loan| {
+        const origin = @backingInt(loan.origin);
+        @memset(active, false);
+        for (edges[origin]) |next| active[next] = true;
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (edges, 0..) |edge, i| {
+                // Reexecuting the reservation starts a fresh loan, not the
+                // prior iteration's capability.
+                if (!active[i] or i == origin) continue;
+                for (edge) |next| if (!active[next]) {
+                    active[next] = true;
+                    changed = true;
+                };
             }
-            changed = live.row(i).merge(bits) or changed;
+        }
+        for (accesses) |access| {
+            const at = @backingInt(access.at);
+            if (at == origin or !active[at]) continue;
+            // Mutable activation belongs to this loan, not an owner mutation
+            // through an unrelated access. Other live loans still conflict.
+            if (access.kind == .mutate and body.instructions[at].op == .borrow_start and
+                @backingInt(body.instructions[at].op.borrow_start.reservation) == origin) continue;
+            switch (access.kind) {
+                .initialize, .mutate => {},
+                .consume => if ((places[access.place].resolved orelse ownership.get(places[access.place].ty).transfer()) != .move) continue,
+                .read, .address, .invalidate => continue,
+            }
+            if (!MoveCheck.placesOverlap(places, loan.owner, access.place)) continue;
+            // Selected-edge events conservatively use instruction-entry liveness.
+            if (!flow.liveAt(body, origin, at)) continue;
+            return .{ .place = access.place, .kind = .borrowed, .access = body.instructions[at].span, .origin = body.instructions[origin].span };
         }
     }
+    return null;
+}
+
+fn testOwnerTransfers(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = false } });
+    const unit = try ir.internType(.void);
+    const zero = try ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    var code = [_]Ir.Instruction{
+        readonlyInstruction(integer, .{ .constant = zero }),
+        readonlyInstruction(array, .{ .array_literal = &.{sharedTestId(0)} }),
+        readonlyInstruction(array, .{ .local_slot = sharedTestId(1) }),
+        readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(2) }),
+        readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(3), .index = sharedTestId(0), .mutable = false } }),
+        readonlyInstruction(unit, .{ .reference_slot = sharedTestId(4) }),
+        readonlyInstruction(integer, .{ .constant = zero }),
+        readonlyInstruction(unit, .{ .reference_load = sharedTestId(5) }),
+        readonlyInstruction(integer, .{ .borrow_read = sharedTestId(7) }),
+        readonlyInstruction(integer, .{ .constant = zero }),
+    };
+    code[3].span = .{ .start = 30, .end = 31 };
+    code[6].span = .{ .start = 60, .end = 61 };
+    const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(9) };
+    var ownership = try Ownership.init(allocator, &ir);
+    defer ownership.deinit();
+    var places = [_]MoveCheck.Place{
+        .{ .ty = array, .span = code[2].span, .initialized = true },
+        .{ .ty = array, .span = code[2].span, .initialized = true },
+    };
+    const loans = [_]MoveCheck.ReferenceLoan{.{ .origin = sharedTestId(3), .owner = 0 }};
+    var accesses = [_]MoveCheck.Access{.{ .at = sharedTestId(6), .place = 0, .kind = .read }};
+    try std.testing.expect(try checkOwnerTransfers(allocator, &ir, &ownership, body, &places, &accesses, &.{}) == null);
+    for (std.enums.values(MoveCheck.AccessKind)) |kind| {
+        accesses[0].kind = kind;
+        const result = try checkOwnerTransfers(allocator, &ir, &ownership, body, &places, &accesses, &loans);
+        const frozen = kind == .initialize or kind == .mutate or kind == .consume;
+        try std.testing.expectEqual(frozen, result != null);
+        if (result) |conflict| {
+            try std.testing.expectEqual(MoveCheck.ConflictKind.borrowed, conflict.kind);
+            try std.testing.expectEqual(@as(usize, 0), conflict.place);
+            try std.testing.expectEqual(code[6].span, conflict.access);
+            try std.testing.expectEqual(code[3].span, conflict.origin);
+        }
+    }
+    accesses[0].kind = .consume;
+    places[0].resolved = .copy;
+    try std.testing.expect(try checkOwnerTransfers(allocator, &ir, &ownership, body, &places, &accesses, &loans) == null);
+    accesses[0].kind = .mutate;
+    accesses[0].place = 1;
+    try std.testing.expect(try checkOwnerTransfers(allocator, &ir, &ownership, body, &places, &accesses, &loans) == null);
+    accesses[0].place = 0;
+    accesses[0].at = sharedTestId(9);
+    try std.testing.expect(try checkOwnerTransfers(allocator, &ir, &ownership, body, &places, &accesses, &loans) == null);
+}
+
+test "reference owner transfers freeze live readonly slots independently of synthetic tokens under OOM" {
+    try testOwnerTransfers(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOwnerTransfers, .{});
+}
+
+fn checkReferences(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize, ir: ?*const Ir, aliases: ?*const ArrayAliases, effects: ?*const CallEffects) Ir.VerifyError!?Ir.BorrowConflict {
+    var flow = try ReferenceFlow.init(allocator, body, edges);
+    defer flow.deinit();
+    const n = body.instructions.len;
+    const slot_ids = flow.slot_ids;
+    const origin_ids = flow.origin_ids;
+    const slot_count = flow.slot_count;
+    const reaching = flow.reaching;
+    const origins = flow.origins;
+    const reachable = flow.reachable;
+    const live = flow.live;
+    var changed = false;
 
     // An evaluated reference argument retains its descriptor permission until its
     // call consumes it. This also protects external parameter origins, which

@@ -62,6 +62,8 @@ pub const MoveAssertions = struct {
     places: []const MoveCheck.Place,
     accesses: []const MoveCheck.Access,
     view_loans: []const MoveCheck.ViewLoan = &.{},
+    /// Null retains legacy reference checking without claiming owner coverage.
+    reference_loans: ?[]const MoveCheck.ReferenceLoan = null,
 };
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
@@ -730,6 +732,8 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, function: Function, assertions:
                 parent.record.fields[projection.field].ty != place.ty) return error.InvalidOwnershipAccess;
         }
     }
+    if (assertions.reference_loans) |loans|
+        return MoveCheck.checkWithLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans, loans);
     return MoveCheck.checkWithViewLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans);
 }
 
@@ -750,15 +754,18 @@ pub fn setMoveAssertions(self: *Ir, id: FunctionId, assertions: MoveAssertions) 
     const accesses = try self.allocator.dupe(MoveCheck.Access, assertions.accesses);
     errdefer self.allocator.free(accesses);
     const view_loans = try self.allocator.dupe(MoveCheck.ViewLoan, assertions.view_loans);
+    errdefer self.allocator.free(view_loans);
+    const reference_loans = if (assertions.reference_loans) |loans| try self.allocator.dupe(MoveCheck.ReferenceLoan, loans) else null;
     const function = &self.functions.items[@backingInt(id)];
     if (function.move_assertions) |previous| self.freeMoveAssertions(previous);
-    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans };
+    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans, .reference_loans = reference_loans };
 }
 
 fn freeMoveAssertions(self: *Ir, assertions: MoveAssertions) void {
     self.allocator.free(assertions.places);
     self.allocator.free(assertions.accesses);
     self.allocator.free(assertions.view_loans);
+    if (assertions.reference_loans) |loans| self.allocator.free(loans);
 }
 
 fn freeOperands(self: *Ir, op: Operation) void {
