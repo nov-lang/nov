@@ -37,6 +37,31 @@ pub const AccessKind = enum {
 pub const ConflictKind = enum { uninitialized, use_after_move, borrowed };
 pub const ViewLoan = struct { origin: Ir.ValueId, owner: usize };
 pub const ReferenceLoan = struct { origin: Ir.ValueId, owner: usize };
+/// Resolve only stable local whole-target references. Rebinding requires a
+/// program-point alias proof and is deliberately outside temporary moves.
+pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId } {
+    for (body.instructions) |instruction| if (instruction.op == .reference_rebind) return null;
+    var current = value;
+    var remaining = body.instructions.len;
+    while (remaining > 0) : (remaining -= 1) {
+        const index = @backingInt(current);
+        if (index >= body.instructions.len) return null;
+        switch (body.instructions[index].op) {
+            .reference_slot, .reference_load => |source| current = source,
+            .borrow_start => |borrow| {
+                if (!borrow.mutable or borrow.index != null or borrow.path.len != 0 or borrow.array_snapshot != null) return null;
+                const reservation = body.instructions[@backingInt(borrow.reservation)].op;
+                if (reservation != .borrow_reserve) return null;
+                const owner = reservation.borrow_reserve;
+                if (body.instructions[@backingInt(owner)].op != .local_slot) return null;
+                return .{ .start = current, .reservation = borrow.reservation, .owner = owner };
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
+
 pub const Access = struct {
     at: Ir.ValueId,
     place: usize,
@@ -300,6 +325,8 @@ pub const AccessProducer = struct {
         var temporary_moves = false;
         for (body.instructions) |instruction| {
             if (instruction.op == .borrow_read and ownership.get(instruction.ty).transfer() != .copy) temporary_moves = true;
+            if (instruction.op == .borrow_store and localMoveTarget(body, instruction.op.borrow_store.borrow) != null and
+                ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy) temporary_moves = true;
         }
         if (!temporary_moves) return;
 
@@ -332,30 +359,44 @@ pub const AccessProducer = struct {
                 .borrow_read => |borrow| {
                     const moving = ownership.get(instruction.ty).transfer() != .copy;
                     if (!moving and hole_count == 0) continue;
-                    const target = @backingInt(borrow);
+                    const local = localMoveTarget(body, borrow);
+                    const target = @backingInt(if (local) |l| l.start else borrow);
                     const op = body.instructions[target].op;
-                    if (op != .reference_parameter or holes[target]) return error.UnsupportedOwnershipOperation;
-                    const reference = ir.getType(op.reference_parameter.ty).?.reference;
-                    // Shared reads and local loans are not part of the distinct
-                    // mutable-formal guarantee, even for copy-valued reads.
-                    if (!reference.mutable) return error.UnsupportedOwnershipOperation;
+                    if ((op != .reference_parameter and local == null) or holes[target]) return error.UnsupportedOwnershipOperation;
+                    const child = if (local) |l| body.instructions[@backingInt(l.owner)].ty else ir.getType(op.reference_parameter.ty).?.reference.child;
+                    if (local == null and !ir.getType(op.reference_parameter.ty).?.reference.mutable) return error.UnsupportedOwnershipOperation;
                     if (moving) {
-                        if (ownership.get(reference.child).transfer() != .move or ownership.get(reference.child).clone_callables)
+                        if (ownership.get(child).transfer() != .move or ownership.get(child).clone_callables)
                             return error.UnsupportedOwnershipOperation;
                         holes[target] = true;
                         hole_count += 1;
                     }
                 },
                 .borrow_store => |store| {
-                    if (hole_count == 0) continue;
-                    const target = @backingInt(store.borrow);
+                    if (hole_count == 0) {
+                        if (localMoveTarget(body, store.borrow) != null and ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy)
+                            return error.UnsupportedOwnershipOperation;
+                        continue;
+                    }
+                    const local = localMoveTarget(body, store.borrow);
+                    const target = @backingInt(if (local) |l| l.start else store.borrow);
                     const op = body.instructions[target].op;
-                    if (op != .reference_parameter or store.path.len != 0 or !holes[target])
+                    if ((op != .reference_parameter and local == null) or store.path.len != 0 or !holes[target])
                         return error.UnsupportedOwnershipOperation;
                     holes[target] = false;
                     hole_count -= 1;
                 },
-                .local_slot, .local_load, .local_store, .constant, .parameter, .reference_parameter => {},
+                .local_load, .local_store => {
+                    const slot = if (instruction.op == .local_load) instruction.op.local_load else instruction.op.local_store.slot;
+                    for (holes, 0..) |hole, target| {
+                        if (!hole) continue;
+                        if (localMoveTarget(body, @fromBackingInt(@intCast(target)))) |local| {
+                            if (slot == local.owner) return error.UnsupportedOwnershipOperation;
+                        }
+                    }
+                },
+                .reference_load => {},
+                .local_slot, .constant, .parameter, .reference_parameter => {},
                 else => if (hole_count != 0) return error.UnsupportedOwnershipOperation,
             }
         }
@@ -420,12 +461,20 @@ pub const AccessProducer = struct {
                         const place = self.values[@backingInt(borrow)].?;
                         const moving = ownership.get(instruction.ty).transfer() != .copy;
                         try self.event(at, place, if (moving) .consume else .read);
-                    } else if (ownership.get(instruction.ty).transfer() != .copy) return error.UnsupportedOwnershipOperation;
+                    } else if (ownership.get(instruction.ty).transfer() != .copy) {
+                        const local = localMoveTarget(body, borrow) orelse return error.UnsupportedOwnershipOperation;
+                        const place = self.values[@backingInt(local.owner)].?;
+                        try self.invalidateSnapshots(at, place);
+                        try self.event(at, place, .consume);
+                    }
                 },
                 .borrow_store => |store| {
-                    if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter) {
+                    const local = localMoveTarget(body, store.borrow);
+                    if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter or
+                        (local != null and ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy))
+                    {
                         if (store.path.len != 0) return error.UnsupportedOwnershipOperation;
-                        const place = self.values[@backingInt(store.borrow)].?;
+                        const place = if (local) |l| self.values[@backingInt(l.owner)].? else self.values[@backingInt(store.borrow)].?;
                         try self.validateFacts(ir, ownership, self.values[@backingInt(store.value)].?, place, 0);
                         try self.validateCloneWrite(ownership, place, store.value);
                         try self.consume(store.value);
@@ -1620,6 +1669,188 @@ fn expectTemporaryMoveRejection(result: ProducerError!AccessProducer) !void {
     };
     unexpected.deinit();
     return error.ExpectedProducerError;
+}
+
+test "temporary reference move local source replacement returns extracted value and observes owner" {
+    try testOwnerBorrowSource(
+        \\let main: () -> []int = {
+        \\    let mut items: []int = [1]
+        \\    let replacement: []int = [2]
+        \\    let p = &items
+        \\    let extracted = p.*
+        \\    p.* = replacement
+        \\    @println(items)
+        \\    extracted
+        \\}
+    , null);
+    try testOwnerBorrowSource(
+        \\let main: () -> []int = {
+        \\    let mut items: []int = [1]
+        \\    let replacement: []int = [2]
+        \\    let p: &mut []int = &items
+        \\    let extracted = p.*
+        \\    p.* = replacement
+        \\    let restored = p.*
+        \\    p.* = restored
+        \\    @println(items)
+        \\    extracted
+        \\}
+    , null);
+}
+
+test "temporary reference move local source rejects missing restore and owner read in gap" {
+    try testProducerError(std.testing.allocator,
+        \\let main: () -> []int = {
+        \\    let mut items: []int = [1]
+        \\    let p = &items
+        \\    let extracted = p.*
+        \\    extracted
+        \\}
+    , error.UnsupportedOwnershipOperation);
+    // The reference is dead at the owner read, so ordinary borrow checking
+    // accepts it; the producer must still reject the unfilled ownership hole.
+    try testProducerError(std.testing.allocator,
+        \\let main: () -> []int = {
+        \\    let mut items: []int = [1]
+        \\    let p = &items
+        \\    let extracted = p.*
+        \\    let observed = items
+        \\    @println(observed)
+        \\    extracted
+        \\}
+    , error.UnsupportedOwnershipOperation);
+}
+
+fn testTemporaryLocalMove(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ t.array, t.array }, .result = t.array } });
+    const view = try t.ir.internType(.{ .array_view = t.ir.getType(t.array).?.array.child });
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(5), .index = null, .mutable = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(6) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(7) } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(8) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(9) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(7) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(12), .value = @fromBackingInt(2), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(14)}, .newline = false } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(10) } },
+    };
+    const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const callee = try t.ir.addFunction("local_callback", callback, span);
+    try t.ir.publishFunctionBody(callee, &.{.{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } }}, @fromBackingInt(0));
+    const function = try t.ir.addFunction("local_replace", signature, span);
+    try t.ir.publishFunctionBody(function, &code, @fromBackingInt(17));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expect(produced.values[1] != produced.values[9]);
+    try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items });
+    try t.ir.verify();
+    const published = t.ir.getFunction(function).?.move_assertions.?;
+    for (@constCast(published.accesses)) |*access| {
+        if (@backingInt(access.at) != 13 or access.kind != .initialize or access.place != produced.values[1].?) continue;
+        access.kind = .address;
+        defer access.kind = .initialize;
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    }
+    try t.ir.verify();
+
+    for (0..16) |variant| {
+        var invalid = code;
+        switch (variant) {
+            0 => invalid[13].op = .{ .constant = t.unit_value },
+            1 => invalid[11] = .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(8) } },
+            2 => invalid[11] = .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+            3 => invalid[11].op = .{ .local_store = .{ .slot = @fromBackingInt(1), .value = @fromBackingInt(2) } },
+            4 => invalid[11].op = .{ .print = .{ .args = &.{@fromBackingInt(9)}, .newline = false } },
+            5 => {
+                invalid[6].op.borrow_start.mutable = false;
+                invalid[13].op = .{ .constant = t.unit_value };
+            },
+            6 => invalid[11].op = .{ .return_value = @fromBackingInt(9) },
+            7 => invalid[11].op = .{ .reference_rebind = .{ .slot = @fromBackingInt(7), .borrow = @fromBackingInt(6) } },
+            8 => invalid[13].op.borrow_store.path = &.{0},
+            9 => invalid[13].op.borrow_store.value = @fromBackingInt(9),
+            10 => {
+                invalid[3].op = .{ .borrow_reserve = @fromBackingInt(1) };
+                invalid[4].op = .{ .borrow_start = .{ .reservation = @fromBackingInt(3), .index = null, .mutable = false } };
+                invalid[16].op = .{ .reference_slot = @fromBackingInt(4) };
+            },
+            11 => {
+                invalid[3] = .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } };
+                invalid[4] = .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = @fromBackingInt(3), .start = null, .end = null } } };
+                invalid[16].op = .{ .print = .{ .args = &.{@fromBackingInt(4)}, .newline = false } };
+            },
+
+            12 => {
+                invalid[3] = .{ .ty = callback, .span = span, .op = .{ .function_ref = callee } };
+                invalid[11].op = .{ .call = .{ .callee = @fromBackingInt(3), .args = &.{} } };
+            },
+            13 => {
+                invalid[3].op = .{ .borrow_reserve = @fromBackingInt(1) };
+                invalid[4].op = .{ .borrow_start = .{ .reservation = @fromBackingInt(3), .index = null, .mutable = true } };
+                invalid[13].op.borrow_store.borrow = @fromBackingInt(4);
+            },
+            14, 15 => {
+                // Introduce the competing loan after our activation so the
+                // transfer itself, not just activation, must detect it.
+                if (variant == 14) {
+                    invalid[7].op = .{ .borrow_reserve = @fromBackingInt(1) };
+                    invalid[8].op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = null, .mutable = false } };
+                    invalid[16].op = .{ .reference_slot = @fromBackingInt(8) };
+                } else {
+                    invalid[7] = .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } };
+                    invalid[8] = .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = @fromBackingInt(7), .start = null, .end = null } } };
+                    invalid[16].op = .{ .print = .{ .args = &.{@fromBackingInt(8)}, .newline = false } };
+                }
+                invalid[9].op.borrow_read = @fromBackingInt(6);
+                invalid[12].op = .{ .constant = t.unit_value };
+                invalid[13].op.borrow_store.borrow = @fromBackingInt(6);
+            },
+            else => unreachable,
+        }
+        const body: Ir.Body = .{ .instructions = if (variant == 6) invalid[0..12] else &invalid, .result = @fromBackingInt(if (variant == 6) 11 else 17) };
+        if (variant == 8) {
+            // A projected restore is rejected even before structural field checks.
+            try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, body));
+            continue;
+        }
+        try t.ir.verifyBodyStructure(function, body);
+        if (variant < 9 or variant == 12 or variant == 13) {
+            try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, body));
+        } else {
+            var rejected = try AccessProducer.init(allocator, &t.ir, &ownership, body);
+            defer rejected.deinit();
+            const conflict = try checkWithLoans(allocator, &t.ir, &ownership, body, rejected.places.items, rejected.accesses.items, rejected.view_loans.items, rejected.reference_loans.items);
+            try std.testing.expectEqual(if (variant == 9) ConflictKind.use_after_move else ConflictKind.borrowed, conflict.?.kind);
+            if (variant == 9) {
+                const bad = try t.ir.addFunction("local_reused", signature, span);
+                try t.ir.publishFunctionBody(bad, body.instructions, body.result);
+                try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(bad, .{ .places = rejected.places.items, .accesses = rejected.accesses.items, .reference_loans = rejected.reference_loans.items }));
+                try std.testing.expect(t.ir.getFunction(bad).?.move_assertions == null);
+                try std.testing.expectEqual(published.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);
+                try t.ir.verify();
+            }
+        }
+    }
+}
+
+test "temporary reference move local whole target restoration loans publication and OOM" {
+    try testTemporaryLocalMove(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTemporaryLocalMove, .{});
 }
 
 fn testTemporaryReferenceMove(allocator: std.mem.Allocator) !void {

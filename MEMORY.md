@@ -432,8 +432,9 @@ caller borrow proof, which rejects overlapping mutable reference arguments.
 This is deliberately not general temporary move-out: bodies containing CFG regions,
 captured/global storage or reference forwarding reject. While any hole is open,
 only inert local transport, permitted distinct mutable-formal reads and exact-target
-restoration are accepted. Shared references cannot move out. Local non-copyable
-dereferences and callable-dependent pointees remain unsupported. No unsafe API,
+restoration are accepted. Shared references cannot move out. At this checkpoint,
+local non-copyable dereferences and callable-dependent pointees remained unsupported.
+No unsafe API,
 new primitive, `@move` builtin or source-semantics switch was introduced.
 
 Three new temporary-reference-move tests cover source-shaped replace/swap,
@@ -443,6 +444,27 @@ assertion publication/reverification and exhaustive allocation failures. The ful
 MoveCheck-filtered unit suite passes in Debug/ReleaseSafe, as do the focused caller
 reference-loan and forwarding-permission regressions. Executable build, formatting
 and diff checks pass.
+
+Local temporary move-out integration: stable mutable references to whole local
+slots now support the same straight-line move/restore pattern. Moving consumes the
+actual owner place and invalidates retained snapshots; the extracted value gets
+independent ownership. Only the matching reference loan is exempted for its own
+move and exact-target restoration. Other live references/views still conflict.
+Owner reads/writes while its target is uninitialized reject, and restoration does
+not revive a separately transferred extracted value.
+
+Rebinding, projected/indexed targets, captured/global storage, reference forwarding,
+CFG bodies and callable-dependent pointees remain conservatively unsupported.
+Replacement values must be evaluated before opening the hole unless their evaluation
+uses only the permitted inert transport. This does not add general derived-value
+borrow lifetimes or enable source-level ownership enforcement.
+
+Two new tests cover lowered source and IR, repeated local move/restore, restored
+owner observation, missing/wrong restoration, rereads, calls/early exits, shared
+moves, competing references/views, extracted-value reuse, assertion publication and
+reverification, plus exhaustive allocation failures. All 54 MoveCheck-filtered tests
+pass in Debug/ReleaseSafe. All 46 borrow tests and 136 IR tests pass in ReleaseSafe;
+executable build, formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

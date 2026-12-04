@@ -2129,6 +2129,18 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
             // through an unrelated access. Other live loans still conflict.
             if (access.kind == .mutate and body.instructions[at].op == .borrow_start and
                 @backingInt(body.instructions[at].op.borrow_start.reservation) == origin) continue;
+            // Only the matching whole-target transfer is authorized through
+            // this loan. Never exempt another loan or an extracted value's use.
+            const through: ?Ir.ValueId = switch (body.instructions[at].op) {
+                .borrow_read => |borrow| if (access.kind == .consume) borrow else null,
+                .borrow_store => |store| if (access.kind == .initialize and store.path.len == 0) store.borrow else null,
+                else => null,
+            };
+            if (through) |borrow| {
+                if (MoveCheck.localMoveTarget(body, borrow)) |target| {
+                    if (@backingInt(target.reservation) == origin and access.place == loan.owner) continue;
+                }
+            }
             switch (access.kind) {
                 .initialize, .mutate => {},
                 .consume => if ((places[access.place].resolved orelse ownership.get(places[access.place].ty).transfer()) != .move) continue,
