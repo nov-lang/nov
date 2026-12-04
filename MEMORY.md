@@ -530,6 +530,26 @@ failures. MoveCheck and snapshot-provenance filtered suites pass in Debug/Releas
 all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build, formatting
 and diff checks pass.
 
+Borrowed clones in control flow: adjacent, single-use clones through stable whole
+local/incoming references and canonical struct fields now work inside branches and
+loops. Existing CFG availability and reference liveness detect path-dependent moves,
+backedge reuse, partial-parent moves and overlapping mutation. Borrowed descriptors
+must also be execution-adjacent to their clone: the read has one fallthrough edge
+to the clone, and no other predecessor may enter it. Clones remain independent
+owners, and conditional writes cannot upgrade forbidden/unknown callable policies.
+
+Actual temporary move-out remains straight-line-only. Indexed borrowed clones still
+reject CFG bodies because a lexical snapshot interval is not a path-stability proof.
+Reference rebinding and general derived borrowed-value lifetimes remain unsupported;
+no source ownership switch or retirement of existing checks occurs.
+
+Six new tests cover lowered source and verified IR, branches/loops/zero-trip paths,
+local/shared/mutable/incoming references, nested sibling independence, moved owners
+and clones, borrow conflicts, callable policy conservatism, retained restrictions,
+assertion publication/reverification and exhaustive allocation failures. All 69
+MoveCheck-filtered tests pass in Debug/ReleaseSafe, and all 47 borrow tests and 136
+IR tests pass in ReleaseSafe. Executable build, formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
