@@ -476,8 +476,8 @@ and clone. This is not general derived borrowed-value lifetime tracking.
 
 Nested callable clone policies remain enforced: owned captures reject transitively,
 and unresolved callable-containing pointees remain conservative. CFG bodies,
-local reference rebinding, projected/indexed and snapshot-backed references remain
-unsupported for this path. Existing temporary move-out and loan checks are retained;
+local reference rebinding, indexed and snapshot-backed references remain
+unsupported for this path; the following step adds canonical struct field paths. Existing temporary move-out and loan checks are retained;
 no source ownership switch is enabled.
 
 Two new tests cover lowered source and IR, shared/mutable local/incoming references,
@@ -486,6 +486,26 @@ intervening move/write/call gaps, publication/reverification and exhaustive
 allocation failures including atomic republication. MoveCheck, BorrowCheck and IR
 filtered unit suites pass in Debug/ReleaseSafe. Executable build, formatting and
 diff checks pass.
+
+Borrowed struct-field clones: stable local references may now select canonical
+struct field paths, including nested owned arrays/aggregates. Adjacent single-use
+clones read the selected field place and preserve its callable clone policy, rather
+than reading or transferring the entire parent. Moving the selected field, its
+ancestor or whole owner before the clone still rejects; disjoint sibling moves are
+accepted while the field reference remains live.
+
+Reference loan metadata continues to name the reservation root. Owner-transfer
+checking narrows the conflict footprint only when every activation resolves to
+known disjoint canonical fields. Missing projections, unknown/indexed/snapshot or
+whole-target activations retain conservative root overlap. Temporary move-out
+remains whole-target-only; no new source semantics or lifetime rules are enabled.
+
+Two new clone tests cover lowered source and IR, nested fields, sibling transfers,
+selected/ancestor moves, clone independence, callable policies, assertion
+publication/reverification and exhaustive allocation failures. A borrow-checker
+regression covers conservative footprint fallbacks. MoveCheck and BorrowCheck
+filtered suites pass in Debug/ReleaseSafe; all 47 borrow tests and 136 IR tests pass
+in ReleaseSafe. Executable build, formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

@@ -2085,6 +2085,35 @@ const ReferenceFlow = struct {
     }
 };
 
+fn referenceOwnerOverlaps(body: Ir.Body, places: []const MoveCheck.Place, loan: MoveCheck.ReferenceLoan, accessed: usize) bool {
+    if (!MoveCheck.placesOverlap(places, loan.owner, accessed)) return false;
+    var selected = false;
+    for (body.instructions) |instruction| {
+        if (instruction.op != .borrow_start) continue;
+        const borrow = instruction.op.borrow_start;
+        if (borrow.reservation != loan.origin) continue;
+        // The published owner remains the reservation root. Narrow only the
+        // overlap footprint, and only when every activation proves disjoint.
+        if (borrow.index != null or borrow.array_snapshot != null) return true;
+        var target = loan.owner;
+        for (borrow.path) |field| {
+            var child: ?usize = null;
+            for (places, 0..) |place, i| {
+                if (place.projection) |projection| {
+                    if (projection.parent == target and projection.field == field) {
+                        child = i;
+                        break;
+                    }
+                }
+            }
+            target = child orelse return true;
+        }
+        if (MoveCheck.placesOverlap(places, target, accessed)) return true;
+        selected = true;
+    }
+    return !selected;
+}
+
 /// Adds reference owner-transfer freezing after availability and metadata
 /// validation; reference permissions, aliasing and effects remain separate checks.
 pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, places: []const MoveCheck.Place, accesses: []const MoveCheck.Access, loans: []const MoveCheck.ReferenceLoan) Ir.VerifyError!?MoveCheck.Conflict {
@@ -2146,13 +2175,46 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
                 .consume => if ((places[access.place].resolved orelse ownership.get(places[access.place].ty).transfer()) != .move) continue,
                 .read, .address, .invalidate => continue,
             }
-            if (!MoveCheck.placesOverlap(places, loan.owner, access.place)) continue;
+            if (!referenceOwnerOverlaps(body, places, loan, access.place)) continue;
             // Selected-edge events conservatively use instruction-entry liveness.
             if (!flow.liveAt(body, origin, at)) continue;
             return .{ .place = access.place, .kind = .borrowed, .access = body.instructions[at].span, .origin = body.instructions[origin].span };
         }
     }
     return null;
+}
+
+test "reference owner field footprints keep ancestors and unknown activations conflicting" {
+    const ty: Ir.TypeId = @fromBackingInt(0);
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const places = [_]MoveCheck.Place{
+        .{ .ty = ty, .span = span },
+        .{ .ty = ty, .span = span, .projection = .{ .parent = 0, .field = 0 } },
+        .{ .ty = ty, .span = span, .projection = .{ .parent = 1, .field = 0 } },
+        .{ .ty = ty, .span = span, .projection = .{ .parent = 1, .field = 1 } },
+        .{ .ty = ty, .span = span, .projection = .{ .parent = 0, .field = 1 } },
+    };
+    const loan: MoveCheck.ReferenceLoan = .{ .origin = @fromBackingInt(0), .owner = 0 };
+    var code = [_]Ir.Instruction{
+        .{ .ty = ty, .span = span, .op = .{ .borrow_start = .{ .reservation = loan.origin, .index = null, .mutable = false, .path = &.{ 0, 0 } } } },
+        .{ .ty = ty, .span = span, .op = .{ .borrow_start = .{ .reservation = loan.origin, .index = null, .mutable = false, .path = &.{ 0, 0 } } } },
+    };
+    const body: Ir.Body = .{ .instructions = &code, .result = @fromBackingInt(0) };
+    for (0..3) |accessed| try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, accessed));
+    for (3..5) |accessed| try std.testing.expect(!referenceOwnerOverlaps(body, &places, loan, accessed));
+    code[1].op.borrow_start.path = &.{ 0, 1 };
+    try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, 3));
+    code[1].op.borrow_start.path = &.{};
+    try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, 4));
+    code[1].op.borrow_start.path = &.{99};
+    try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, 4));
+    code[1].op.borrow_start.path = &.{ 0, 0 };
+    code[1].op.borrow_start.index = @fromBackingInt(0);
+    try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, 4));
+    code[1].op.borrow_start.index = null;
+    code[1].op.borrow_start.array_snapshot = @fromBackingInt(0);
+    try std.testing.expect(referenceOwnerOverlaps(body, &places, loan, 4));
+    try std.testing.expect(referenceOwnerOverlaps(.{ .instructions = &.{}, .result = @fromBackingInt(0) }, &places, loan, 4));
 }
 
 fn testOwnerTransfers(allocator: std.mem.Allocator) !void {
