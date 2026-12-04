@@ -538,8 +538,8 @@ must also be execution-adjacent to their clone: the read has one fallthrough edg
 to the clone, and no other predecessor may enter it. Clones remain independent
 owners, and conditional writes cannot upgrade forbidden/unknown callable policies.
 
-Actual temporary move-out remains straight-line-only. Indexed borrowed clones still
-reject CFG bodies because a lexical snapshot interval is not a path-stability proof.
+Actual temporary move-out remains straight-line-only. At this checkpoint indexed
+borrowed clones still rejected CFG bodies; the following step narrows that restriction.
 Reference rebinding and general derived borrowed-value lifetimes remain unsupported;
 no source ownership switch or retirement of existing checks occurs.
 
@@ -549,6 +549,28 @@ and clones, borrow conflicts, callable policy conservatism, retained restriction
 assertion publication/reverification and exhaustive allocation failures. All 69
 MoveCheck-filtered tests pass in Debug/ReleaseSafe, and all 47 borrow tests and 136
 IR tests pass in ReleaseSafe. Executable build, formatting and diff checks pass.
+
+Indexed borrowed clones in control flow: snapshot/reservation capture and the
+borrowed read may now appear inside branches and loops when their interval forms
+a single-entry, straight-line basic block. Every entry refreshes capture; no edge
+may skip it or enter later in the interval. The existing effect whitelist still
+rejects mutation, replacement, calls and formatting between capture and clone.
+Read-to-clone adjacency is checked separately. CFG construction is shared by the
+producer and interval validation.
+
+This supports fresh element references within loop iterations, zero-trip loops,
+branch-local clones and mutation after the reference's last use. Cross-region and
+backedge reuse of earlier descriptors remains unsupported, even if a particular
+program might be safe. Array-wide loan coverage, callable restrictions and
+whole-target-only straight-line temporary move-out remain unchanged. No source
+ownership switch is enabled.
+
+Two new tests cover lowered source and verified IR, fresh branch/loop captures,
+owner/clone availability, zero-trip and per-iteration initialization, mutation after
+last use, stale-region rejection, publication/reverification and exhaustive
+allocation failures. All 71 MoveCheck-filtered tests pass in Debug/ReleaseSafe;
+all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build,
+formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

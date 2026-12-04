@@ -363,19 +363,23 @@ pub const AccessProducer = struct {
 
     // A snapshot descriptor can outlive replacement of its reserved slot. Until
     // program-point alias facts exist, only inert transport/reads may separate
-    // capture/reservation from an indexed clone. CFG is excluded separately.
+    // capture/reservation from an indexed clone in one single-entry basic block.
     // borrowRoot structurally proves that a snapshot is the exact reserved
     // slot's local_load, immediately preceding reservation (not an alias).
-    fn validateIndexedClone(body: Ir.Body, local: LocalTarget, read_index: usize) ProducerError!void {
+    fn validateIndexedClone(body: Ir.Body, edges: []const [2]usize, local: LocalTarget, read_index: usize) ProducerError!void {
         const borrow = body.instructions[@backingInt(local.start)].op.borrow_start;
         if (borrow.index == null) return;
-        // A lexical interval is not a stability proof across skipped regions or
-        // loop backedges. Keep indexed snapshots out of CFG bodies altogether.
-        for (body.instructions) |instruction| switch (instruction.op) {
-            .branch, .loop, .short_circuit, .loop_break, .loop_continue => return error.UnsupportedOwnershipOperation,
-            else => {},
-        };
         const begin = @backingInt(borrow.array_snapshot orelse local.reservation);
+        // Every entry must refresh the snapshot/reservation. No path may skip
+        // capture, cross a region edge, or reuse the descriptor on a backedge.
+        for (begin..read_index) |i| {
+            if (edges[i][0] != i + 1 or edges[i][1] != body.instructions.len) return error.UnsupportedOwnershipOperation;
+        }
+        for (edges, 0..) |successors, predecessor| {
+            for (successors) |next| {
+                if (next > begin and next <= read_index and predecessor != next - 1) return error.UnsupportedOwnershipOperation;
+            }
+        }
         for (body.instructions[begin..read_index]) |instruction| switch (instruction.op) {
             .constant,
             .local_load,
@@ -416,7 +420,7 @@ pub const AccessProducer = struct {
     // This is deliberately not a CFG or alias proof. A hole may only cross
     // inert value/storage transport, and even surrounding CFG is excluded: IR
     // region instructions are not laid out in runtime execution order.
-    fn validateTemporaryMoves(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body) ProducerError!void {
+    fn validateTemporaryMoves(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, edges: []const [2]usize) ProducerError!void {
         var borrowed_owned_values = false;
         var temporary_moves = false;
         for (body.instructions, 0..) |instruction, i| {
@@ -462,7 +466,7 @@ pub const AccessProducer = struct {
                         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
                         if (body.instructions[@backingInt(borrow)].op != .reference_parameter) {
                             const local = localTarget(body, borrow, false) orelse return error.UnsupportedOwnershipOperation;
-                            try validateIndexedClone(body, local, i);
+                            try validateIndexedClone(body, edges, local, i);
                             // The parent proves clone safety, not a selected
                             // callable's transfer policy or record layout.
                             if (body.instructions[@backingInt(local.start)].op.borrow_start.index != null and
@@ -517,8 +521,10 @@ pub const AccessProducer = struct {
     }
 
     fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool) ProducerError!AccessProducer {
+        const edges = try ControlFlow.build(allocator, body);
+        defer allocator.free(edges);
         try validateBorrowClones(body, ownership);
-        try validateTemporaryMoves(allocator, ir, ownership, body);
+        try validateTemporaryMoves(allocator, ir, ownership, body, edges);
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
@@ -530,8 +536,6 @@ pub const AccessProducer = struct {
         @memset(self.projected.items, false);
         try self.snapshots.resize(allocator, body.instructions.len);
         @memset(self.snapshots.items, null);
-        const edges = try ControlFlow.build(allocator, body);
-        defer allocator.free(edges);
         // Lexical adjacency must also be execution adjacency: the descriptor
         // cannot survive an edge or be used by a clone that skips its read.
         for (body.instructions, 0..) |instruction, i| {
@@ -1997,10 +2001,89 @@ test "borrow clone CFG publication reverification and OOM" {
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCFGCloneAllocation, .{});
 }
 
-test "borrow clone CFG rejects indexed snapshots and all temporary holes" {
+test "borrow clone indexed CFG refreshes snapshots inside branches and loops" {
+    for ([_][]const u8{
+        "let main: (flag: bool) = {let items = [[1]]\nif flag {let p = &items[0]\nlet copy = @clone(p.*)\n@println(copy)} else {let p = &items[0]\nlet copy = @clone(p.*)\n@println(copy)}\nlet moved = items\n@println(moved)}",
+        "let main: (flag: bool) = {let items = [[1]]\nloop flag {let p = &items[0]\nlet copy = @clone(p.*)\n@println(copy)}\nlet moved = items\n@println(moved)}",
+        "let main: () = {let items = [[1]]\nloop false {let p = &items[0]\nlet copy = @clone(p.*)\n@println(copy)}\nlet moved = items\n@println(moved)}",
+        "let main: (flag: bool) = {loop flag {let items = [[1]]\nlet p = &items[0]\nlet copy = @clone(p.*)\nlet moved = items\n@println(copy, moved)}}",
+        "let main: (flag: bool) = {let mut items: []mut []int = [[1]]\nloop flag {let p = &items[0]\nlet copy = @clone(p.*)\nitems[0] = [2]\n@println(copy)}\n@println(items)}",
+    }) |source| try testOwnerBorrowSource(source, null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let items = [[1]]\nloop flag {let p = &items[0]\nlet copy = @clone(p.*)\nlet moved = items\n@println(copy, moved)}}", .use_after_move);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let items = [[1]]\nloop flag {let p = &items[0]\nlet copy = @clone(p.*)\nlet moved = copy\n@println(copy, moved)}}", .use_after_move);
+}
+
+fn testIndexedCFGCloneAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const outer = try t.ir.internType(.{ .array = .{ .child = t.array, .mutable = false } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = t.unit } });
+    for ([_]bool{ false, true }) |loop| {
+        const code = [_]Ir.Instruction{
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = outer, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(0)} } },
+            .{ .ty = outer, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } },
+            .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+            .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(6), .index = @fromBackingInt(3), .array_snapshot = @fromBackingInt(5), .mutable = false } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(7) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(8) } },
+            .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(9) } },
+            .{ .ty = t.array, .span = span, .op = .{ .array_clone = @fromBackingInt(10) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(11)}, .newline = true } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = t.unit, .span = span, .op = if (loop)
+                .{ .loop = .{ .condition_start = 4, .body_start = 5, .condition = @fromBackingInt(4), .body = @fromBackingInt(12), .else_start = 13, .else_value = @fromBackingInt(13) } }
+            else
+                .{ .branch = .{ .condition = @fromBackingInt(4), .then_start = 5, .else_start = 13, .then_value = @fromBackingInt(12), .else_value = @fromBackingInt(13) } } },
+            .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(15)}, .newline = true } } },
+        };
+        const function = try t.ir.addFunction(if (loop) "indexed_loop_clone" else "indexed_branch_clone", signature, span);
+        try t.ir.publishFunctionBody(function, &code, @fromBackingInt(16));
+        var ownership = try Ownership.init(allocator, &t.ir);
+        defer ownership.deinit();
+        var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+        defer produced.deinit();
+        try std.testing.expectEqual(produced.values[2], produced.values[10]);
+        try std.testing.expect(produced.values[10] != produced.values[11]);
+        const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+        try t.ir.setMoveAssertions(function, assertions);
+        try t.ir.verify();
+        const retained = t.ir.getFunction(function).?.move_assertions.?;
+        for (produced.accesses.items) |*access| {
+            if (@backingInt(access.at) != 10) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+            try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);
+        }
+        for (@constCast(retained.accesses)) |*access| {
+            if (@backingInt(access.at) != 10) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+        }
+        try t.ir.verify();
+    }
+}
+
+test "borrow clone indexed CFG publication reverification and OOM" {
+    try testIndexedCFGCloneAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIndexedCFGCloneAllocation, .{});
+}
+
+test "borrow clone CFG rejects cross region indexed snapshots and all temporary holes" {
     for ([_][]const u8{
         "let main: (flag: bool) = {let items = [[1]]\nlet p = &items[0]\nif flag {let copy = @clone(p.*)\n}}",
-        "let main: (flag: bool) = {let items = [[1]]\nloop flag {let p = &items[0]\nlet copy = @clone(p.*)\n}}",
+        "let main: (flag: bool) = {let items = [[1]]\nlet p = &items[0]\nloop flag {let copy = @clone(p.*)\n}}",
+        "let main: (flag: bool) = {let items = [[1]]\nlet p = &items[0]\nif flag {}\nlet copy = @clone(p.*)\n}",
+        "let main: (flag: bool) = {let items = [[1]]\nloop flag {let p = &items[0]\nif flag {}\nlet copy = @clone(p.*)\n}}",
         "let main: (flag: bool) = {let mut items: []int = [1]\nlet p: &mut []int = &items\nif flag {}\nlet extracted = p.*\np.* = extracted\n}",
         "let main: (flag: bool, p: &mut []int) = {loop flag {let extracted = p.*\np.* = extracted\n}}",
         "let main: (flag: bool, p: &mut []int) = {let extracted = p.*\np.* = extracted\nif flag {}\n}",
