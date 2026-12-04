@@ -61,6 +61,7 @@ pub const Function = struct {
 pub const MoveAssertions = struct {
     places: []const MoveCheck.Place,
     accesses: []const MoveCheck.Access,
+    view_loans: []const MoveCheck.ViewLoan = &.{},
 };
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
@@ -729,31 +730,35 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, function: Function, assertions:
                 parent.record.fields[projection.field].ty != place.ty) return error.InvalidOwnershipAccess;
         }
     }
-    return MoveCheck.check(self.allocator, ownership, body, assertions.places, assertions.accesses);
+    return MoveCheck.checkWithViewLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans);
 }
 
 fn requireMoveAvailability(conflict: ?MoveCheck.Conflict) VerifyError!void {
     if (conflict) |issue| return switch (issue.kind) {
         .uninitialized => error.UninitializedValue,
         .use_after_move => error.UseAfterMove,
+        .borrowed => error.BorrowConflict,
     };
 }
 
-/// Copies both tables atomically. Invalid assertions or allocation failure leave
+/// Copies all tables atomically. Invalid assertions or allocation failure leave
 /// any earlier assertions intact; all referenced instruction IDs are body-local.
 pub fn setMoveAssertions(self: *Ir, id: FunctionId, assertions: MoveAssertions) BuildError!void {
     try requireMoveAvailability(try self.checkMoveAssertions(id, assertions));
     const places = try self.allocator.dupe(MoveCheck.Place, assertions.places);
     errdefer self.allocator.free(places);
     const accesses = try self.allocator.dupe(MoveCheck.Access, assertions.accesses);
+    errdefer self.allocator.free(accesses);
+    const view_loans = try self.allocator.dupe(MoveCheck.ViewLoan, assertions.view_loans);
     const function = &self.functions.items[@backingInt(id)];
     if (function.move_assertions) |previous| self.freeMoveAssertions(previous);
-    function.move_assertions = .{ .places = places, .accesses = accesses };
+    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans };
 }
 
 fn freeMoveAssertions(self: *Ir, assertions: MoveAssertions) void {
     self.allocator.free(assertions.places);
     self.allocator.free(assertions.accesses);
+    self.allocator.free(assertions.view_loans);
 }
 
 fn freeOperands(self: *Ir, op: Operation) void {

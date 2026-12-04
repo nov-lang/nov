@@ -5,6 +5,7 @@ const std = @import("std");
 const Ir = @import("Ir.zig");
 const Ownership = @import("Ownership.zig");
 const ControlFlow = @import("ControlFlow.zig");
+const ViewFlow = @import("ViewFlow.zig");
 const TestAllocations = @import("TestAllocations.zig");
 const Module = @import("Module.zig");
 const Lowering = @import("Lowering.zig");
@@ -32,7 +33,8 @@ pub const AccessKind = enum {
     /// Navigate a live aggregate without reading its possibly moved fields.
     address,
 };
-pub const ConflictKind = enum { uninitialized, use_after_move };
+pub const ConflictKind = enum { uninitialized, use_after_move, borrowed };
+pub const ViewLoan = struct { origin: Ir.ValueId, owner: usize };
 pub const Access = struct {
     at: Ir.ValueId,
     place: usize,
@@ -66,6 +68,7 @@ pub const AccessProducer = struct {
     capture_places: std.ArrayList(?usize) = .empty,
     callables: std.AutoHashMapUnmanaged(usize, KnownCallable) = .empty,
     clone_policies: std.AutoHashMapUnmanaged(usize, ClonePolicy) = .empty,
+    view_loans: std.ArrayList(ViewLoan) = .empty,
 
     const ClonePolicy = enum {
         allowed,
@@ -180,6 +183,7 @@ pub const AccessProducer = struct {
         self.capture_places.deinit(self.allocator);
         self.callables.deinit(self.allocator);
         self.clone_policies.deinit(self.allocator);
+        self.view_loans.deinit(self.allocator);
         self.allocator.free(self.values);
         self.* = undefined;
     }
@@ -307,6 +311,7 @@ pub const AccessProducer = struct {
             var facts_source: ?usize = null;
             switch (instruction.op) {
                 .capture_value, .capture_cell => |capture| {
+                    if (ir.getType(instruction.ty).? == .array_view) return error.UnsupportedOwnershipOperation;
                     if (capture >= self.capture_places.items.len) return error.UnsupportedOwnershipOperation;
                     if (self.capture_places.items[capture]) |place| {
                         self.values[i] = place;
@@ -371,6 +376,14 @@ pub const AccessProducer = struct {
                         known_transfer = transfer;
                         known_clone = self.clonePolicyForPlace(ownership, place);
                         facts_source = place;
+                    }
+                },
+                .array_view_slice => |slice| {
+                    try self.read(at, slice.base);
+                    if (slice.start) |value| try self.read(at, value);
+                    if (slice.end) |value| try self.read(at, value);
+                    if (ir.getType(body.instructions[@backingInt(slice.base)].ty).? == .array) {
+                        try self.view_loans.append(allocator, .{ .origin = at, .owner = self.values[@backingInt(slice.base)].? });
                     }
                 },
                 .union_payload, .union_tag => |field| {
@@ -533,7 +546,10 @@ pub const AccessProducer = struct {
                             try self.yieldEdges(body, edges, value, loop.else_start.?, i, i);
                     }
                 },
-                .return_value => |value| if (value) |operand| try self.consume(operand),
+                .return_value => |value| if (value) |operand| {
+                    if (ir.getType(body.instructions[@backingInt(operand)].ty).? == .array_view) return error.UnsupportedOwnershipOperation;
+                    try self.consume(operand);
+                },
                 .loop_break => |value| if (value) |operand| {
                     try self.requireWholeValue(operand);
                     try self.readSnapshot(at, operand);
@@ -545,7 +561,8 @@ pub const AccessProducer = struct {
                     try self.read(at, assertion.condition);
                     if (assertion.message) |message| try self.read(at, message);
                 },
-                .constant, .parameter, .loop_continue, .short_circuit => {},
+                .parameter => if (ir.getType(instruction.ty).? == .array_view) return error.UnsupportedOwnershipOperation,
+                .constant, .loop_continue, .short_circuit => {},
                 else => return error.UnsupportedOwnershipOperation,
             }
             const inferred = ownership.get(instruction.ty).transfer();
@@ -569,6 +586,8 @@ pub const AccessProducer = struct {
             self.snapshots.items[i] = null;
             try self.event(at, place, .initialize);
         }
+        // Borrowed return contracts are not part of this local proof yet.
+        if (ir.getType(body.instructions[@backingInt(body.result)].ty).? == .array_view) return error.UnsupportedOwnershipOperation;
         // The implicit body result transfers ownership just like an owned argument.
         try self.consume(body.result);
         // Stable ordering retains initialize-before-consume for fresh temporaries.
@@ -604,7 +623,7 @@ pub const CaptureSummary = struct {
         const body = function.body orelse return error.MissingFunctionBody;
         var producer = try AccessProducer.initInner(allocator, ir, ownership, body, id, true);
         defer producer.deinit();
-        if (try check(allocator, ownership, body, producer.places.items, producer.accesses.items) != null) return error.InvalidClosureOwnership;
+        if (try checkWithViewLoans(allocator, ir, ownership, body, producer.places.items, producer.accesses.items, producer.view_loans.items) != null) return error.InvalidClosureOwnership;
         var self: CaptureSummary = .{ .allocator = allocator, .modes = try allocator.alloc(CaptureMode, function.captures.len) };
         errdefer self.deinit();
         for (function.captures, self.modes) |capture, *mode| {
@@ -1296,6 +1315,156 @@ test "callable field ownership producer verified nested facts and allocation fai
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCallableFieldsAllocation, .{});
 }
 
+fn testViewOwnerSource(source: []const u8, expected: ?ConflictKind) !void {
+    var module = try Module.init(std.testing.allocator, "view-owner.nov", source);
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    if (!sema.lowering_complete) std.debug.print("view owner source: {s}\ndiagnostics: {any}\n", .{ source, module.diagnostics.items });
+    try std.testing.expect(sema.lowering_complete);
+    try sema.ir.verifyStructure();
+    var ownership = try Ownership.init(std.testing.allocator, &sema.ir);
+    defer ownership.deinit();
+    for (sema.ir.functions.items, 0..) |function, i| {
+        if (!std.mem.eql(u8, function.name, "main")) continue;
+        const body = function.body.?;
+        var produced = try AccessProducer.initFunction(std.testing.allocator, &sema.ir, &ownership, @fromBackingInt(@intCast(i)));
+        defer produced.deinit();
+        const conflict = try checkWithViewLoans(std.testing.allocator, &sema.ir, &ownership, body, produced.places.items, produced.accesses.items, produced.view_loans.items);
+        try std.testing.expectEqual(expected, if (conflict) |found| found.kind else null);
+        if (conflict) |found| {
+            try std.testing.expectEqual(found.access.source, found.origin.source);
+            try std.testing.expect(found.access.end <= source.len and found.origin.end <= source.len);
+        } else {
+            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items });
+            try sema.ir.verify();
+        }
+        return;
+    }
+    return error.MissingMain;
+}
+
+test "view ownership producer protects live views and releases owners at last use" {
+    const prefix = "let main: () = {let mut items = [1, 2]\nlet view = items[..]\n";
+    const cases = [_]struct { body: []const u8, expected: ?ConflictKind }{
+        .{ .body = "let moved = items\n@println(view)", .expected = .borrowed },
+        .{ .body = "items = [3]\n@println(view)", .expected = .borrowed },
+        .{ .body = "@println(view)\nlet moved = items\n@println(moved)", .expected = null },
+        .{ .body = "@println(view)\nitems = [3]\n@println(items)", .expected = null },
+        .{ .body = "let alias = view\nlet moved = items\n@println(alias)", .expected = .borrowed },
+        .{ .body = "let sub = view[1..]\nlet moved = items\n@println(sub)", .expected = .borrowed },
+        .{ .body = "let copy = @clone(view)\n@println(view)\nlet moved = items\n@println(copy, moved)", .expected = null },
+        .{ .body = "@println(items, view)", .expected = null },
+    };
+    for (cases) |case| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, case.body, "\n}" });
+        defer std.testing.allocator.free(source);
+        try testViewOwnerSource(source, case.expected);
+    }
+    try testViewOwnerSource("let main: () = {let items = [1]\nlet view = items[..]\nlet take = () -> []int {items}\n@println(view, take())}", .borrowed);
+}
+
+test "view ownership producer tracks rebinding snapshots field overlap and CFG lifetimes" {
+    try testViewOwnerSource("let main: () = {let a = [1]\nlet b = [2]\nlet mut view = a[..]\nview = b[..]\nlet moved = a\n@println(view, moved)}", null);
+    try testViewOwnerSource("let main: () = {let a = [1]\nlet b = [2]\nlet mut view = a[..]\nlet saved = view\nview = b[..]\nlet moved = a\n@println(saved, view)}", .borrowed);
+    try testViewOwnerSource("let R = struct {a: []int, b: []int,}\nlet main: () = {let r = R.[a = [1], b = [2]]\nlet view = r.a[..]\nlet moved = r.b\n@println(view, moved)}", null);
+    try testViewOwnerSource("let R = struct {a: []int, b: []int,}\nlet main: () = {let r = R.[a = [1], b = [2]]\nlet view = r.a[..]\nlet moved = r\n@println(view)}", .borrowed);
+    try testViewOwnerSource("let R = struct {a: []int, b: []int,}\nlet main: () = {let mut r = R.[a = [1], b = [2]]\nlet view = r.a[..]\nr.a = [3]\n@println(view)}", .borrowed);
+    try testViewOwnerSource("let main: (flag: bool) = {let items = [1]\nlet view = items[..]\nif flag {@println(view)} else {let moved = items\n@println(moved)}}", null);
+    try testViewOwnerSource("let main: (flag: bool) = {let items = [1]\nlet view = items[..]\nloop flag {@println(view)}\nlet moved = items\n@println(moved)}", null);
+    try testViewOwnerSource("let main: (flag: bool) = {let items = [1]\nlet view = items[..]\nloop flag {let moved = items\n@println(view)\nbreak}}", .borrowed);
+    try testViewOwnerSource("let main: (flag: bool) = {loop flag {let items = [1]\nlet view = items[..]\n@println(view)\nlet moved = items\n@println(moved)}}", null);
+}
+
+fn expectOwnerAssertionError(expected: anyerror, result: anyerror!void) !void {
+    if (result) |_| return error.ExpectedAssertionError else |err| {
+        if (err == error.OutOfMemory) return err;
+        try std.testing.expectEqual(expected, err);
+    }
+}
+
+fn testViewOwnerAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    try t.ir.source_lengths.appendSlice(allocator, &.{ 100, 200 });
+    const view = try t.ir.internType(.{ .array_view = t.boolean });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const good = try t.ir.addFunction("expired", signature, span);
+    const bad = try t.ir.addFunction("live", signature, span);
+    var code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = @fromBackingInt(2), .start = null, .end = null } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(3)}, .newline = true } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+    };
+    for (&code, 0..) |*instruction, i| instruction.span = .{ .start = @intCast(i * 2), .end = @intCast(i * 2 + 1) };
+    code[3].span.source = @fromBackingInt(1);
+    try t.ir.setFunctionBody(good, &code, @fromBackingInt(7));
+    code[4].ty = t.array;
+    code[4].op = .{ .local_load = @fromBackingInt(1) };
+    code[5].op = .{ .local_slot = @fromBackingInt(4) };
+    code[6].ty = t.unit;
+    code[6].op = .{ .print = .{ .args = &.{@fromBackingInt(3)}, .newline = true } };
+    try t.ir.setFunctionBody(bad, &code, @fromBackingInt(7));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, good);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items };
+    try t.ir.setMoveAssertions(good, assertions);
+    const retained = t.ir.getFunction(good).?.move_assertions.?;
+    try std.testing.expect(retained.view_loans.ptr != produced.view_loans.items.ptr);
+    var conflict_producer = try AccessProducer.initFunction(allocator, &t.ir, &ownership, bad);
+    defer conflict_producer.deinit();
+    const rejected: Ir.MoveAssertions = .{ .places = conflict_producer.places.items, .accesses = conflict_producer.accesses.items, .view_loans = conflict_producer.view_loans.items };
+    const conflict = (try t.ir.checkMoveAssertions(bad, rejected)).?;
+    try std.testing.expectEqual(ConflictKind.borrowed, conflict.kind);
+    try std.testing.expectEqual(code[4].span, conflict.access);
+    try std.testing.expectEqual(code[3].span, conflict.origin);
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.setMoveAssertions(bad, rejected));
+    try std.testing.expect(t.ir.getFunction(bad).?.move_assertions == null);
+    for (0..4) |variant| {
+        var invalid = [_]ViewLoan{produced.view_loans.items[0]};
+        switch (variant) {
+            0 => invalid[0].owner = produced.places.items.len,
+            1 => invalid[0].origin = @fromBackingInt(7),
+            2 => invalid[0].owner = produced.values[7].?,
+            3 => invalid[0].origin = @fromBackingInt(999),
+            else => unreachable,
+        }
+        try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(good, .{ .places = assertions.places, .accesses = assertions.accesses, .view_loans = &invalid }));
+    }
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(good, .{ .places = assertions.places, .accesses = assertions.accesses }));
+    const duplicate = [_]ViewLoan{ produced.view_loans.items[0], produced.view_loans.items[0] };
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(good, .{ .places = assertions.places, .accesses = assertions.accesses, .view_loans = &duplicate }));
+    {
+        errdefer {
+            const previous = t.ir.getFunction(good).?.move_assertions.?;
+            std.debug.assert(previous.places.ptr == retained.places.ptr and previous.accesses.ptr == retained.accesses.ptr and previous.view_loans.ptr == retained.view_loans.ptr);
+        }
+        try t.ir.setMoveAssertions(good, assertions);
+    }
+    // Reverification must derive current lifetimes, not trust cached publication.
+    const instructions = @constCast(t.ir.getFunction(good).?.body.?.instructions);
+    const original = instructions[4];
+    instructions[4].op = .{ .constant = t.unit_value };
+    instructions[7].op = original.op;
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.verify());
+    instructions[4] = original;
+    instructions[7].op = .{ .constant = t.unit_value };
+    try t.ir.verify();
+}
+
+test "view ownership producer validates published loans lifetimes and allocation failures" {
+    try testViewOwnerAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testViewOwnerAllocation, .{});
+}
+
 fn testCaptureSource(source: []const u8, modes: []const CaptureMode, transfer: Ownership.Transfer, one_shot: bool, cloneable: bool) !void {
     var module = try Module.init(std.testing.allocator, "capture-ownership.nov", source);
     defer module.deinit();
@@ -1438,6 +1607,59 @@ test "capture ownership producer canonicalizes repeated capture instructions and
     try std.testing.expect(found);
 }
 
+fn placeContains(places: []const Place, ancestor: usize, place: usize) bool {
+    var current = place;
+    while (true) {
+        if (current == ancestor) return true;
+        current = if (places[current].projection) |projection| projection.parent else return false;
+    }
+}
+
+/// Adds local readonly-view loans to availability checking. Every owned-source
+/// view root needs a loan, but owner/event correspondence and whole-program
+/// effects still need separate proofs.
+pub fn checkWithViewLoans(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, places: []const Place, accesses: []const Access, loans: []const ViewLoan) !?Conflict {
+    for (loans, 0..) |loan, i| {
+        const origin = @backingInt(loan.origin);
+        if (origin >= body.instructions.len or loan.owner >= places.len or !ownership.get(places[loan.owner].ty).owns_arrays)
+            return error.InvalidOwnershipAccess;
+        const op = body.instructions[origin].op;
+        if (op != .array_view_slice or ir.getType(body.instructions[@backingInt(op.array_view_slice.base)].ty).? != .array)
+            return error.InvalidOwnershipAccess;
+        for (loans[0..i]) |prior| if (prior.origin == loan.origin) return error.InvalidOwnershipAccess;
+    }
+    for (body.instructions, 0..) |instruction, i| {
+        if (instruction.op != .array_view_slice or ir.getType(body.instructions[@backingInt(instruction.op.array_view_slice.base)].ty).? != .array) continue;
+        var covered = false;
+        for (loans) |loan| if (@backingInt(loan.origin) == i) {
+            covered = true;
+            break;
+        };
+        if (!covered) return error.InvalidOwnershipAccess;
+    }
+    if (try check(allocator, ownership, body, places, accesses)) |conflict| return conflict;
+    if (loans.len == 0) return null;
+    const edges = try ControlFlow.build(allocator, body);
+    defer allocator.free(edges);
+    var views = try ViewFlow.init(allocator, ir, body, edges);
+    defer views.deinit();
+    for (accesses) |access| {
+        switch (access.kind) {
+            .consume => if ((places[access.place].resolved orelse ownership.get(places[access.place].ty).transfer()) != .move) continue,
+            .initialize, .mutate => {},
+            .read, .address, .invalidate => continue,
+        }
+        for (loans) |loan| {
+            if (!placeContains(places, loan.owner, access.place) and !placeContains(places, access.place, loan.owner)) continue;
+            // Instruction-entry liveness is conservative for selected-edge
+            // events: never discard a loan merely because another edge uses it.
+            if (!views.liveAt(@backingInt(loan.origin), @backingInt(access.at))) continue;
+            return .{ .place = access.place, .kind = .borrowed, .access = body.instructions[@backingInt(access.at)].span, .origin = body.instructions[@backingInt(loan.origin)].span };
+        }
+    }
+    return null;
+}
+
 fn testSource(allocator: std.mem.Allocator, source: []const u8, conflict: bool) !void {
     var module = try Module.init(allocator, "owned-linear.nov", source);
     defer module.deinit();
@@ -1456,7 +1678,7 @@ fn testSource(allocator: std.mem.Allocator, source: []const u8, conflict: bool) 
         const body = function.body.?;
         var produced = try AccessProducer.init(allocator, &sema.ir, &ownership, body);
         defer produced.deinit();
-        const result = try check(allocator, &ownership, body, produced.places.items, produced.accesses.items);
+        const result = try checkWithViewLoans(allocator, &sema.ir, &ownership, body, produced.places.items, produced.accesses.items, produced.view_loans.items);
         try std.testing.expectEqual(conflict, result != null);
         if (result) |found| {
             try std.testing.expectEqual(ConflictKind.use_after_move, found.kind);

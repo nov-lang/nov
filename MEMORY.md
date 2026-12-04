@@ -372,6 +372,31 @@ The executable build passes. Broader inferred-closure testing still has the two
 existing readonly-array-write fixtures (`out`/`values`, `immutable_assignment`);
 they also fail with the prior storage predicates and were left unchanged.
 
+Owner/borrow integration, first step: the producer now emits readonly slice/view
+loans and `MoveCheck.checkWithViewLoans` combines them with availability. Reusing
+`ViewFlow` provenance/liveness rejects owner moves, overlapping replacement and
+mutation while a view is live, while allowing reads, explicit clones, last-use
+expiry, sibling-field moves and rebinding that releases an earlier target. View
+aliases, subviews, retained descriptors, branches and loop lifetimes are tracked.
+Selected-edge accesses use conservative instruction-entry liveness for now.
+
+IR move assertions now own a third table of view loans atomically. Every local
+owned-source view root must be covered; invalid/duplicate/missing roots and invalid
+owner IDs/types reject. Verification recomputes current lifetimes, and existing
+shared-array/reference/effect checks still run. These remain lowering assertions,
+not certificates of event/owner correspondence. Incoming/captured views, borrowed
+view returns and unsupported borrowing operations remain withheld from this local
+producer until their lifetime contracts are integrated.
+
+Three new view tests cover real-source live/dead loans, aliases, subslices, explicit
+clones, owner capture transfers, field overlap, rebinding, branches and loops, plus
+qualified conflicts, publication/replacement/reverification and exhaustive
+allocation failures. All 34 producer tests and 10 CFG move tests pass in Debug and
+ReleaseSafe. All 3 IR assertion tests pass in Debug; all 136 IR tests and 45 borrow
+tests pass in ReleaseSafe, and the executable build passes. No source switch or
+removal of existing borrowing checks has occurred. Shared-reference owner moves,
+reference writes/reborrows, traversals and borrowed-capture integration remain.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
