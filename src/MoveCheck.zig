@@ -1049,30 +1049,38 @@ pub const AccessProducer = struct {
                     for (captured) |facts| if (facts) |known| {
                         borrowed = borrowed or known.borrowed;
                     };
-                    for (closure.captures, summary.modes, target.captures, 0..) |value, mode, capture, index| switch (mode) {
-                        .copied => try self.read(at, value),
-                        .owned => {
-                            // Current mutable captures share a cell with the
-                            // source binding. Moving them needs backend migration.
-                            if (capture.mutable) return error.UnsupportedOwnershipOperation;
-                            try self.consume(value);
-                        },
-                        .shared => {
-                            if (escaping[i]) return error.EscapingBorrowedCapture;
-                            try self.read(at, value);
-                            try self.closure_loans.append(allocator, .{ .origin = at, .owner = self.values[@backingInt(value)].? });
-                            borrowed = true;
-                        },
-                        .exclusive => {
-                            if (escaping[i]) return error.EscapingBorrowedCapture;
-                            const callable_permission = if (captured[index]) |known| known.exclusive else false;
-                            if (!capture.mutable and !callable_permission) return error.UnsupportedOwnershipOperation;
-                            const owner = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
-                            try self.event(at, owner, .mutate);
-                            try self.closure_loans.append(allocator, .{ .origin = at, .owner = owner, .mutable = true });
-                            borrowed = true;
-                        },
-                    };
+                    for (summary.parts.items) |part| {
+                        const index = part.capture;
+                        const value = closure.captures[index];
+                        const capture = target.captures[index];
+                        var owner = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+                        try self.requireWholeValue(value);
+                        for (part.path) |field| owner = try self.fieldPlace(ir, owner, field, instruction.span);
+                        try self.readSnapshot(if (part.mode == .owned) value else at, value);
+                        switch (part.mode) {
+                            .copied => try self.event(at, owner, .read),
+                            .owned => {
+                                // Current mutable captures share a cell with the
+                                // source binding. Moving them needs backend migration.
+                                if (capture.mutable) return error.UnsupportedOwnershipOperation;
+                                try self.event(value, owner, .consume);
+                            },
+                            .shared => {
+                                if (escaping[i]) return error.EscapingBorrowedCapture;
+                                try self.event(at, owner, .read);
+                                try self.closure_loans.append(allocator, .{ .origin = at, .owner = owner });
+                                borrowed = true;
+                            },
+                            .exclusive => {
+                                if (escaping[i]) return error.EscapingBorrowedCapture;
+                                const callable_permission = if (captured[index]) |known| known.exclusive else false;
+                                if (!capture.mutable and !callable_permission) return error.UnsupportedOwnershipOperation;
+                                try self.event(at, owner, .mutate);
+                                try self.closure_loans.append(allocator, .{ .origin = at, .owner = owner, .mutable = true });
+                                borrowed = true;
+                            },
+                        }
+                    }
                     if (escaping[i] and borrowed) return error.EscapingBorrowedCapture;
                     known_callable = .{ .transfer = summary.transfer, .one_shot = summary.one_shot, .cloneable = summary.cloneable, .target = closure.function, .returns_callable = ownership.get(ir.getType(instruction.ty).?.function.result).callables, .borrowed = borrowed, .exclusive = summary.exclusive };
                 },
@@ -1263,14 +1271,56 @@ pub const CaptureMode = enum { copied, shared, exclusive, owned };
 pub const CaptureSummary = struct {
     allocator: std.mem.Allocator,
     modes: []CaptureMode,
+    parts: std.ArrayList(Part) = .empty,
     transfer: Ownership.Transfer = .copy,
     one_shot: bool = false,
     cloneable: bool = true,
     exclusive: bool = false,
 
+    pub const Part = struct { capture: usize, path: []const u32, ty: Ir.TypeId, mode: CaptureMode };
+
     pub fn deinit(self: *CaptureSummary) void {
+        for (self.parts.items) |part| self.allocator.free(part.path);
+        self.parts.deinit(self.allocator);
         self.allocator.free(self.modes);
         self.* = undefined;
+    }
+
+    fn addPart(self: *CaptureSummary, producer: *const AccessProducer, capture: usize, place: usize, mode: CaptureMode) !void {
+        var depth: usize = 0;
+        var current = place;
+        while (producer.places.items[current].projection) |projection| {
+            depth += 1;
+            current = projection.parent;
+        }
+        const path = try self.allocator.alloc(u32, depth);
+        errdefer self.allocator.free(path);
+        current = place;
+        var index = depth;
+        while (producer.places.items[current].projection) |projection| {
+            index -= 1;
+            path[index] = projection.field;
+            current = projection.parent;
+        }
+        var merged = mode;
+        // A whole/ancestor use subsumes descendants, but disjoint fields remain
+        // independent. Keep the strongest permission of overlapping accesses.
+        for (self.parts.items) |*part| {
+            if (part.capture != capture or !std.mem.startsWith(u32, path, part.path)) continue;
+            part.mode = @fromBackingInt(@intCast(@max(@backingInt(part.mode), @backingInt(mode))));
+            self.allocator.free(path);
+            return;
+        }
+        var i: usize = 0;
+        while (i < self.parts.items.len) {
+            const part = self.parts.items[i];
+            if (part.capture == capture and std.mem.startsWith(u32, part.path, path)) {
+                merged = @fromBackingInt(@intCast(@max(@backingInt(merged), @backingInt(part.mode))));
+                self.allocator.free(part.path);
+                _ = self.parts.orderedRemove(i);
+            } else i += 1;
+        }
+        try self.parts.append(self.allocator, .{ .capture = capture, .path = path, .ty = producer.places.items[place].ty, .mode = merged });
     }
 
     pub fn init(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId) ProducerError!CaptureSummary {
@@ -1309,26 +1359,49 @@ pub const CaptureSummary = struct {
                     .capture_value, .capture_cell => |index| index == capture and access.place == root,
                     else => false,
                 };
+                if ((defining_capture and access.kind == .initialize) or access.kind == .address or access.kind == .invalidate) continue;
+                const selected = producer.places.items[access.place].ty;
+                const facts = ownership.get(selected);
+                const mutable = function.captures[capture].mutable;
+                var mode: CaptureMode = if (access.place == root) self.modes[capture] else if (facts.exclusive_borrows) .exclusive else if (facts.transfer() == .copy and !mutable and !facts.shared_borrows) .copied else .shared;
                 if (access.kind == .consume and try producer.transferForPlace(ownership, access.place) == .move) {
-                    self.modes[capture] = .owned;
+                    mode = .owned;
                     self.one_shot = true;
-                } else if (self.modes[capture] != .owned and (access.kind == .mutate or (access.kind == .initialize and !defining_capture))) {
-                    self.modes[capture] = .exclusive;
+                } else if (access.kind == .mutate or access.kind == .initialize) {
+                    mode = .exclusive;
+                }
+                try self.addPart(&producer, capture, access.place, mode);
+            }
+        }
+        for (function.captures, 0..) |_, capture| {
+            var found = false;
+            for (self.parts.items) |part| {
+                if (part.capture == capture) found = true;
+            }
+            if (!found) {
+                if (producer.capture_places.items[capture]) |root| {
+                    try self.addPart(&producer, capture, root, self.modes[capture]);
+                } else {
+                    const path = try allocator.alloc(u32, 0);
+                    errdefer allocator.free(path);
+                    try self.parts.append(allocator, .{ .capture = capture, .path = path, .ty = function.captures[capture].ty, .mode = self.modes[capture] });
                 }
             }
         }
-        if (escaping) for (self.modes, function.captures, 0..) |*mode, capture, index| {
-            const facts = ownership.get(capture.ty);
-            const transfer = if (index < capture_facts.len and capture_facts[index] != null) capture_facts[index].?.transfer else facts.transfer();
-            // Provisional escape-based capture inference: move an owned value,
-            // never turn a borrowed referent or shared mutable cell into an owner.
-            if (mode.* == .shared and !capture.mutable and !facts.shared_borrows and !facts.exclusive_borrows and transfer == .move)
-                mode.* = .owned;
-        };
-        for (self.modes) |mode| if (mode == .owned or mode == .exclusive) {
+        @memset(self.modes, .copied);
+        for (self.parts.items) |*part| {
+            const capture = function.captures[part.capture];
+            const facts = ownership.get(part.ty);
+            const transfer = if (part.path.len == 0 and part.capture < capture_facts.len and capture_facts[part.capture] != null) capture_facts[part.capture].?.transfer else facts.transfer();
+            // Never turn a borrowed referent or shared mutable cell into an owner.
+            if (escaping and part.mode == .shared and !capture.mutable and !facts.shared_borrows and !facts.exclusive_borrows and transfer == .move)
+                part.mode = .owned;
+            self.modes[part.capture] = @fromBackingInt(@intCast(@max(@backingInt(self.modes[part.capture]), @backingInt(part.mode))));
+        }
+        for (self.parts.items) |part| if (part.mode == .owned or part.mode == .exclusive) {
             self.transfer = .move;
             self.cloneable = false;
-            if (mode == .exclusive) self.exclusive = true;
+            if (part.mode == .exclusive) self.exclusive = true;
         };
         return self;
     }
@@ -2028,6 +2101,124 @@ fn testClosureLoanAllocation(allocator: std.mem.Allocator) !void {
 test "local closure loan producer publication metadata last use reverification and OOM" {
     try testClosureLoanAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testClosureLoanAllocation, .{});
+}
+
+test "field capture ownership producer separates borrowed and moved sibling fields" {
+    const pair = "let Pair = struct {left: []int, right: []int,}\n";
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet readLeft = () -> uint {@len(pair.left)}\nlet right = pair.right\n@println(readLeft(), right)}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet right = pair.right\nlet readLeft = () -> uint {@len(pair.left)}\n@println(readLeft(), right)}", null);
+    const prefix = pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet readLeft = () -> uint {@len(pair.left)}\n";
+    try testOwnerBorrowSource(prefix ++ "let left = pair.left\n@println(readLeft(), left)}", .borrowed);
+    try testOwnerBorrowSource(prefix ++ "let moved = pair\n@println(readLeft(), moved)}", .borrowed);
+    try testOwnerBorrowSource(prefix ++ "@println(readLeft())\nlet left = pair.left\n@println(left)}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet take = () -> []int {pair.left}\nlet right = pair.right\n@println(take(), right)}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet take = () -> []int {pair.left}\n@println(take(), take())}", .use_after_move);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet print = () {@println(pair)}\nlet right = pair.right\nprint()\n@println(right)}", .borrowed);
+}
+
+test "field capture ownership producer follows nested paths and copied fields" {
+    const types = "let Pair = struct {left: []int, right: []int,}\nlet Outer = struct {pair: Pair, n: int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: () = {let outer = Outer.[pair = Pair.[left = [1], right = [2]], n = 3]\nlet get = () -> uint {@len(outer.pair.left)}\nlet right = outer.pair.right\n@println(get(), right)}", null);
+    try testOwnerBorrowSource(types ++ "let main: () = {let outer = Outer.[pair = Pair.[left = [1], right = [2]], n = 3]\nlet get = () -> uint {@len(outer.pair.left)}\nlet moved = outer.pair\n@println(get(), moved)}", .borrowed);
+    try testOwnerBorrowSource(types ++ "let main: () = {let outer = Outer.[pair = Pair.[left = [1], right = [2]], n = 3]\nlet get = () -> int {outer.n}\nlet moved = outer\n@println(get(), moved)}", null);
+}
+
+test "field capture ownership producer separates mutable field permissions" {
+    const pair = "let Pair = struct {left: int, right: int,}\n";
+    try testOwnerBorrowSource(pair ++ "let main: () = {let mut pair = Pair.[left = 1, right = 2]\nlet add = () {pair.left += 1}\npair.right += 1\n@println(pair.right)\nadd()}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let mut pair = Pair.[left = 1, right = 2]\nlet add = () {pair.left += 1}\n@println(pair.left)\nadd()}", .borrowed);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let mut pair = Pair.[left = 1, right = 2]\nlet add = () {pair.left += 1}\nlet read = () -> int {pair.right}\nadd()\n@println(read())}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let mut pair = Pair.[left = 1, right = 2]\nlet read = () -> int {pair.left}\npair.right += 1\n@println(read())}", null);
+}
+
+test "field capture ownership producer promotes only selected immutable escaping owners" {
+    const pair = "let Pair = struct {left: []int, right: []int,}\n";
+    try testOwnerBorrowSource(pair ++ "let main: () -> () -> uint = {let pair = Pair.[left = [1], right = [2]]\nlet get = () -> uint {@len(pair.left)}\nlet right = pair.right\n@println(right)\nget}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () -> () -> uint = {let pair = Pair.[left = [1], right = [2]]\nlet get = () -> uint {@len(pair.left)}\nlet left = pair.left\n@println(left)\nget}", .use_after_move);
+    try testProducerError(std.testing.allocator, pair ++ "let main: () -> () -> uint = {let mut pair = Pair.[left = [1], right = [2]]\n() -> uint {@len(pair.left)}}", error.EscapingBorrowedCapture);
+    try testProducerError(std.testing.allocator, pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet take = () -> []int {pair.left}\nlet copy = @clone(take)\n}", error.UnclonableClosure);
+}
+
+fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const count = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const pair = try t.ir.internType(.{ .record = .{ .identity = 82, .fields = &.{} } });
+    try t.ir.setRecordFields(pair, &.{ .{ .name = "left", .ty = t.array, .span = span }, .{ .name = "right", .ty = t.array, .span = span } });
+    const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = count } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const closure = try t.ir.addFunction("read_left", callback, span);
+    t.ir.functions.items[@backingInt(closure)].is_closure = true;
+    t.ir.functions.items[@backingInt(closure)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = pair, .mutable = false }});
+    try t.ir.publishFunctionBody(closure, &.{
+        .{ .ty = pair, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(0), .index = 0 } } },
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(1) } },
+    }, @fromBackingInt(2));
+    const main = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(main, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = pair, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(0), @fromBackingInt(1) } } },
+        .{ .ty = pair, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = pair, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = closure, .captures = &.{@fromBackingInt(4)} } } },
+        .{ .ty = callback, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
+        .{ .ty = pair, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = t.array, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(7), .index = 1 } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(8) } },
+        .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+        .{ .ty = count, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(10), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(11)}, .newline = true } } },
+    }, @fromBackingInt(12));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var summary = try CaptureSummary.init(allocator, &t.ir, &ownership, closure);
+    defer summary.deinit();
+    try std.testing.expectEqual(@as(usize, 1), summary.parts.items.len);
+    try std.testing.expectEqualSlices(u32, &.{0}, summary.parts.items[0].path);
+    try std.testing.expectEqual(CaptureMode.shared, summary.parts.items[0].mode);
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, main);
+    defer produced.deinit();
+    try std.testing.expectEqual(@as(usize, 1), produced.closure_loans.items.len);
+    const loan = produced.closure_loans.items[0];
+    try std.testing.expectEqual(t.array, produced.places.items[loan.owner].ty);
+    try std.testing.expectEqual(@as(u32, 0), produced.places.items[loan.owner].projection.?.field);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .closure_loans = produced.closure_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(main, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(main).?.move_assertions.?;
+    const original = produced.places.items[loan.owner];
+    produced.places.items[loan.owner].projection.?.parent = loan.owner;
+    defer produced.places.items[loan.owner] = original;
+    if (checkClosureLoans(allocator, &t.ir, &ownership, t.ir.getFunction(main).?.body.?, produced.places.items, produced.accesses.items, produced.closure_loans.items)) |_| return error.ExpectedAssertionError else |err| {
+        if (err == error.OutOfMemory) return err;
+        try std.testing.expectEqual(error.InvalidOwnershipAccess, err);
+    }
+    produced.places.items[loan.owner] = original;
+    const code = @constCast(t.ir.getFunction(closure).?.body.?.instructions);
+    code[1].op.field_read.index = 1;
+    defer code[1].op.field_read.index = 0;
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.verify());
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.setMoveAssertions(main, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(main).?.move_assertions.?.places.ptr);
+    code[1].op.field_read.index = 0;
+    // Exercise path coalescing and cleanup, including allocation failures after
+    // removing descendant entries in favor of their ancestor.
+    const root = produced.places.items[loan.owner].projection.?.parent;
+    const sibling = try produced.fieldPlace(&t.ir, root, 1, span);
+    try summary.addPart(&produced, 0, sibling, .shared);
+    try std.testing.expectEqual(@as(usize, 2), summary.parts.items.len);
+    try summary.addPart(&produced, 0, root, .shared);
+    try summary.addPart(&produced, 0, loan.owner, .shared);
+    try std.testing.expectEqual(@as(usize, 1), summary.parts.items.len);
+    try std.testing.expectEqual(@as(usize, 0), summary.parts.items[0].path.len);
+}
+
+test "field capture ownership producer metadata publication reverification and OOM" {
+    try testFieldCaptureAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testFieldCaptureAllocation, .{});
 }
 
 test "callable capture ownership producer preserves copied and consuming environments" {
@@ -4562,8 +4753,17 @@ pub fn checkClosureLoans(allocator: std.mem.Allocator, ir: *const Ir, ownership:
         const origin = @backingInt(loan.origin);
         if (origin >= body.instructions.len or loan.owner >= places.len or body.instructions[origin].op != .closure_init) return error.InvalidOwnershipAccess;
         var matching_type = false;
-        for (body.instructions[origin].op.closure_init.captures) |value| {
-            if (body.instructions[@backingInt(value)].ty == places[loan.owner].ty) matching_type = true;
+        var selected = loan.owner;
+        while (true) {
+            for (body.instructions[origin].op.closure_init.captures) |value| {
+                if (@backingInt(value) >= body.instructions.len) return error.InvalidOwnershipAccess;
+                if (body.instructions[@backingInt(value)].ty == places[selected].ty) matching_type = true;
+            }
+            const projection = places[selected].projection orelse break;
+            if (projection.parent >= selected) return error.InvalidOwnershipAccess;
+            const parent = ir.getType(places[projection.parent].ty) orelse return error.InvalidOwnershipAccess;
+            if (parent != .record or parent.record.tagged or projection.field >= parent.record.fields.len or parent.record.fields[projection.field].ty != places[selected].ty) return error.InvalidOwnershipAccess;
+            selected = projection.parent;
         }
         if (!matching_type) return error.InvalidOwnershipAccess;
         for (loans[0..i]) |previous| if (previous.origin == loan.origin and previous.owner == loan.owner) return error.InvalidOwnershipAccess;

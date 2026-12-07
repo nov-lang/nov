@@ -972,12 +972,29 @@ and exhaustive allocation failures. All 107 MoveCheck-filtered tests pass in
 Debug/ReleaseSafe; all 137 IR and 48 borrow tests, 3 inference tests and the
 closure-flow test pass in ReleaseSafe. Executable build, formatting and diff checks pass.
 
-Next capture-granularity decision: closure capture currently borrows/moves an entire
-binding even when the body only accesses a field. Decide whether to retain whole-
-binding captures until the trait/capture redesign, or adopt disjoint field capture
-(like Rust 2021), with whole-binding fallback for uses that require it. Precise field
-capture would permit moving an unused sibling while a closure borrows another field;
-this is distinct from ordinary struct field moves, which are already supported.
+Approved capture granularity: direct struct-field accesses capture disjoint field
+paths (like Rust 2021). Whole-binding uses retain conservative whole-binding capture;
+ancestor accesses subsume descendants. Staged capture inference and closure creation
+now apply copied/shared/exclusive/owned effects to those selected places, including
+nested paths and readonly escape promotion. A closure reading `pair.left` no longer
+prevents moving `pair.right`; consuming `pair.left` makes the closure one-shot without
+moving the unused sibling. Mutable-cell escape remains unsupported as deferred above.
+
+Single-use projection loads charge the selected field, preserving independent copy
+snapshots and conservative whole-value fallback when a load is reused. Field-owner
+closure loans validate their canonical typed ancestry; publication/reverification
+rebuild capture effects after body changes. Five source/IR tests cover sibling moves
+before/after capture, nested paths, whole/ancestor fallback, copied fields, disjoint
+mutable access, last-use release, escape promotion, one-shot calls, cloning rejection,
+malformed projection metadata, atomic publication and exhaustive allocation failures.
+
+This is logical capture precision, not a physical field-only environment layout.
+IR/C closure environments still carry the existing whole binding/cell; unused handles
+may therefore remain GC roots. Layout/root-retention optimization is deferred. Captures
+of records containing callable fields remain unresolved; unsupported borrowed callable
+carriers are not relaxed. All 112 MoveCheck tests pass in Debug/ReleaseSafe, all
+137 IR and 48 borrow tests pass in ReleaseSafe, and the 3 callback-inference tests,
+closure-flow test, executable build, formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
