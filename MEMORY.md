@@ -669,6 +669,27 @@ All 78 MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 137 IR and 48 bor
 tests pass in ReleaseSafe, and traversal-lowering tests pass in both modes.
 Executable build, formatting and diff checks pass.
 
+Borrowed iteration-element clones: adjacent, single-use `@clone(row.*)` now accepts
+references carrying validated traversal provenance. The exact traversal slot and
+live capability protect the descriptor, rather than requiring snapshot refresh in
+a single basic block. Shared/mutable and zipped traversal clones preserve the
+original owners; clone results have independent storage. Callable clone restrictions
+remain, and moving an owned element out through an iteration reference still rejects.
+
+Two source/IR tests cover arrays/records, readonly/mutable/zipped/empty traversals,
+original-owner reuse, cloned-value moves, owning callable rejection, publication,
+reverification and exhaustive allocation failures. All 80 MoveCheck-filtered tests
+pass in Debug/ReleaseSafe; all 48 borrow tests and 137 IR tests pass in ReleaseSafe.
+Executable build, formatting and diff checks pass. No source ownership switch is
+enabled.
+
+Pending design decision for higher-order ownership: plain function signatures do
+not yet express whether an unknown callback can be called once, repeatedly or cloned.
+`std.fn.apply` calls once, whereas `std.array.map` requires repeatability. Either
+infer these requirements from function bodies and retain them as checked API metadata,
+or require explicit callable categories/constraints. Do not silently assume unknown
+callbacks are reusable or copyable. The exact higher-order contract is not approved.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

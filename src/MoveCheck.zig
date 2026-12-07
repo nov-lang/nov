@@ -100,7 +100,7 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const 
             },
             .borrow_start => |borrow| {
                 if (moving and (!borrow.mutable or borrow.path.len != 0 or borrow.index != null or borrow.array_snapshot != null)) return null;
-                if (borrow.iteration != null) return null;
+                if (borrow.iteration != null and (moving or borrow.array_snapshot != null)) return null;
                 const reservation = body.instructions[@backingInt(borrow.reservation)].op;
                 if (reservation != .borrow_reserve) return null;
                 const owner = reservation.borrow_reserve;
@@ -411,6 +411,14 @@ pub const AccessProducer = struct {
     fn validateIndexedClone(body: Ir.Body, edges: []const [2]usize, local: LocalTarget, read_index: usize) ProducerError!void {
         const borrow = body.instructions[@backingInt(local.start)].op.borrow_start;
         if (borrow.index == null) return;
+        if (borrow.iteration) |loan| {
+            // Structural iteration provenance ties this element to the exact
+            // traversal slot; its live capability freezes that owner's storage.
+            if (try Ir.iterationLoan(body, local.start, read_index) != loan or
+                traversalOwner(body, body.instructions[@backingInt(loan)].op.array_loan.array) != local.owner)
+                return error.UnsupportedOwnershipOperation;
+            return;
+        }
         const begin = @backingInt(borrow.array_snapshot orelse local.reservation);
         // Every entry must refresh the snapshot/reservation. No path may skip
         // capture, cross a region edge, or reuse the descriptor on a backedge.
@@ -2273,6 +2281,82 @@ test "borrow clone indexed source preserves parent and independent clones" {
     }) |source| try testOwnerBorrowSource(source, null);
     try testOwnerBorrowSource("let main: () = {let items = [[1]]\nlet p = &items[0]\nlet copy = @clone(p.*)\nlet moved = copy\n@println(copy, items, moved)}", .use_after_move);
     try testOwnerBorrowSource("let main: () = {let items = [[1]]\nlet p = &items[0]\nlet moved = items\nlet copy = @clone(p.*)\n@println(copy, moved)}", .use_after_move);
+}
+
+test "borrow clone iteration source keeps traversed elements borrowed" {
+    for ([_][]const u8{
+        "let main: () = {let rows = [[1], [2]]\nloop &row in rows {let copy = @clone(row.*)\n@println(copy)}\nlet moved = rows\n@println(moved)}",
+        "let main: () = {let mut rows: []mut []int = [[1], [2]]\nloop &row in rows {let copy = @clone(row.*)\n@println(copy)}\nlet moved = rows\n@println(moved)}",
+        "let main: () = {let rows: [][]int = []\nloop &row in rows {let copy = @clone(row.*)\n@println(copy)}\nlet moved = rows\n@println(moved)}",
+        "let main: () = {let left = [[1]]\nlet right = [[2]]\nloop &a, &b in left, right {let ca = @clone(a.*)\nlet cb = @clone(b.*)\n@println(ca, cb)}\n@println(left, right)}",
+        "let Box = struct {values: []int,}\nlet main: () = {let rows = [Box.[values = [1]]]\nloop &row in rows {let copy = @clone(row.*)\n@println(copy)}\n@println(rows)}",
+        "let main: () = {let n = 1\nlet f = () -> int {n}\nlet rows = [[f]]\nloop &row in rows {let copy = @clone(row.*)\n@println(@len(copy))}\n@println(@len(rows))}",
+    }) |source| try testOwnerBorrowSource(source, null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1]]\nloop &row in rows {let copy = @clone(row.*)\nlet moved = copy\n@println(copy, moved)}}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: () = {let rows = [[1]]\nloop &row in rows {let moved = row.*\n@println(moved)}}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet rows = [[f]]\nloop &row in rows {let copy = @clone(row.*)\n}}", error.UnclonableClosure);
+}
+
+fn testIterationBorrowCloneAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = t.unit } });
+    for ([_]bool{ false, true }) |mutable| {
+        const outer = try t.ir.internType(.{ .array = .{ .child = t.array, .mutable = mutable } });
+        const code = [_]Ir.Instruction{
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = outer, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(0)} } },
+            .{ .ty = outer, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } },
+            .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .array_loan = .{ .array = @fromBackingInt(3), .mutable = mutable } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(2) } },
+            .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+            .{ .ty = t.unit, .span = span, .op = .{ .loan_use = @fromBackingInt(4) } },
+            .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(5), .index = @fromBackingInt(6), .iteration = @fromBackingInt(4), .mutable = mutable } } },
+            .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(9) } },
+            .{ .ty = t.array, .span = span, .op = .{ .array_clone = @fromBackingInt(10) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(11)}, .newline = true } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+            .{ .ty = t.unit, .span = span, .op = .{ .loop = .{ .condition_start = 7, .body_start = 9, .condition = @fromBackingInt(8), .body = @fromBackingInt(12), .else_start = 13, .else_value = @fromBackingInt(13) } } },
+            .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(15)}, .newline = true } } },
+        };
+        const function = try t.ir.addFunction(if (mutable) "mutable_iteration_clone" else "readonly_iteration_clone", signature, span);
+        try t.ir.publishFunctionBody(function, &code, @fromBackingInt(16));
+        var ownership = try Ownership.init(allocator, &t.ir);
+        defer ownership.deinit();
+        var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+        defer produced.deinit();
+        try std.testing.expectEqual(produced.values[2], produced.values[10]);
+        try std.testing.expect(produced.values[10] != produced.values[11]);
+        const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+        try t.ir.setMoveAssertions(function, assertions);
+        try t.ir.verify();
+        const retained = t.ir.getFunction(function).?.move_assertions.?;
+        for (produced.accesses.items) |*access| {
+            if (@backingInt(access.at) != 10) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+            try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);
+        }
+        for (@constCast(retained.accesses)) |*access| {
+            if (@backingInt(access.at) != 10) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+        }
+        try t.ir.verify();
+    }
+}
+
+test "borrow clone iteration publication reverification and OOM" {
+    try testIterationBorrowCloneAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIterationBorrowCloneAllocation, .{});
 }
 
 test "traversal ownership producer protects owners until traversal ends" {
