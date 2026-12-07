@@ -712,6 +712,7 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .local_load, .array_readonly => |slot| {
+                    if (body.instructions[@backingInt(slot)].traversal_snapshot) try self.readSnapshot(at, slot);
                     const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
                     self.values[i] = place;
                     self.projected.items[i] = self.projected.items[@backingInt(slot)];
@@ -805,6 +806,13 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .local_slot => |value| {
+                    if (instruction.traversal_snapshot) {
+                        try self.read(at, value);
+                        self.values[i] = self.values[@backingInt(value)];
+                        self.snapshots.items[i] = self.snapshots.items[@backingInt(value)];
+                        self.projected.items[i] = true;
+                        continue;
+                    }
                     // Lowering materializes an immutable capture in a local slot
                     // before emitting its uses. That transport is not a user move.
                     if (id != null and @backingInt(value) + 1 == i and body.instructions[@backingInt(value)].op == .capture_value) {
@@ -2271,7 +2279,9 @@ test "traversal ownership producer protects owners until traversal ends" {
     try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop x in items {@println(x)}\nlet moved = items\n@println(moved)}", null);
     try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop x in items {let moved = items\n@println(x, moved)}}", .use_after_move);
 
-    try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop &x in items {@println(x.*)}}", null);
+    try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop &x in items {@println(x.*)}\nlet moved = items\n@println(moved)}", null);
+    try testOwnerBorrowSource("let main: () = {let mut items: []mut int = [1, 2]\nloop &x in items {x.* += 1}\nlet moved = items\n@println(moved)}", null);
+    try testOwnerBorrowSource("let main: () = {let left = [1]\nlet right = [2]\nloop &a, &b in left, right {@println(a.*, b.*)}\nlet a = left\nlet b = right\n@println(a, b)}", null);
 }
 
 fn testTraversalOwnerAllocation(allocator: std.mem.Allocator) !void {
@@ -2284,8 +2294,8 @@ fn testTraversalOwnerAllocation(allocator: std.mem.Allocator) !void {
         .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
         .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
         .{ .ty = t.unit, .span = span, .op = .{ .array_loan = .{ .array = @fromBackingInt(2), .mutable = false } } },
-        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
-        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) }, .traversal_snapshot = true },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
         .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
         .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
         .{ .ty = t.unit, .span = span, .op = .{ .loan_use = @fromBackingInt(3) } },
@@ -2301,6 +2311,15 @@ fn testTraversalOwnerAllocation(allocator: std.mem.Allocator) !void {
     try t.ir.setMoveAssertions(function, assertions);
     try t.ir.verify();
     const retained = t.ir.getFunction(function).?.move_assertions.?;
+    try std.testing.expectEqual(produced.values[1], produced.values[4]);
+    try std.testing.expect(produced.projected.items[4] and produced.projected.items[5]);
+    {
+        var escaping = code;
+        escaping[6].op = .{ .local_slot = @fromBackingInt(5) };
+        const body: Ir.Body = .{ .instructions = &escaping, .result = @fromBackingInt(9) };
+        try t.ir.verifyBodyStructure(function, body);
+        try expectTemporaryMoveRejection(AccessProducer.init(allocator, &t.ir, &ownership, body));
+    }
     try std.testing.expectEqual(@as(usize, 1), assertions.reference_loans.?.len);
     try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(function, .{ .places = assertions.places, .accesses = assertions.accesses, .reference_loans = &.{} }));
     try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);

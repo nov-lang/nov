@@ -649,6 +649,26 @@ so reusing the original after reference iteration still fails staged analysis.
 The next step must distinguish compiler-generated borrowed traversal snapshots
 from source-level owning bindings. No source ownership switch is enabled.
 
+Borrowed traversal snapshot lowering: compiler-generated reference-iteration
+snapshots now carry explicit `Instruction.traversal_snapshot` metadata. They remain
+runtime array slots, but the staged producer maps them to the original owner without
+consuming it. Snapshot loads preserve version checks, and projected/non-owning
+tracking rejects attempts to transfer a hidden descriptor as an owning value.
+Single and zipped reference iteration now permit using/moving the original owners
+after their loans end, including mutable scalar element traversal.
+
+Structural verification restricts the marker to unboxed array local slots initialized
+from a local load and rejects rebinding those slots. Existing legacy runtime and
+borrow behavior remain unchanged; this metadata does not enable source moves.
+
+Source checks cover readonly/mutable/zipped iteration and original-owner reuse.
+Extended traversal OOM tests cover borrowed place identity and rejected ownership
+escape. A new IR allocation-failure test covers valid publication and malformed
+marker placement, owning initializers, boxing, scalar layout and snapshot writes.
+All 78 MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 137 IR and 48 borrow
+tests pass in ReleaseSafe, and traversal-lowering tests pass in both modes.
+Executable build, formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

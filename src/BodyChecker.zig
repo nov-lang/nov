@@ -5165,6 +5165,7 @@ const Context = struct {
             if (self.terminated) return if (expected) |want| want.ty else unit;
             if (by_ref) if (self.emitter) |emitter| {
                 const snapshot = try emitter.append(ty, location_span, .{ .local_slot = try emitter.value(source_node) });
+                emitter.instructions.items[@backingInt(snapshot)].traversal_snapshot = true;
                 owner.?.slot = snapshot;
                 try emitter.values.put(emitter.allocator, source_node, try emitter.append(ty, location_span, .{ .local_load = snapshot }));
             };
@@ -5388,6 +5389,7 @@ const Context = struct {
                 // Element borrows follow the evaluated object, not a captured
                 // binding which a callback may safely rebind during traversal.
                 const snapshot = try emitter.append(source_type, self.irSpan(node), .{ .local_slot = try emitter.value(loop.source) });
+                emitter.instructions.items[@backingInt(snapshot)].traversal_snapshot = true;
                 owner.?.slot = snapshot;
                 try emitter.values.put(emitter.allocator, loop.source, try emitter.append(source_type, self.irSpan(node), .{ .local_load = snapshot }));
             }

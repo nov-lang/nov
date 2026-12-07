@@ -68,7 +68,14 @@ pub const MoveAssertions = struct {
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
 pub const Capture = struct { ty: TypeId, mutable: bool, environment_layout: ?FunctionId = null };
-pub const Instruction = struct { ty: TypeId, span: Span, op: Operation, boxed: bool = false };
+pub const Instruction = struct {
+    ty: TypeId,
+    span: Span,
+    op: Operation,
+    boxed: bool = false,
+    /// Compiler-generated non-owning array storage for reference iteration.
+    traversal_snapshot: bool = false,
+};
 pub const UnaryOp = enum { negate, bit_not, bool_not };
 pub const BinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, eq, ne, lt, le, gt, ge };
 pub const FieldRead = struct { base: ValueId, index: u32 };
@@ -1477,6 +1484,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
             if (i + 1 != region_end or @backingInt(result) != i) return error.UnreachableInstruction;
         }
         if (instruction.boxed and instruction.op != .local_slot and instruction.op != .capture_cell) return error.InvalidOperation;
+        if (instruction.traversal_snapshot and (instruction.op != .local_slot or ty != .array or instruction.boxed)) return error.InvalidOperation;
         switch (instruction.op) {
             .closure_specialize => |closure| {
                 const target = self.getFunction(closure.function) orelse return error.InvalidFunctionId;
@@ -1791,6 +1799,10 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
                 if (!isArrayElement(ty)) return error.InvalidOperation;
             },
             .local_slot => |value| {
+                if (instruction.traversal_snapshot) {
+                    _ = try operandType(body, value, i);
+                    if (body.instructions[@backingInt(value)].op != .local_load) return error.InvalidOperation;
+                }
                 if (ty != .boolean and ty != .integer and ty != .float and ty != .rune and ty != .function and ty != .array and ty != .string and ty != .record and ty != .enumeration and ty != .range and ty != .array_view) return error.InvalidOperation;
                 if (try operandType(body, value, i) != instruction.ty) return error.OperandTypeMismatch;
             },
@@ -1811,6 +1823,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
             .local_store => |store| {
                 if (ty != .void) return error.InvalidOperation;
                 if (try slotType(body, store.slot, i) != try operandType(body, store.value, i)) return error.OperandTypeMismatch;
+                if (body.instructions[@backingInt(store.slot)].traversal_snapshot) return error.InvalidOperation;
             },
             .loop_break, .loop_continue => {
                 if (ty != .void) return error.InvalidOperation;
@@ -7501,6 +7514,52 @@ test "iteration equal length source free verifier accepts mixed finite sources a
     try std.testing.expectError(error.OperandTypeMismatch, ir.verify());
     owned[8] = instructions[8];
     try ir.verify();
+}
+
+fn testTraversalSnapshotMetadata(allocator: std.mem.Allocator) !void {
+    var t = try ReferenceTests.init(allocator);
+    defer t.ir.deinit();
+    const ins = ReferenceTests.ins;
+    const id = ReferenceTests.id;
+    const array = try t.ir.internType(.{ .array = .{ .child = t.integer } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{array}, .result = t.unit } });
+    const function = try t.ir.addFunction("snapshot", signature, .{ .start = 0, .end = 0 });
+    try t.ir.setFunctionBody(t.function, &.{ins(t.unit, .{ .constant = t.empty })}, id(0));
+    var code = [_]Instruction{
+        ins(array, .{ .parameter = 0 }),
+        ins(array, .{ .local_slot = id(0) }),
+        ins(array, .{ .local_load = id(1) }),
+        ins(array, .{ .local_slot = id(2) }),
+        ins(array, .{ .local_load = id(3) }),
+        ins(t.unit, .{ .array_loan = .{ .array = id(4), .mutable = false } }),
+        ins(t.unit, .{ .loan_use = id(5) }),
+        ins(t.unit, .{ .constant = t.empty }),
+    };
+    code[3].traversal_snapshot = true;
+    try t.ir.publishFunctionBody(function, &code, id(7));
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.body.?.instructions.ptr;
+    for (0..5) |variant| {
+        var invalid = code;
+        switch (variant) {
+            0 => invalid[7].traversal_snapshot = true,
+            1 => invalid[3].boxed = true,
+            2 => invalid[3].op.local_slot = id(0),
+            3 => invalid[3].ty = t.integer,
+            4 => invalid[7].op = .{ .local_store = .{ .slot = id(3), .value = id(2) } },
+            else => unreachable,
+        }
+        const names = [_][]const u8{ "invalid_placement", "boxed_snapshot", "owning_source", "scalar_snapshot", "snapshot_write" };
+        const rejected = try t.ir.addFunction(names[variant], signature, .{ .start = 0, .end = 0 });
+        try std.testing.expectError(error.InvalidOperation, t.ir.publishFunctionBody(rejected, &invalid, id(7)));
+        try std.testing.expect(t.ir.getFunction(rejected).?.body == null);
+        try std.testing.expectEqual(retained, t.ir.getFunction(function).?.body.?.instructions.ptr);
+    }
+}
+
+test "traversal snapshot metadata rejects owning initializers writes and invalid placements under OOM" {
+    try testTraversalSnapshotMetadata(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTraversalSnapshotMetadata, .{});
 }
 
 test "traversal loan metadata validates operands permissions and unrelated roots" {
