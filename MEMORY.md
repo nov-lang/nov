@@ -869,12 +869,23 @@ MoveCheck-filtered tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tes
 pass in ReleaseSafe, and closure-flow tests pass in both modes. Executable build,
 formatting and diff checks pass.
 
-Next mutable-capture decision: should invoking a reusable closure that mutates its
-captures require a mutable closure binding (`let mut increment`, like Rust FnMut),
-or should an immutable closure binding be callable when its inferred environment
-holds the necessary exclusive borrow (similar to an immutable `&mut` binding)?
-This invocation rule is not decided by readonly closure-loan support or provisional
-escape-based ownership; mutable environments remain withheld pending a decision.
+Approved provisionally: invoking a reusable closure that mutates captures does not
+require `let mut` on the closure binding. Its inferred environment supplies exclusive
+permission, like an immutable binding to `&mut T`. Exclusive environments must remain
+non-copyable/unclonable and prevent competing access while live. Revisit this rule
+with the trait/explicit-capture redesign; no new callable modifier syntax is approved.
+
+Copy-snapshot prerequisite: copyable local loads now read their owner at evaluation
+and produce independent logical snapshot places, including copied record/callable
+facts. Later consumers no longer masquerade as reads of the original storage.
+This preserves saved values across replacement and will distinguish saved-before-
+borrow reads from reads performed during an exclusive environment loan. Owned
+non-copyable loads retain their existing place/version-token behavior.
+
+A source/IR/OOM test covers snapshot independence, evaluation-time read placement,
+copied records, publication and reverification. All 96 MoveCheck-filtered tests pass
+in Debug/ReleaseSafe. Executable build, formatting and diff checks pass. Exclusive
+closure loans are the next implementation step; no source ownership switch is enabled.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

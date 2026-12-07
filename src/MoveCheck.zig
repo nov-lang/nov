@@ -854,6 +854,17 @@ pub const AccessProducer = struct {
                 .local_load, .array_readonly => |slot| {
                     if (body.instructions[@backingInt(slot)].traversal_snapshot) try self.readSnapshot(at, slot);
                     const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
+                    if (instruction.op == .local_load and try self.transferForPlace(ownership, place) == .copy) {
+                        try self.readSnapshot(at, slot);
+                        try self.event(at, place, .read);
+                        const snapshot = self.places.items.len;
+                        try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span, .resolved = self.places.items[place].resolved });
+                        try self.seedFacts(ir, ownership, place, snapshot, 0);
+                        self.values[i] = snapshot;
+                        self.projected.items[i] = self.projected.items[@backingInt(slot)];
+                        try self.event(at, snapshot, .initialize);
+                        continue;
+                    }
                     self.values[i] = place;
                     self.projected.items[i] = self.projected.items[@backingInt(slot)];
                     if (instruction.op == .local_load and (self.places.items[place].resolved orelse ownership.get(instruction.ty).transfer()) == .move) {
@@ -1576,6 +1587,45 @@ fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected:
         return error.ExpectedProducerError;
     }
     return error.MissingMain;
+}
+
+fn testCopySnapshotAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.boolean } });
+    const no = try t.ir.internConstant(.{ .ty = t.boolean, .value = .{ .boolean = false } });
+    const function = try t.ir.addFunction("copy_snapshots", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = no } },
+        .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(1), .value = @fromBackingInt(3) } } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .binary = .{ .op = .eq, .lhs = @fromBackingInt(2), .rhs = @fromBackingInt(5) } } },
+    }, @fromBackingInt(6));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var producer = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer producer.deinit();
+    try std.testing.expect(producer.values[1] != producer.values[2]);
+    try std.testing.expect(producer.values[1] != producer.values[5]);
+    try std.testing.expect(producer.values[2] != producer.values[5]);
+    var reads = false;
+    for (producer.accesses.items) |access| {
+        if (@backingInt(access.at) == 2 and access.place == producer.values[1].? and access.kind == .read) reads = true;
+        if (@backingInt(access.at) == 6) try std.testing.expect(access.place != producer.values[1].?);
+    }
+    try std.testing.expect(reads);
+    try t.ir.setMoveAssertions(function, .{ .places = producer.places.items, .accesses = producer.accesses.items, .reference_loans = producer.reference_loans.items, .callback_contracts = true });
+    try t.ir.verify();
+}
+
+test "copy load ownership producer snapshots read at evaluation time under OOM" {
+    try testCopySnapshotAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCopySnapshotAllocation, .{});
+    try testOwnerBorrowSource("let R = struct {n: int,}\nlet main: () = {let mut r = R.[n = 1]\nlet saved = r\nr = R.[n = 2]\n@println(saved.n, r.n)}", null);
 }
 
 test "local closure loan producer tracks reads copies clones and last use" {
