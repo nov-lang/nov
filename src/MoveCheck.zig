@@ -583,6 +583,63 @@ pub const AccessProducer = struct {
         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
     }
 
+    fn escapingValues(allocator: std.mem.Allocator, body: Ir.Body) ProducerError![]bool {
+        const escaped = try allocator.alloc(bool, body.instructions.len);
+        @memset(escaped, false);
+        escaped[@backingInt(body.result)] = true;
+        for (body.instructions) |instruction| if (instruction.op == .return_value) {
+            if (instruction.op.return_value) |value| escaped[@backingInt(value)] = true;
+        };
+        var changed = true;
+        while (changed) {
+            changed = false;
+            for (body.instructions, 0..) |instruction, i| {
+                const marker = struct {
+                    fn mark(values: []bool, value: Ir.ValueId, progress: *bool) void {
+                        if (!values[@backingInt(value)]) {
+                            values[@backingInt(value)] = true;
+                            progress.* = true;
+                        }
+                    }
+                }.mark;
+                switch (instruction.op) {
+                    .local_store => |store| if (escaped[@backingInt(store.slot)]) {
+                        marker(escaped, store.value, &changed);
+                    },
+                    .field_store => |store| if (escaped[@backingInt(store.slot)]) {
+                        marker(escaped, store.value, &changed);
+                    },
+                    else => {},
+                }
+                if (!escaped[i]) continue;
+                switch (instruction.op) {
+                    .local_slot, .local_load, .array_readonly, .value_clone, .array_clone => |value| marker(escaped, value, &changed),
+                    .record_init, .array_literal => |values| for (values) |value| marker(escaped, value, &changed),
+                    .field_read, .union_payload, .union_tag => |field| marker(escaped, field.base, &changed),
+                    .array_index => |element| marker(escaped, element.array, &changed),
+                    .union_init => |variant| if (variant.payload) |value| marker(escaped, value, &changed),
+                    .array_set => |store| {
+                        marker(escaped, store.array, &changed);
+                        marker(escaped, store.value, &changed);
+                    },
+                    .branch => |branch| {
+                        marker(escaped, branch.then_value, &changed);
+                        if (branch.else_value) |value| marker(escaped, value, &changed);
+                    },
+                    .loop => |loop| {
+                        if (loop.else_value) |value| marker(escaped, value, &changed);
+                        for (body.instructions[loop.condition_start..i], loop.condition_start..) |candidate, index| {
+                            if (candidate.op != .loop_break or Ir.enclosingLoop(body, index) != i) continue;
+                            if (candidate.op.loop_break) |value| marker(escaped, value, &changed);
+                        }
+                    },
+                    else => {},
+                }
+            }
+        }
+        return escaped;
+    }
+
     fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool) ProducerError!AccessProducer {
         const edges = try ControlFlow.build(allocator, body);
         defer allocator.free(edges);
@@ -594,6 +651,8 @@ pub const AccessProducer = struct {
         defer if (starts) |resolved| allocator.free(resolved);
         try validateBorrowClones(body, ownership);
         try validateTemporaryMoves(allocator, ir, ownership, body, edges, starts);
+        const escaping = try escapingValues(allocator, body);
+        defer allocator.free(escaping);
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
@@ -873,7 +932,7 @@ pub const AccessProducer = struct {
                 },
                 .closure_init => |closure| {
                     if (summarizing) return error.UnsupportedOwnershipOperation;
-                    var summary = try CaptureSummary.init(allocator, ir, ownership, closure.function);
+                    var summary = try CaptureSummary.initMode(allocator, ir, ownership, closure.function, escaping[i]);
                     defer summary.deinit();
                     const target = ir.getFunction(closure.function).?;
                     for (closure.captures, summary.modes, target.captures) |value, mode, capture| switch (mode) {
@@ -1064,6 +1123,14 @@ pub const CaptureSummary = struct {
     }
 
     pub fn init(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId) ProducerError!CaptureSummary {
+        return initMode(allocator, ir, ownership, id, false);
+    }
+
+    pub fn initEscaping(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId) ProducerError!CaptureSummary {
+        return initMode(allocator, ir, ownership, id, true);
+    }
+
+    fn initMode(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId, escaping: bool) ProducerError!CaptureSummary {
         const function = ir.getFunction(id) orelse return error.InvalidFunctionId;
         const body = function.body orelse return error.MissingFunctionBody;
         var producer = try AccessProducer.initInner(allocator, ir, ownership, body, id, true);
@@ -1093,6 +1160,13 @@ pub const CaptureSummary = struct {
                 }
             }
         }
+        if (escaping) for (self.modes, function.captures) |*mode, capture| {
+            const facts = ownership.get(capture.ty);
+            // Provisional escape-based capture inference: move an owned value,
+            // never turn a borrowed referent or shared mutable cell into an owner.
+            if (mode.* == .shared and !capture.mutable and !facts.shared_borrows and !facts.exclusive_borrows and facts.transfer() == .move)
+                mode.* = .owned;
+        };
         for (self.modes) |mode| if (mode == .owned or mode == .exclusive) {
             self.transfer = .move;
             self.cloneable = false;
@@ -1410,6 +1484,82 @@ fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected:
         return error.ExpectedProducerError;
     }
     return error.MissingMain;
+}
+
+test "escaping capture ownership producer moves readonly owners into reusable closures" {
+    for ([_][]const u8{
+        "let main: (items: []int) -> () -> uint = () { @len(items) }",
+        "let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\nget}",
+        "let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\n@println(get(), get())\nget}",
+        "let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\nreturn get}",
+        "let main: (a: []int, b: []int, flag: bool) -> () -> uint = if flag {() -> uint {@len(a)}} else {() -> uint {@len(b)}}",
+        "let main: (items: []int) -> () -> uint = loop {break () -> uint {@len(items)}}",
+        "let Holder = struct {get: () -> uint,}\nlet main: (items: []int) -> Holder = Holder.[get = () -> uint {@len(items)}]",
+        "let main: (items: []int) -> []() -> uint = [() -> uint {@len(items)}]",
+    }) |source| try testOwnerBorrowSource(source, null);
+    try testOwnerBorrowSource("let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\n@println(items)\nget}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\n@clone(get)}", error.UnclonableClosure);
+    try testProducerError(std.testing.allocator, "let main: () -> () -> uint = {let mut items = [1]\n() -> uint {@len(items)}}", error.UnsupportedOwnershipOperation);
+    var module = try Module.init(std.testing.allocator, "escaping-borrow.nov", "let main: (items: &[int]) -> () -> uint = () { @len(items) }");
+    defer module.deinit();
+    var sema = try Lowering.lower(&module);
+    defer sema.deinit();
+    try std.testing.expect(!sema.lowering_complete and module.hasErrors());
+}
+
+fn testEscapingCaptureAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const count = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
+    const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = count } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.array}, .result = callback } });
+    const closure = try t.ir.addFunction("escaped_length", callback, span);
+    t.ir.functions.items[@backingInt(closure)].is_closure = true;
+    t.ir.functions.items[@backingInt(closure)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(closure, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(0) } },
+    }, @fromBackingInt(1));
+    const factory = try t.ir.addFunction("factory", signature, span);
+    try t.ir.publishFunctionBody(factory, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = closure, .captures = &.{@fromBackingInt(2)} } } },
+        .{ .ty = callback, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } },
+        .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .return_value = @fromBackingInt(5) } },
+    }, @fromBackingInt(6));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var borrowed = try CaptureSummary.init(allocator, &t.ir, &ownership, closure);
+    defer borrowed.deinit();
+    try std.testing.expectEqual(CaptureMode.shared, borrowed.modes[0]);
+    var escaping = try CaptureSummary.initEscaping(allocator, &t.ir, &ownership, closure);
+    defer escaping.deinit();
+    try std.testing.expectEqual(CaptureMode.owned, escaping.modes[0]);
+    try std.testing.expectEqual(Ownership.Transfer.move, escaping.transfer);
+    try std.testing.expect(!escaping.one_shot and !escaping.cloneable);
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, factory);
+    defer produced.deinit();
+    const callable = produced.callables.get(produced.values[3].?).?;
+    try std.testing.expectEqual(Ownership.Transfer.move, callable.transfer);
+    try std.testing.expect(!callable.one_shot and !callable.cloneable);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(factory, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(factory).?.move_assertions.?;
+    {
+        errdefer std.debug.assert(retained.accesses.ptr == t.ir.getFunction(factory).?.move_assertions.?.accesses.ptr);
+        try t.ir.setMoveAssertions(factory, assertions);
+    }
+    try t.ir.verify();
+}
+
+test "escaping capture ownership producer publication reusable ownership and OOM" {
+    try testEscapingCaptureAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testEscapingCaptureAllocation, .{});
 }
 
 test "callback parameter ownership producer uses inferred calls without copy permission" {

@@ -47,9 +47,13 @@ identity/environment, subject to borrow lifetimes; closures with exclusive
 borrowed captures remain unclonable. Create another owning closure from explicitly
 cloned captures instead. Deep-cloning a closure's owned captures into an independent
 environment is deferred as an unaccepted proposal, not current behavior.
-These rules also apply to helpers such as `std.fn.const(array)`. Escaping borrowed
-captures and explicit capture-by-move syntax remain separate design work; no new
-capture syntax is approved.
+These rules also apply to helpers such as `std.fn.const(array)`. Provisionally,
+escape analysis may promote readonly owned captures into owning moves when a
+closure outlives their owner. Nonescaping captures retain use-based borrowing.
+Borrowed inputs must not silently become owned/cloned referents. Inferred callable
+capabilities and escape-based ownership are intentionally revisitable when traits
+and explicit capture control are designed; no explicit capture syntax is approved.
+Escaping borrowed-capture lifetime contracts remain separate design work.
 
 Implementation staging: ownership classification first, then CFG-aware
 moves/reinitialization and one-shot calls, borrow/capture lifetime integration,
@@ -758,13 +762,28 @@ inference tests pass in ReleaseSafe, and all 137 IR and 48 borrow tests pass in
 ReleaseSafe. Executable build, formatting and diff checks pass. No source ownership
 switch is enabled.
 
-Next genuine design boundary: escaping closures that only read owned captures.
-For example, `let make: (items: []int) -> () -> uint = () { @len(items) }` would
-infer a shared borrow from use alone, but its local owner cannot remain borrowed
-after return. Decide whether escape analysis should promote such captures to owning
-moves automatically, or reject them pending explicit capture control. Borrowed
-inputs must not silently become owned/cloned referents. Escaping-capture promotion
-is not approved by the callback-capability inference decision.
+Approved provisionally, escaping readonly owned captures: a returned closure such
+as `let make: (items: []int) -> () -> uint = () { @len(items) }` now promotes its
+owned capture into a move in the staged producer. Owning the environment does not
+make it one-shot: readonly invocation remains reusable, but assignment transfers
+ownership and cloning rejects. Both this inference and callback capabilities must
+be revisited with the eventual trait and explicit-capture design.
+
+A conservative backward escape analysis follows returned values through local
+transport/replacement, branches/loop yields, array/record/union construction and
+supported projections. It promotes only supported readonly owned captures without
+borrowed components or shared mutable capture cells. Nonescaping use-based capture
+inference is unchanged; borrowed inputs are not cloned or converted into owners.
+Interprocedural returned-closure flow, callback-valued captures, escaping borrowed
+lifetimes and mutable capture-cell migration remain unsupported. No source ownership
+switch is enabled.
+
+Two source/IR tests cover direct/aliased/explicit/conditional/loop/aggregate returns,
+repeated calls before return, moved original owners, unclonable owning environments,
+borrowed/mutable rejection, publication/reverification, atomic replacement and
+exhaustive allocation failures. All 86 MoveCheck-filtered tests pass in
+Debug/ReleaseSafe, all 3 inference tests pass in ReleaseSafe, and all 137 IR and
+48 borrow tests pass in ReleaseSafe. Executable build, formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
