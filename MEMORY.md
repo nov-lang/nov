@@ -683,12 +683,26 @@ pass in Debug/ReleaseSafe; all 48 borrow tests and 137 IR tests pass in ReleaseS
 Executable build, formatting and diff checks pass. No source ownership switch is
 enabled.
 
-Pending design decision for higher-order ownership: plain function signatures do
-not yet express whether an unknown callback can be called once, repeatedly or cloned.
-`std.fn.apply` calls once, whereas `std.array.map` requires repeatability. Either
-infer these requirements from function bodies and retain them as checked API metadata,
-or require explicit callable categories/constraints. Do not silently assume unknown
-callbacks are reusable or copyable. The exact higher-order contract is not approved.
+Approved higher-order contract direction: infer callable requirements from bodies
+without adding function-type modifiers. Preserve requirements as checked metadata
+when functions are passed/stored; explicit constraints, if needed later, belong in
+the planned trait system. Reusability is distinct from copyability and cloning.
+Unknown callback flow must never be assumed reusable or copyable.
+
+`src/CallbackRequirements.zig` now snapshots per-parameter invocation counts
+(never/at-most-once/repeatable), cloning requirements and unresolved flow. CFG path
+maxima distinguish mutually exclusive calls from sequential or loop-carried calls.
+Requirements propagate to a fixed point through known callable targets, including
+stored helper functions and recursion, using existing `CallableFlow` analysis.
+Callback escapes, unsupported aliases, indirect higher-order arguments and reuse
+after owning forwarding remain unresolved rather than receiving false permission.
+Rebuild snapshots after IR mutation; contracts are not source enforcement yet.
+
+Three owning tests cover source cases, clone/escape behavior, path counts, helper
+propagation, recursive convergence, stale snapshots and exhaustive allocation
+failures. They pass in Debug/ReleaseSafe, and build discovery passes 4/4 including
+its root. Executable build, formatting and diff checks pass. The next step connects
+inferred requirements to staged callback argument validation.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

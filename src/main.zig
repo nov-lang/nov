@@ -4,6 +4,7 @@ const Ast = @import("Ast.zig");
 const Ir = @import("Ir.zig");
 const Ownership = @import("Ownership.zig");
 const MoveCheck = @import("MoveCheck.zig");
+const CallbackRequirements = @import("CallbackRequirements.zig");
 const TypeResolver = @import("TypeResolver.zig");
 const GenericFunctions = @import("GenericFunctions.zig");
 const TypeAliases = @import("TypeAliases.zig");
@@ -1136,6 +1137,7 @@ test {
     _ = Ir;
     _ = Ownership;
     _ = MoveCheck;
+    _ = CallbackRequirements;
     _ = Module;
     _ = Dependencies;
     _ = TypeResolver;
