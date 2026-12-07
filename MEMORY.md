@@ -915,6 +915,28 @@ borrowed callable aggregate storage and general escaping-borrow lifetimes remain
 unsupported. Revisit immutable-binding invocation and inferred capabilities with
 the trait/explicit-capture redesign; no callable modifier syntax was added.
 
+Readonly captures of mutable local cells now use shared closure loans. Such
+closures and their explicit clones may coexist with ordinary reads and other shared
+readers. Replacement/mutation and exclusive capture acquisition remain blocked until
+every derived reader's last use; exclusive access can then be acquired normally.
+Capturing a mutable binding does not itself make invocation exclusive when the body
+only reads it. Escaping mutable cells still reject with `EscapingBorrowedCapture`.
+
+Two source/IR tests cover shared readers, clones, shared/exclusive conflicts in both
+creation orders, last-use release, array-handle rebinding, escaping rejection,
+readonly metadata persistence, reverification and exhaustive allocation failures.
+All 101 MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 137 IR and 48 borrow
+tests, 3 inference tests and the closure-flow test pass in ReleaseSafe. Executable
+build, formatting and diff checks pass. Source ownership semantics remain staged.
+
+Next mutable-escape choice: an owning mutable environment could satisfy the owned-only
+escape rule, but the object transferred into it is not settled. Copying a copyable
+capture value (like Rust move captures) would detach a mutable counter from its
+original binding. Transferring the binding's storage cell instead would preserve its
+identity but make the original binding unusable, even for scalar contents. Keeping
+these environments unsupported until explicit capture control is designed is also
+an option. Do not silently choose copy-versus-cell ownership from escape analysis.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

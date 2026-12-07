@@ -1026,7 +1026,6 @@ pub const AccessProducer = struct {
                             try self.consume(value);
                         },
                         .shared => {
-                            if (capture.mutable) return error.UnsupportedOwnershipOperation;
                             if (escaping[i]) return error.EscapingBorrowedCapture;
                             try self.read(at, value);
                             try self.closure_loans.append(allocator, .{ .origin = at, .owner = self.values[@backingInt(value)].? });
@@ -1644,6 +1643,70 @@ test "copy load ownership producer snapshots read at evaluation time under OOM" 
     try testOwnerBorrowSource("let R = struct {n: int,}\nlet main: () = {let mut r = R.[n = 1]\nlet saved = r\nr = R.[n = 2]\n@println(saved.n, r.n)}", null);
 }
 
+test "shared mutable cell closure loans allow reads copies and coexistence" {
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet read = () -> int {count}\nlet other = () -> int {count}\nlet copy = @clone(read)\n@println(count, read(), other(), copy())\ncount = 2\n@println(count)}", null);
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet read = () -> int {count}\ncount = 1\n@println(read())}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet read = () -> int {count}\nlet copy = @clone(read)\n@println(read())\ncount = 1\n@println(copy())}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet read = () -> int {count}\nlet increment = () {count += 1}\n@println(read())\nincrement()}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet read = () -> int {count}\n@println(read())\nlet increment = () {count += 1}\nincrement()\n@println(count)}", null);
+    try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet increment = () {count += 1}\nlet read = () -> int {count}\nincrement()\n@println(read())}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let mut values: []mut int = [1]\nlet read = () -> uint {@len(values)}\n@println(read())\nvalues = [2]\n@println(values)}", null);
+    try testProducerError(std.testing.allocator, "let main: () -> () -> int = {let mut count: int = 0\n() -> int {count}}", error.EscapingBorrowedCapture);
+}
+
+fn testSharedMutableCellAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.boolean } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const getter = try t.ir.addFunction("shared_cell_getter", callback, span);
+    t.ir.functions.items[@backingInt(getter)].is_closure = true;
+    t.ir.functions.items[@backingInt(getter)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.boolean, .mutable = true }});
+    try t.ir.publishFunctionBody(getter, &.{
+        .{ .ty = t.boolean, .span = span, .op = .{ .capture_cell = 0 }, .boxed = true },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_load = @fromBackingInt(0) } },
+    }, @fromBackingInt(1));
+    const main = try t.ir.addFunction("shared_cell_caller", signature, span);
+    try t.ir.publishFunctionBody(main, &.{
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .local_slot = @fromBackingInt(0) }, .boxed = true },
+        .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = getter, .captures = &.{@fromBackingInt(1)} } } },
+        .{ .ty = callback, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(4), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(4), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{ @fromBackingInt(5), @fromBackingInt(7) }, .newline = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+    }, @fromBackingInt(9));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var producer = try AccessProducer.initFunction(allocator, &t.ir, &ownership, main);
+    defer producer.deinit();
+    const facts = producer.callables.get(producer.values[2].?).?;
+    try std.testing.expect(!facts.exclusive and facts.borrowed and facts.cloneable);
+    try std.testing.expectEqual(Ownership.Transfer.copy, facts.transfer);
+    try std.testing.expectEqual(@as(usize, 1), producer.closure_loans.items.len);
+    try std.testing.expect(!producer.closure_loans.items[0].mutable);
+    const assertions: Ir.MoveAssertions = .{ .places = producer.places.items, .accesses = producer.accesses.items, .reference_loans = producer.reference_loans.items, .closure_loans = producer.closure_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(main, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(main).?.move_assertions.?;
+    const code = @constCast(t.ir.getFunction(main).?.body.?.instructions);
+    code[6].op = .{ .local_store = .{ .slot = @fromBackingInt(1), .value = @fromBackingInt(0) } };
+    defer code[6].op = .{ .constant = t.unit_value };
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.verify());
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.setMoveAssertions(main, assertions));
+    try std.testing.expectEqual(retained.closure_loans.ptr, t.ir.getFunction(main).?.move_assertions.?.closure_loans.ptr);
+    try std.testing.expect(!t.ir.getFunction(main).?.move_assertions.?.closure_loans[0].mutable);
+}
+
+test "shared mutable cell closure loans persist readonly permission under OOM" {
+    try testSharedMutableCellAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testSharedMutableCellAllocation, .{});
+}
+
 test "exclusive closure loan producer invokes immutable bindings and freezes owners" {
     try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet increment = () -> int {count += 1\ncount}\n@println(increment(), increment())\n@println(count)}", null);
     try testOwnerBorrowSource("let main: () = {let mut count: int = 0\nlet saved = count\nlet increment = () {count += 1}\n@println(saved)\nincrement()\n@println(count)}", null);
@@ -1936,7 +1999,7 @@ test "escaping capture ownership producer moves readonly owners into reusable cl
     }) |source| try testOwnerBorrowSource(source, null);
     try testOwnerBorrowSource("let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\n@println(items)\nget}", .use_after_move);
     try testProducerError(std.testing.allocator, "let main: (items: []int) -> () -> uint = {let get = () -> uint {@len(items)}\n@clone(get)}", error.UnclonableClosure);
-    try testProducerError(std.testing.allocator, "let main: () -> () -> uint = {let mut items = [1]\n() -> uint {@len(items)}}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let main: () -> () -> uint = {let mut items = [1]\n() -> uint {@len(items)}}", error.EscapingBorrowedCapture);
     var module = try Module.init(std.testing.allocator, "escaping-borrow.nov", "let main: (items: &[int]) -> () -> uint = () { @len(items) }");
     defer module.deinit();
     var sema = try Lowering.lower(&module);
