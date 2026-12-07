@@ -2085,6 +2085,97 @@ const ReferenceFlow = struct {
     }
 };
 
+/// Resolves loaded local capabilities only when reaching provenance names one
+/// reservation with one activation. The caller owns the instruction-indexed table.
+pub fn uniqueReferenceStarts(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize) Ir.VerifyError![]?Ir.ValueId {
+    var flow = try ReferenceFlow.init(allocator, body, edges);
+    defer flow.deinit();
+    const starts = try allocator.alloc(?Ir.ValueId, body.instructions.len);
+    @memset(starts, null);
+    for (body.instructions, 0..) |instruction, i| {
+        if (instruction.op != .reference_load or !flow.reachable[i]) continue;
+        var origin: ?usize = null;
+        var ambiguous = false;
+        for (flow.origin_ids, 0..) |id, candidate| {
+            if (id == body.instructions.len or !flow.origins.row(i).has(id)) continue;
+            if (origin != null) {
+                ambiguous = true;
+                break;
+            }
+            origin = candidate;
+        }
+        if (ambiguous or origin == null) continue;
+        var start: ?Ir.ValueId = null;
+        for (body.instructions, 0..) |activation, candidate| {
+            if (activation.op != .borrow_start or @backingInt(activation.op.borrow_start.reservation) != origin.?) continue;
+            if (start != null) {
+                ambiguous = true;
+                break;
+            }
+            start = @fromBackingInt(@intCast(candidate));
+        }
+        if (!ambiguous) starts[i] = start;
+    }
+    return starts;
+}
+
+fn testUniqueReferenceStarts(allocator: std.mem.Allocator) !void {
+    var ir = Ir.init(allocator);
+    defer ir.deinit();
+    const integer = try ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const array = try ir.internType(.{ .array = .{ .child = integer, .mutable = false } });
+    const unit = try ir.internType(.void);
+    const boolean = try ir.internType(.boolean);
+    const yes = try ir.internConstant(.{ .ty = boolean, .value = .{ .boolean = true } });
+    const empty = try ir.internConstant(.{ .ty = unit, .value = .void });
+    for ([_]bool{ false, true }) |loop| {
+        var code = [_]Ir.Instruction{
+            readonlyInstruction(array, .{ .array_literal = &.{} }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(0) }),
+            readonlyInstruction(array, .{ .array_literal = &.{} }),
+            readonlyInstruction(array, .{ .local_slot = sharedTestId(2) }),
+            readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(1) }),
+            readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(4), .index = null, .mutable = false } }),
+            readonlyInstruction(unit, .{ .reference_slot = sharedTestId(5) }),
+            readonlyInstruction(unit, .{ .reference_load = sharedTestId(6) }),
+            readonlyInstruction(unit, .{ .borrow_reserve = sharedTestId(3) }),
+            readonlyInstruction(unit, .{ .borrow_start = .{ .reservation = sharedTestId(8), .index = null, .mutable = false } }),
+            readonlyInstruction(boolean, .{ .constant = yes }),
+            readonlyInstruction(unit, .{ .reference_rebind = .{ .slot = sharedTestId(6), .borrow = sharedTestId(9) } }),
+            readonlyInstruction(unit, .{ .reference_load = sharedTestId(6) }),
+            readonlyInstruction(unit, .{ .constant = empty }),
+            readonlyInstruction(unit, if (loop)
+                .{ .loop = .{ .condition_start = 10, .body_start = 11, .condition = sharedTestId(10), .body = sharedTestId(12), .else_start = 13, .else_value = sharedTestId(13) } }
+            else
+                .{ .branch = .{ .condition = sharedTestId(10), .then_start = 11, .else_start = 13, .then_value = sharedTestId(12), .else_value = sharedTestId(13) } }),
+            readonlyInstruction(unit, .{ .reference_load = sharedTestId(6) }),
+            readonlyInstruction(unit, .{ .constant = empty }),
+        };
+        const body: Ir.Body = .{ .instructions = &code, .result = sharedTestId(16) };
+        const edges = try ControlFlow.build(allocator, body);
+        defer allocator.free(edges);
+        const starts = try uniqueReferenceStarts(allocator, body, edges);
+        defer allocator.free(starts);
+        try std.testing.expectEqual(@as(?Ir.ValueId, sharedTestId(5)), starts[7]);
+        try std.testing.expectEqual(@as(?Ir.ValueId, sharedTestId(9)), starts[12]);
+        try std.testing.expect(starts[15] == null);
+        code[15].op = .{ .reference_rebind = .{ .slot = sharedTestId(6), .borrow = sharedTestId(9) } };
+        code[16].op = .{ .reference_load = sharedTestId(6) };
+        const restored = try uniqueReferenceStarts(allocator, body, edges);
+        defer allocator.free(restored);
+        try std.testing.expectEqual(@as(?Ir.ValueId, sharedTestId(9)), restored[16]);
+        code[13].op = .{ .borrow_start = .{ .reservation = sharedTestId(8), .index = null, .mutable = false } };
+        const ambiguous = try uniqueReferenceStarts(allocator, body, edges);
+        defer allocator.free(ambiguous);
+        try std.testing.expect(ambiguous[12] == null and ambiguous[16] == null);
+    }
+}
+
+test "reference reaching starts distinguish definite targets merges snapshots and activations under OOM" {
+    try testUniqueReferenceStarts(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testUniqueReferenceStarts, .{});
+}
+
 fn referenceOwnerOverlaps(body: Ir.Body, places: []const MoveCheck.Place, loan: MoveCheck.ReferenceLoan, accessed: usize) bool {
     if (!MoveCheck.placesOverlap(places, loan.owner, accessed)) return false;
     var selected = false;

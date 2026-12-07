@@ -591,6 +591,28 @@ allocation failures. All 73 MoveCheck-filtered tests pass in Debug/ReleaseSafe;
 all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build,
 formatting and diff checks pass.
 
+Definite-target reference rebinding in CFG: borrowed clones now reuse the borrow
+checker's reaching-origin analysis to resolve a loaded local reference when every
+reachable predecessor agrees on one reservation with one activation. Branch-local
+rebinds, definite overwrites after merges and per-iteration rebinds can therefore
+clone whole values/struct fields without guessing the selected owner. Loaded SSA
+snapshots retain their earlier target. Ambiguous owners or activations reject;
+this is not general path-dependent multi-owner clone flow.
+
+`BorrowCheck.uniqueReferenceStarts` returns an owned instruction-indexed table,
+sharing the existing `ReferenceFlow` proof rather than maintaining a second CFG
+solver. The producer allocates it only for functions containing rebinding. Temporary
+move-out and indexed capture-effect restrictions remain unchanged; no source
+ownership switch is enabled.
+
+A new source test covers definite branch/loop/field targets, released owners,
+backedge moves, ambiguous loop targets and callable policies. A borrow-checker test
+covers branch/loop joins, retained snapshots, definite overwrites, ambiguous
+activations and exhaustive allocation failures. Existing publication/OOM tests
+exercise the integrated table. All 74 MoveCheck-filtered tests pass in
+Debug/ReleaseSafe; all 48 borrow tests and 136 IR tests pass in ReleaseSafe.
+Executable build, formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

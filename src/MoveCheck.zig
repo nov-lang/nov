@@ -40,14 +40,14 @@ pub const ReferenceLoan = struct { origin: Ir.ValueId, owner: usize };
 /// Resolve only stable local whole-target references. Rebinding requires a
 /// program-point alias proof and is deliberately outside temporary moves.
 pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
-    return localTarget(body, value, true);
+    return localTarget(body, value, true, null);
 }
 
 const LocalTarget = struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId };
 
 // Non-consuming clones may resolve straight-line reference loads at their exact
 // definition point. Temporary moves still require a stable whole mutable target.
-fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool) ?LocalTarget {
+fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const ?Ir.ValueId) ?LocalTarget {
     var rebound = false;
     var regions = false;
     for (body.instructions) |instruction| switch (instruction.op) {
@@ -55,7 +55,7 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool) ?LocalTarget {
         .branch, .loop, .short_circuit, .loop_break, .loop_continue => regions = true,
         else => {},
     };
-    if (rebound and (moving or regions)) return null;
+    if (rebound and (moving or (regions and starts == null))) return null;
     var current = value;
     var remaining = body.instructions.len;
     while (remaining > 0) : (remaining -= 1) {
@@ -63,6 +63,10 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool) ?LocalTarget {
         if (index >= body.instructions.len) return null;
         switch (body.instructions[index].op) {
             .reference_load => |slot| {
+                if (starts) |resolved| {
+                    current = resolved[index] orelse return null;
+                    continue;
+                }
                 const definition = body.instructions[@backingInt(slot)].op;
                 if (definition != .reference_slot) return null;
                 current = definition.reference_slot;
@@ -444,7 +448,7 @@ pub const AccessProducer = struct {
     // This is deliberately not a CFG or alias proof. A hole may only cross
     // inert value/storage transport, and even surrounding CFG is excluded: IR
     // region instructions are not laid out in runtime execution order.
-    fn validateTemporaryMoves(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, edges: []const [2]usize) ProducerError!void {
+    fn validateTemporaryMoves(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, edges: []const [2]usize, starts: ?[]const ?Ir.ValueId) ProducerError!void {
         var borrowed_owned_values = false;
         var temporary_moves = false;
         for (body.instructions, 0..) |instruction, i| {
@@ -489,7 +493,7 @@ pub const AccessProducer = struct {
                     if (directBorrowClone(body, i) and ownership.get(instruction.ty).transfer() != .copy) {
                         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
                         if (body.instructions[@backingInt(borrow)].op != .reference_parameter) {
-                            const local = localTarget(body, borrow, false) orelse return error.UnsupportedOwnershipOperation;
+                            const local = localTarget(body, borrow, false, starts) orelse return error.UnsupportedOwnershipOperation;
                             try validateIndexedClone(body, edges, local, i);
                             // The parent proves clone safety, not a selected
                             // callable's transfer policy or record layout.
@@ -547,8 +551,14 @@ pub const AccessProducer = struct {
     fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool) ProducerError!AccessProducer {
         const edges = try ControlFlow.build(allocator, body);
         defer allocator.free(edges);
+        var rebound = false;
+        for (body.instructions) |instruction| {
+            if (instruction.op == .reference_rebind) rebound = true;
+        }
+        const starts = if (rebound) try BorrowCheck.uniqueReferenceStarts(allocator, body, edges) else null;
+        defer if (starts) |resolved| allocator.free(resolved);
         try validateBorrowClones(body, ownership);
-        try validateTemporaryMoves(allocator, ir, ownership, body, edges);
+        try validateTemporaryMoves(allocator, ir, ownership, body, edges, starts);
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
@@ -612,7 +622,7 @@ pub const AccessProducer = struct {
                         const place = if (body.instructions[@backingInt(borrow)].op == .reference_parameter)
                             self.values[@backingInt(borrow)].?
                         else selected: {
-                            const local = localTarget(body, borrow, false).?;
+                            const local = localTarget(body, borrow, false, starts).?;
                             self.projected.items[i] = body.instructions[@backingInt(local.start)].op.borrow_start.index != null;
                             var target = self.values[@backingInt(local.owner)].?;
                             for (body.instructions[@backingInt(local.start)].op.borrow_start.path) |field| {
@@ -1921,6 +1931,19 @@ test "borrow clone rebound source resolves each loaded target without moving own
     try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\np = &b\nlet moved = b\nlet copy = @clone(p.*)\n@println(copy, moved)}", .use_after_move);
     try testProducerError(std.testing.allocator, "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet n = 2\nlet g = () -> []int {[n]}\nlet a = [f]\nlet b = [g]\nlet mut p = &a\nlet copy = @clone(p.*)\np = &b\n}", error.UnclonableClosure);
     try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nif flag {p = &b}\nlet copy = @clone(p.*)\n}", error.UnsupportedOwnershipOperation);
+}
+
+test "borrow clone rebound CFG uses definite reaching targets" {
+    for ([_][]const u8{
+        "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nif flag {p = &b\nlet copy = @clone(p.*)\n@println(copy)}\n@println(a, b)}",
+        "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nif flag {p = &a}\np = &b\nlet moved = a\nlet copy = @clone(p.*)\n@println(copy, moved, b)}",
+        "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nloop flag {p = &b\nlet copy = @clone(p.*)\n@println(copy)}\n@println(a, b)}",
+        "let R = struct {a: []int, b: []int,}\nlet main: (flag: bool) = {let r = R.[a = [1], b = [2]]\nlet mut p = &r.a\nloop flag {p = &r.b\nlet copy = @clone(p.*)\n@println(copy)}\np = &r.b\nlet moved = r.a\nlet copy = @clone(p.*)\n@println(copy, moved)}",
+        "let main: (flag: bool) = {let owned = [1]\nlet f = () -> []int {owned}\nlet n = 2\nlet g = () -> []int {[n]}\nlet a = [f]\nlet b = [g]\nlet mut p = &a\nloop flag {p = &b\nlet copy = @clone(p.*)\n@println(@len(copy))}}",
+    }) |source| try testOwnerBorrowSource(source, null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nloop flag {p = &b\nlet copy = @clone(p.*)\nlet moved = b\n@println(copy, moved)}}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nloop flag {let copy = @clone(p.*)\np = &b\n@println(copy)}}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let owned = [1]\nlet f = () -> []int {owned}\nlet n = 2\nlet g = () -> []int {[n]}\nlet a = [f]\nlet b = [g]\nlet mut p = &b\nif flag {p = &a\nlet copy = @clone(p.*)\n}}", error.UnclonableClosure);
 }
 
 fn testReboundCloneAllocation(allocator: std.mem.Allocator) !void {
