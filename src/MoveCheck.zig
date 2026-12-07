@@ -754,6 +754,9 @@ pub const AccessProducer = struct {
                 },
                 .borrow_reserve => |owner| {
                     const place = self.values[@backingInt(owner)] orelse return error.UnsupportedOwnershipOperation;
+                    if (self.callables.get(place)) |facts| {
+                        if (facts.borrowed) return error.UnsupportedOwnershipOperation;
+                    }
                     try self.event(at, place, .address);
                     try self.reference_loans.append(allocator, .{ .origin = at, .owner = place });
                     continue;
@@ -1817,6 +1820,11 @@ test "local closure loan producer handles CFG and transitive captures" {
     const factory = "let make: (items: []int) -> () -> uint = () { @len(items) }\n";
     try testOwnerBorrowSource(factory ++ "let main: () = {let get = make([1])\nlet outer = () -> uint {get()}\nlet moved = get\n@println(outer(), moved())}", .borrowed);
     try testOwnerBorrowSource(factory ++ "let main: () = {let get = make([1])\nlet outer = () -> uint {get()}\n@println(outer())\nlet moved = get\n@println(moved(), moved())}", null);
+}
+
+test "local closure loan producer rejects untracked function reference carriers" {
+    try testProducerError(std.testing.allocator, "let inspect: (f: &() -> uint, n: int) = {@println(f.*(), n)}\nlet main: () = {let items = [1]\nlet get = () -> uint {@len(items)}\ninspect(&get, {let moved = items\n@println(moved)\n0})}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet get = () -> uint {@len(items)}\nlet p = &get\n}", error.UnsupportedOwnershipOperation);
 }
 
 test "local closure loan producer follows rebinding and loaded argument snapshots" {

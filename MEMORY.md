@@ -941,6 +941,14 @@ and cloning a reader before return. Each rejects with `EscapingBorrowedCapture` 
 the staged producer rather than silently detaching or transferring a mutable cell.
 This does not activate the replacement source ownership model.
 
+Borrowed callable reference-carrier guard: taking a reference to a locally borrowed
+closure now rejects in the staged producer. Current closure provenance tracks value
+carriers, not reference arguments; accepting `inspect(&get, later_effect())` could
+otherwise end a capture loan before the referenced callback is invoked. Owned
+callable references remain subject to existing owner/reference checks. A source
+regression covers delayed argument effects and plain reference creation and passes
+in Debug/ReleaseSafe. No source ownership activation or runtime change is introduced.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
