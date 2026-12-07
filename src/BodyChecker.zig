@@ -14805,6 +14805,30 @@ test "reference parameters reject aliasing replacement qualifiers and escapes un
     }
 }
 
+test "escaping borrowed closures stay unsupported until lifetime contracts exist" {
+    for ([_][]const u8{
+        "let make:(items:&[int])->()->uint=()->uint{@len(items)}",
+        "let make:(items:&[]int)->()->uint=()->uint{@len(items.*)}",
+        "let make:(value:&int)->()->int=()->int{value.*}",
+        "let make:()->()->uint={let items=[1]\nlet view=items[..]\n()->uint{@len(view)}}",
+        "let make:(items:&[int])->()->uint={let read=()->uint{@len(items)}\n()->uint{read()}}",
+    }) |source| {
+        var module = try Module.init(std.testing.allocator, "escaping-borrowed-closure.nov", source);
+        defer module.deinit();
+        var analysis = try Lowering.lower(&module);
+        defer analysis.deinit();
+        try std.testing.expect(!analysis.lowering_complete and module.hasErrors());
+        try std.testing.expectEqual(Module.Diagnostic.Tag.unsupported_borrow, module.diagnostics.items[0].tag);
+        try std.testing.expect(module.diagnostics.items[0].related != null);
+    }
+    // Explicit detachment outside the closure produces an ordinary owned capture.
+    var module = try Module.init(std.testing.allocator, "owned-closure.nov", "let make:(items:&[int])->()->uint={let owned=@clone(items)\n()->uint{@len(owned)}}");
+    defer module.deinit();
+    var analysis = try Lowering.lower(&module);
+    defer analysis.deinit();
+    try std.testing.expect(analysis.lowering_complete and !module.hasErrors());
+}
+
 fn testZipBody(allocator: std.mem.Allocator, body: []const u8, diagnostic: ?Module.Diagnostic.Tag) !void {
     const source = try std.fmt.allocPrint(allocator, "let f:()={{\n{s}\n}}", .{body});
     defer allocator.free(source);

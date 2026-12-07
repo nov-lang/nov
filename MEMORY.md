@@ -53,7 +53,11 @@ closure outlives their owner. Nonescaping captures retain use-based borrowing.
 Borrowed inputs must not silently become owned/cloned referents. Inferred callable
 capabilities and escape-based ownership are intentionally revisitable when traits
 and explicit capture control are designed; no explicit capture syntax is approved.
-Escaping borrowed-capture lifetime contracts remain separate design work.
+For now, escaping closures must own their captures (or copy ordinary copyable
+values). Returning closures that retain views/references remains unsupported until
+lifetime/trait contracts are designed. Explicitly clone a borrowed value into owned
+storage before capture when a detached snapshot is intended. This restriction does
+not preclude local nonescaping borrowed closures.
 
 Implementation staging: ownership classification first, then CFG-aware
 moves/reinitialization and one-shot calls, borrow/capture lifetime integration,
@@ -827,13 +831,18 @@ MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 3 inference tests, 137 I
 tests and 48 borrow tests pass in ReleaseSafe. Executable build, formatting and
 diff checks pass.
 
-Next lifetime-interface decision: whether ordinary function types may describe
-returned closures with borrowed captures using inferred lifetime dependencies, or
-whether escaping closures must own their captures until explicit lifetime/trait
-contracts are designed. A factory accepting `&[int]` and returning a closure reading
-that view cannot convert the view into owned storage. Inferred borrowing would
-require the caller to keep the owner frozen until every derived closure's last use.
-No returned-borrowed-closure contract is approved by automatic owned-capture promotion.
+Approved interim lifetime boundary: escaping closures must own their captures
+until explicit lifetime/trait contracts are designed. Retaining a borrowed view or
+reference in a returned closure remains unsupported; no inferred returned-closure
+lifetime dependency is introduced. Explicit `@clone` before capture may detach an
+owned snapshot, but the compiler must never insert that copy silently. Local
+nonescaping borrowed environments remain independent implementation work.
+
+A frontend regression covers borrowed views, array/scalar references, local slices
+and transitive returned environments, checking `unsupported_borrow` and related
+owner spans. An explicit-clone positive case confirms owned detachment still works.
+The focused test passes in Debug/ReleaseSafe. Existing frontend rejection already
+enforced this boundary; no runtime behavior was changed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
