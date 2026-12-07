@@ -887,6 +887,34 @@ copied records, publication and reverification. All 96 MoveCheck-filtered tests 
 in Debug/ReleaseSafe. Executable build, formatting and diff checks pass. Exclusive
 closure loans are the next implementation step; no source ownership switch is enabled.
 
+Local exclusive closure loans now implement the provisional invocation rule:
+`let increment = () { count += 1 }` may be called repeatedly without making the
+closure binding mutable. The environment borrows the mutable capture exclusively;
+the closure remains non-copyable and unclonable. Calls carry exclusive receiver
+effects, so nested wrappers infer the same permission instead of borrowing a
+mutating callback readonly. Moving the closure transfers its loan normally.
+
+Closure-loan metadata preserves a per-owner mutable bit. Exclusive loans freeze
+reads/copies as well as writes/moves, including evaluation-time snapshots and
+non-copyable descriptor loads. Shared loans retain their previous readonly behavior.
+Saved copyable values from before loan creation remain independent, and original
+owners become accessible after the last invocation. Supported callback helpers may
+own and repeatedly invoke an exclusive environment without assuming copy permission.
+
+Three source/IR tests cover immutable callable bindings, repeated calls, argument
+order, saved snapshots, owner reads/writes, competing acquisitions, last-use release,
+moves/cloning, nested callbacks, helper contracts, array mutation, escaping rejection,
+metadata persistence, reverification and exhaustive allocation failures. All 99
+MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 137 IR and 48 borrow tests,
+3 inference tests and the closure-flow test pass in ReleaseSafe. Executable build,
+formatting and diff checks pass.
+
+This remains staged ownership checking, not source activation. Escaping mutable
+capture cells, mutable callback cells, readonly captures of shared mutable cells,
+borrowed callable aggregate storage and general escaping-borrow lifetimes remain
+unsupported. Revisit immutable-binding invocation and inferred capabilities with
+the trait/explicit-capture redesign; no callable modifier syntax was added.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
