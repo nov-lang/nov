@@ -1,5 +1,5 @@
-//! Local callable-environment provenance and last-use liveness. Mutable slots
-//! have strong updates; loaded SSA values retain their earlier environment.
+//! Local callable-environment provenance through functions and inline records.
+//! Slots have strong updates; loaded SSA values retain their earlier environment.
 const std = @import("std");
 const Ir = @import("Ir.zig");
 const ViewFlow = @import("ViewFlow.zig");
@@ -44,11 +44,13 @@ fn allocate(allocator: std.mem.Allocator, rows: usize, width: usize) ![]u64 {
     return data;
 }
 fn callable(ir: *const Ir, body: Ir.Body, value: Ir.ValueId) bool {
-    return ir.getType(body.instructions[@backingInt(value)].ty).? == .function;
+    const ty = ir.getType(body.instructions[@backingInt(value)].ty).?;
+    return ty == .function or (ty == .record and !ty.record.tagged);
 }
 
-/// The body must be structurally verified. Borrowed callable storage inside
-/// aggregates is deliberately not covered by this direct-callable flow.
+/// The body must be structurally verified. Inline records conservatively carry
+/// all field origins; borrowed array/union storage and reference carriers remain
+/// outside this proof. Member writes may not introduce new borrowed origins.
 pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: []const [2]usize) !ClosureFlow {
     const n = body.instructions.len;
     const width = (std.math.add(usize, n, 63) catch return error.OutOfMemory) / 64;
@@ -83,6 +85,12 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
             switch (instruction.op) {
                 .closure_init => |closure| for (closure.captures) |value| {
                     if (callable(ir, body, value)) changed = merge(row(origins, width, i), row(origins, width, @backingInt(value))) or changed;
+                },
+                .record_init => |values| for (values) |value| {
+                    if (callable(ir, body, value)) changed = merge(row(origins, width, i), row(origins, width, @backingInt(value))) or changed;
+                },
+                .field_read => |field| if (callable(ir, body, @fromBackingInt(@intCast(i))) and callable(ir, body, field.base)) {
+                    changed = merge(row(origins, width, i), row(origins, width, @backingInt(field.base))) or changed;
                 },
                 .value_clone => |value| if (callable(ir, body, value)) {
                     changed = merge(row(origins, width, i), row(origins, width, @backingInt(value))) or changed;
@@ -150,7 +158,14 @@ pub fn init(allocator: std.mem.Allocator, ir: *const Ir, body: Ir.Body, edges: [
                 .closure_init => |closure| for (closure.captures) |value| {
                     if (callable(ir, body, value)) set(scratch, @backingInt(value));
                 },
-                .value_clone => |value| if (callable(ir, body, value)) set(scratch, @backingInt(value)),
+                .record_init => |values| for (values) |value| {
+                    if (callable(ir, body, value)) set(scratch, @backingInt(value));
+                },
+                .field_read => |field| if (callable(ir, body, field.base)) set(scratch, @backingInt(field.base)),
+                .value_clone, .to_string => |value| if (callable(ir, body, value)) set(scratch, @backingInt(value)),
+                .print => |print| for (print.args) |value| {
+                    if (callable(ir, body, value)) set(scratch, @backingInt(value));
+                },
                 .call => |call| {
                     set(scratch, @backingInt(call.callee));
                     for (call.args) |value| if (callable(ir, body, value)) set(scratch, @backingInt(value));

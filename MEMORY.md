@@ -949,6 +949,36 @@ callable references remain subject to existing owner/reference checks. A source
 regression covers delayed argument effects and plain reference creation and passes
 in Debug/ReleaseSafe. No source ownership activation or runtime change is introduced.
 
+Borrowed callable struct storage: direct/nested inline structs now retain closure
+loan provenance through construction, whole-value copies/clones/moves, whole-slot
+replacement and field reads. Shared callback environments remain copyable under
+tracked loans; exclusive callback fields make their containers non-copyable and
+unclonable. Loaded struct snapshots retain their earlier loan roots after rebinding.
+`ClosureFlow` conservatively carries all inline field origins rather than claiming
+field-sensitive loan liveness.
+
+Guarding unsupported carriers remains essential: borrowed callable records cannot
+yet be passed to functions, borrowed by reference, inserted into arrays/unions,
+introduced by member writes or passed through custom formatting hooks. Recursive
+field-fact checks reject these paths instead of losing nested provenance. Record
+captures with callable contents remain unresolved. Scalar projections no longer
+promote unrelated callback fields as escaping; real callable-bearing results still
+receive the existing escape analysis. Source ownership semantics remain staged.
+
+Four source/IR tests cover nested records, shared copies/clones, exclusive field
+invocation, owner/result moves, whole-slot rebinding, retained snapshots, scalar
+projection, rejected carriers/hooks, publication/reverification, atomic replacement
+and exhaustive allocation failures. All 107 MoveCheck-filtered tests pass in
+Debug/ReleaseSafe; all 137 IR and 48 borrow tests, 3 inference tests and the
+closure-flow test pass in ReleaseSafe. Executable build, formatting and diff checks pass.
+
+Next capture-granularity decision: closure capture currently borrows/moves an entire
+binding even when the body only accesses a field. Decide whether to retain whole-
+binding captures until the trait/capture redesign, or adopt disjoint field capture
+(like Rust 2021), with whole-binding fallback for uses that require it. Precise field
+capture would permit moving an unused sibling while a closure borrows another field;
+this is distinct from ordinary struct field moves, which are already supported.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
