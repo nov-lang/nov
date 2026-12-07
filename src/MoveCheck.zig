@@ -438,6 +438,22 @@ pub const AccessProducer = struct {
         }
     }
 
+    fn projectedLoadPlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, value: Ir.ValueId, root: usize) ProducerError!usize {
+        var current = value;
+        var place = root;
+        while (@backingInt(current) + 1 < body.instructions.len) {
+            const next = @backingInt(current) + 1;
+            const operation = body.instructions[next].op;
+            if (operation != .field_read or operation.field_read.base != current) break;
+            var uses: usize = @intFromBool(body.result == current);
+            for (body.instructions) |instruction| uses += valueUses(instruction.op, current);
+            if (uses != 1) break;
+            place = try self.fieldPlace(ir, place, operation.field_read.index, body.instructions[next].span);
+            current = @fromBackingInt(@intCast(next));
+        }
+        return place;
+    }
+
     fn directBorrowClone(body: Ir.Body, index: usize) bool {
         if (index + 1 >= body.instructions.len) return false;
         return switch (body.instructions[index + 1].op) {
@@ -870,9 +886,10 @@ pub const AccessProducer = struct {
                 .local_load, .array_readonly => |slot| {
                     if (body.instructions[@backingInt(slot)].traversal_snapshot) try self.readSnapshot(at, slot);
                     const place = self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation;
+                    const accessed = if (instruction.op == .local_load) try self.projectedLoadPlace(ir, body, at, place) else place;
                     if (instruction.op == .local_load and try self.transferForPlace(ownership, place) == .copy) {
                         try self.readSnapshot(at, slot);
-                        try self.event(at, place, .read);
+                        try self.event(at, accessed, .read);
                         const snapshot = self.places.items.len;
                         try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span, .resolved = self.places.items[place].resolved });
                         try self.seedFacts(ir, ownership, place, snapshot, 0);
@@ -895,7 +912,7 @@ pub const AccessProducer = struct {
                         try self.readSnapshot(at, slot);
                         self.snapshots.items[i] = self.snapshots.items[@backingInt(slot)];
                     }
-                    try self.event(at, place, if (instruction.op == .local_load) .address else .read);
+                    try self.event(at, accessed, if (instruction.op == .local_load) .address else .read);
                     continue;
                 },
                 .local_store => |store| {
