@@ -704,6 +704,28 @@ failures. They pass in Debug/ReleaseSafe, and build discovery passes 4/4 includi
 its root. Executable build, formatting and diff checks pass. The next step connects
 inferred requirements to staged callback argument validation.
 
+Staged callback argument checking: known functions and closures retain a target
+whose inferred callback requirements follow local aliases, canonical struct fields
+and compatible merges/rebinding. A one-shot owning callback may be passed to a
+once-calling helper, but repeating helpers reject it with `IncompatibleCallback`;
+cloning helpers reject unclonable environments. Ordinary callback arguments still
+transfer ownership according to their actual capture policy. Reusability is never
+used as copy permission.
+
+Mixed helper requirements reject conservative merges rather than selecting a weaker
+contract. Unresolved requirements, callback parameters inside the producer, callable
+returns, borrowed environments and general higher-order flow remain unsupported.
+Contracts are checked when the producer runs; existing published move assertions
+do not yet request persistent callback-contract reverification. Source semantics
+remain staged.
+
+Three source/IR tests cover one-shot/reusable callbacks, cloning, argument moves,
+stored helper functions, struct fields, compatible/incompatible merges and writes,
+snapshot rebuilding and exhaustive allocation failures. All 83 MoveCheck-filtered
+tests pass in Debug/ReleaseSafe, all 3 callback-inference tests pass in both modes,
+and all 48 borrow tests and 137 IR tests pass in ReleaseSafe. Executable build,
+formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

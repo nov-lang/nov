@@ -30,19 +30,20 @@ allocator: std.mem.Allocator,
 offsets: []usize,
 requirements: []Requirement,
 
-pub fn init(allocator: std.mem.Allocator, ir: *const Ir) !CallbackRequirements {
+pub fn init(allocator: std.mem.Allocator, ir: *const Ir) Ir.VerifyError!CallbackRequirements {
     const offsets = try allocator.alloc(usize, ir.functions.items.len + 1);
     errdefer allocator.free(offsets);
     offsets[0] = 0;
     for (ir.functions.items, 0..) |function, i| {
         const signature = ir.getType(function.ty).?.function;
-        offsets[i + 1] = try std.math.add(usize, offsets[i], signature.params.len);
+        offsets[i + 1] = std.math.add(usize, offsets[i], signature.params.len) catch return error.OutOfMemory;
     }
     const requirements = try allocator.alloc(Requirement, offsets[offsets.len - 1]);
     errdefer allocator.free(requirements);
     @memset(requirements, .{});
     var self: CallbackRequirements = .{ .allocator = allocator, .offsets = offsets, .requirements = requirements };
-    var targets = try CallableFlow.init(allocator, ir);
+    // CallableFlow construction only fails allocation or allocation-size checks.
+    var targets = CallableFlow.init(allocator, ir) catch return error.OutOfMemory;
     defer targets.deinit();
     var changed = true;
     while (changed) {
@@ -89,6 +90,21 @@ pub fn get(self: *const CallbackRequirements, function: Ir.FunctionId, parameter
     return self.requirements[self.offsets[f] + parameter];
 }
 
+/// Whether either known target enforces the same callback capabilities. Invocation
+/// counts zero and one both admit one-shot callbacks; repeated invocation does not.
+pub fn compatible(self: *const CallbackRequirements, left: Ir.FunctionId, right: Ir.FunctionId) bool {
+    const a = @backingInt(left);
+    const b = @backingInt(right);
+    if (a + 1 >= self.offsets.len or b + 1 >= self.offsets.len) return false;
+    const x = self.requirements[self.offsets[a]..self.offsets[a + 1]];
+    const y = self.requirements[self.offsets[b]..self.offsets[b + 1]];
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| {
+        if (p.repeatable() != q.repeatable() or p.cloneable != q.cloneable or p.unresolved != q.unresolved) return false;
+    }
+    return true;
+}
+
 fn markOperands(value: anytype, origins: []const ?usize, requirements: []Requirement) void {
     const T = @TypeOf(value);
     if (T == Ir.ValueId) {
@@ -108,7 +124,7 @@ fn markOperands(value: anytype, origins: []const ?usize, requirements: []Require
     }
 }
 
-fn analyze(self: *const CallbackRequirements, ir: *const Ir, targets: *const CallableFlow, params: []const Ir.TypeId, body: Ir.Body) ![]Requirement {
+fn analyze(self: *const CallbackRequirements, ir: *const Ir, targets: *const CallableFlow, params: []const Ir.TypeId, body: Ir.Body) Ir.VerifyError![]Requirement {
     const allocator = self.allocator;
     const result = try allocator.alloc(Requirement, params.len);
     errdefer allocator.free(result);
@@ -133,7 +149,8 @@ fn analyze(self: *const CallbackRequirements, ir: *const Ir, targets: *const Cal
             };
         }
     }
-    const weights = try allocator.alloc(u2, try std.math.mul(usize, params.len, body.instructions.len));
+    const weight_count = std.math.mul(usize, params.len, body.instructions.len) catch return error.OutOfMemory;
+    const weights = try allocator.alloc(u2, weight_count);
     defer allocator.free(weights);
     @memset(weights, 0);
     const uses = try allocator.alloc(usize, params.len);
@@ -298,6 +315,9 @@ fn testContractsAllocation(allocator: std.mem.Allocator) !void {
     try std.testing.expectEqualDeep(Requirement{ .calls = 2, .unresolved = true }, inferred.get(recursive, 0));
     try std.testing.expectEqualDeep(Requirement{ .cloneable = true }, inferred.get(cloning, 0));
     try std.testing.expect(inferred.get(once, 1).unresolved);
+    try std.testing.expect(inferred.compatible(twice, forward));
+    try std.testing.expect(!inferred.compatible(once, twice));
+    try std.testing.expect(!inferred.compatible(once, cloning));
     // Snapshots are rebuilt after IR changes; older requirements are unchanged.
     const code = @constCast(ir.getFunction(twice).?.body.?.instructions);
     code[2].op = .{ .constant = empty };
