@@ -742,6 +742,30 @@ validation command timed out during the final borrow-test compilation; the remai
 checks subsequently passed separately. Executable build, formatting and diff checks
 pass. Callback parameter bodies and general higher-order flow are still staged gaps.
 
+Callback formal-body checking: supported callback parameters now receive abstract
+owning callable facts from their inferred requirements. They are conservatively
+non-copyable even when reusable; repeatability permits invocation only. A single-call
+formal is consumed on invocation, repeated-call formals remain callable, and explicit
+cloning is allowed only when inferred as a requirement. Known-helper forwarding is
+checked against these facts. Unsupported escapes/aliases and nested higher-order
+contracts remain unresolved rather than receiving fabricated targets.
+
+A new source test covers once/repeated/branch/loop invocation, cloning and forwarding.
+The callback OOM fixture now publishes and reverifies both helper and caller proofs,
+checks move classification of the abstract formal and retains caller rejection after
+helper mutation. All 84 MoveCheck-filtered tests pass in Debug/ReleaseSafe, all 3
+inference tests pass in ReleaseSafe, and all 137 IR and 48 borrow tests pass in
+ReleaseSafe. Executable build, formatting and diff checks pass. No source ownership
+switch is enabled.
+
+Next genuine design boundary: escaping closures that only read owned captures.
+For example, `let make: (items: []int) -> () -> uint = () { @len(items) }` would
+infer a shared borrow from use alone, but its local owner cannot remain borrowed
+after return. Decide whether escape analysis should promote such captures to owning
+moves automatically, or reject them pending explicit capture control. Borrowed
+inputs must not silently become owned/cloned referents. Escaping-capture promotion
+is not approved by the callback-capability inference decision.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

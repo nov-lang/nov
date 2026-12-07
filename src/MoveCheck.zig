@@ -995,7 +995,18 @@ pub const AccessProducer = struct {
                     try self.read(at, assertion.condition);
                     if (assertion.message) |message| try self.read(at, message);
                 },
-                .parameter => if (ir.getType(instruction.ty).? == .array_view) return error.UnsupportedOwnershipOperation,
+                .parameter => |parameter| {
+                    const ty = ir.getType(instruction.ty).?;
+                    if (ty == .array_view) return error.UnsupportedOwnershipOperation;
+                    if (ty == .function) {
+                        const contracts = if (self.contracts) |*inferred| inferred else return error.UnresolvedOwnership;
+                        const required = contracts.get(id orelse return error.UnresolvedOwnership, parameter);
+                        if (required.unresolved) return error.UnresolvedOwnership;
+                        // The formal owns an abstract environment. Reusability
+                        // permits calls, never copying that environment.
+                        known_callable = .{ .transfer = .move, .one_shot = !required.repeatable(), .cloneable = required.cloneable };
+                    }
+                },
                 .constant, .loop_continue, .short_circuit => {},
                 else => return error.UnsupportedOwnershipOperation,
             }
@@ -1401,6 +1412,15 @@ fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected:
     return error.MissingMain;
 }
 
+test "callback parameter ownership producer uses inferred calls without copy permission" {
+    try testOwnerBorrowSource("let main: (f: () -> []int) -> []int = f()", null);
+    try testOwnerBorrowSource("let main: (f: () -> []int) = {@println(f(), f())}", null);
+    try testOwnerBorrowSource("let main: (f: () -> []int, flag: bool) = {if flag {@println(f())} else {@println(f())}}", null);
+    try testOwnerBorrowSource("let main: (f: () -> []int, flag: bool) = {loop flag {@println(f())}}", null);
+    try testOwnerBorrowSource("let main: (f: () -> []int) = {let copy = @clone(f)\n@println(copy())}", null);
+    try testOwnerBorrowSource("let once: (f: () -> []int) = {@println(f())}\nlet main: (f: () -> []int) = once(f)", null);
+}
+
 test "callback contract ownership producer admits one shot only to compatible helpers" {
     const helpers = "let once: (f: () -> []int) = {@println(f())}\n" ++
         "let twice: (f: () -> []int) = {@println(f(), f())}\n" ++
@@ -1452,6 +1472,10 @@ fn testCallbackContractsAllocation(allocator: std.mem.Allocator) !void {
     }, @fromBackingInt(6));
     var ownership = try Ownership.init(allocator, &t.ir);
     defer ownership.deinit();
+    var helper_proof = try AccessProducer.initFunction(allocator, &t.ir, &ownership, helper);
+    defer helper_proof.deinit();
+    try std.testing.expectEqual(Ownership.Transfer.move, helper_proof.places.items[helper_proof.values[0].?].resolved.?);
+    try t.ir.setMoveAssertions(helper, .{ .places = helper_proof.places.items, .accesses = helper_proof.accesses.items, .reference_loans = helper_proof.reference_loans.items, .callback_contracts = true });
     var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, main);
     defer produced.deinit();
     try std.testing.expect(!produced.contracts.?.get(helper, 0).repeatable());
