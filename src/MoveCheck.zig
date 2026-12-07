@@ -1032,7 +1032,6 @@ pub const AccessProducer = struct {
                     }
                 },
                 .closure_init => |closure| {
-                    if (summarizing) return error.UnsupportedOwnershipOperation;
                     const target = ir.getFunction(closure.function).?;
                     const captured = try allocator.alloc(?KnownCallable, target.captures.len);
                     defer allocator.free(captured);
@@ -1043,7 +1042,7 @@ pub const AccessProducer = struct {
                             captured[index] = try self.callable(value);
                         }
                     }
-                    var summary = try CaptureSummary.initMode(allocator, ir, ownership, closure.function, escaping[i], captured);
+                    var summary = try CaptureSummary.initModePath(allocator, ir, ownership, closure.function, escaping[i], captured, return_path);
                     defer summary.deinit();
                     var borrowed = false;
                     for (captured) |facts| if (facts) |known| {
@@ -1332,9 +1331,20 @@ pub const CaptureSummary = struct {
     }
 
     fn initMode(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId, escaping: bool, capture_facts: []const ?AccessProducer.KnownCallable) ProducerError!CaptureSummary {
+        return initModePath(allocator, ir, ownership, id, escaping, capture_facts, &.{});
+    }
+
+    fn initModePath(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, id: Ir.FunctionId, escaping: bool, capture_facts: []const ?AccessProducer.KnownCallable, path: []const Ir.FunctionId) ProducerError!CaptureSummary {
+        if (path.len >= 32) return error.UnresolvedOwnership;
+        for (path) |active| if (active == id) return error.UnresolvedOwnership;
+        const nested_path = try allocator.alloc(Ir.FunctionId, path.len + 1);
+        defer allocator.free(nested_path);
+        @memcpy(nested_path[0..path.len], path);
+        nested_path[path.len] = id;
         const function = ir.getFunction(id) orelse return error.InvalidFunctionId;
         const body = function.body orelse return error.MissingFunctionBody;
-        var producer = try AccessProducer.initWithReturns(allocator, ir, ownership, body, id, true, &.{}, capture_facts);
+        try ir.verifyBodyStructure(id, body);
+        var producer = try AccessProducer.initWithReturns(allocator, ir, ownership, body, id, true, nested_path, capture_facts);
         defer producer.deinit();
         if (try checkWithClosureLoans(allocator, ir, ownership, body, producer.places.items, producer.accesses.items, producer.view_loans.items, producer.reference_loans.items, producer.closure_loans.items) != null) return error.InvalidClosureOwnership;
         var self: CaptureSummary = .{ .allocator = allocator, .modes = try allocator.alloc(CaptureMode, function.captures.len) };
@@ -1382,9 +1392,9 @@ pub const CaptureSummary = struct {
                 if (producer.capture_places.items[capture]) |root| {
                     try self.addPart(&producer, capture, root, self.modes[capture]);
                 } else {
-                    const path = try allocator.alloc(u32, 0);
-                    errdefer allocator.free(path);
-                    try self.parts.append(allocator, .{ .capture = capture, .path = path, .ty = function.captures[capture].ty, .mode = self.modes[capture] });
+                    const whole_path = try allocator.alloc(u32, 0);
+                    errdefer allocator.free(whole_path);
+                    try self.parts.append(allocator, .{ .capture = capture, .path = whole_path, .ty = function.captures[capture].ty, .mode = self.modes[capture] });
                 }
             }
         }
@@ -2140,6 +2150,14 @@ test "field capture ownership producer promotes only selected immutable escaping
 }
 
 fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
+    return testFieldCaptureAllocationMode(allocator, false);
+}
+
+fn testNestedCaptureAllocation(allocator: std.mem.Allocator) !void {
+    return testFieldCaptureAllocationMode(allocator, true);
+}
+
+fn testFieldCaptureAllocationMode(allocator: std.mem.Allocator, nested: bool) !void {
     var t = try Tests.init(allocator);
     defer t.deinit();
     const span: Ir.Span = .{ .start = 0, .end = 0 };
@@ -2156,6 +2174,17 @@ fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
         .{ .ty = t.array, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(0), .index = 0 } } },
         .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(1) } },
     }, @fromBackingInt(2));
+    var target = closure;
+    if (nested) {
+        target = try t.ir.addFunction("outer", callback, span);
+        t.ir.functions.items[@backingInt(target)].is_closure = true;
+        t.ir.functions.items[@backingInt(target)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = pair, .mutable = false }});
+        try t.ir.publishFunctionBody(target, &.{
+            .{ .ty = pair, .span = span, .op = .{ .capture_value = 0 } },
+            .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = closure, .captures = &.{@fromBackingInt(0)} } } },
+            .{ .ty = count, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(1), .args = &.{} } } },
+        }, @fromBackingInt(2));
+    }
     const main = try t.ir.addFunction("main", signature, span);
     try t.ir.publishFunctionBody(main, &.{
         .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
@@ -2163,7 +2192,7 @@ fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
         .{ .ty = pair, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(0), @fromBackingInt(1) } } },
         .{ .ty = pair, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
         .{ .ty = pair, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
-        .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = closure, .captures = &.{@fromBackingInt(4)} } } },
+        .{ .ty = callback, .span = span, .op = .{ .closure_init = .{ .function = target, .captures = &.{@fromBackingInt(4)} } } },
         .{ .ty = callback, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
         .{ .ty = pair, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
         .{ .ty = t.array, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(7), .index = 1 } } },
@@ -2174,7 +2203,7 @@ fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
     }, @fromBackingInt(12));
     var ownership = try Ownership.init(allocator, &t.ir);
     defer ownership.deinit();
-    var summary = try CaptureSummary.init(allocator, &t.ir, &ownership, closure);
+    var summary = try CaptureSummary.init(allocator, &t.ir, &ownership, target);
     defer summary.deinit();
     try std.testing.expectEqual(@as(usize, 1), summary.parts.items.len);
     try std.testing.expectEqualSlices(u32, &.{0}, summary.parts.items[0].path);
@@ -2219,6 +2248,55 @@ fn testFieldCaptureAllocation(allocator: std.mem.Allocator) !void {
 test "field capture ownership producer metadata publication reverification and OOM" {
     try testFieldCaptureAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testFieldCaptureAllocation, .{});
+}
+
+test "nested capture ownership producer propagates shared exclusive and consuming effects" {
+    try testOwnerBorrowSource("let main: () = {let n = 1\nlet outer = () -> int {let inner = () -> int {n}\ninner() + inner()}\n@println(outer(), outer())}", null);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> uint {let inner = () -> uint {@len(items)}\ninner() + inner()}\n@println(outer(), outer())}", null);
+    try testOwnerBorrowSource("let main: () = {let mut n = 1\nlet outer = () {let inner = () {n += 1}\ninner()\ninner()}\nouter()\nouter()}", null);
+    try testOwnerBorrowSource("let main: () = {let mut n = 1\nlet outer = () {let inner = () {n += 1}\ninner()}\n@println(n)\nouter()}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> []int {let inner = () -> []int {items}\ninner()}\n@println(outer())}", null);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> []int {let inner = () -> []int {items}\ninner()}\n@println(outer(), outer())}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet outer = () -> []int {let inner = () -> []int {items}\ninner()}\nlet copy = @clone(outer)\n}", error.UnclonableClosure);
+}
+
+test "nested capture ownership producer transfers returned environments" {
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> () -> []int {() -> []int {items}}\nlet inner = outer()\n@println(inner())}", null);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> () -> []int {() -> []int {items}}\nlet inner = outer()\n@println(inner(), inner())}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> () -> []int {() -> []int {items}}\nlet inner = outer()\nlet again = outer()\n@println(inner(), again())}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet outer = () -> () -> uint {() -> uint {@len(items)}}\nlet inner = outer()\n@println(inner(), inner())}", null);
+}
+
+test "nested capture ownership producer preserves selected fields and loan boundaries" {
+    const pair = "let Pair = struct {left: []int, right: []int,}\n";
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet outer = () -> uint {let inner = () -> uint {@len(pair.left)}\ninner()}\nlet right = pair.right\n@println(outer(), right)}", null);
+    try testOwnerBorrowSource(pair ++ "let main: () = {let pair = Pair.[left = [1], right = [2]]\nlet outer = () -> uint {let inner = () -> uint {@len(pair.left)}\ninner()}\nlet left = pair.left\n@println(outer(), left)}", .borrowed);
+    try testProducerError(std.testing.allocator, "let main: () = {let mut n = 1\nlet outer = () {let inner = () -> int {n}\nn += 1\n@println(inner())}\nouter()}", error.InvalidClosureOwnership);
+    try testProducerError(std.testing.allocator, "let main: () -> () -> () -> int = {let mut n = 1\n() -> () -> int {() -> int {n}}}", error.EscapingBorrowedCapture);
+}
+
+test "nested capture ownership producer publication reverification and OOM" {
+    try testNestedCaptureAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNestedCaptureAllocation, .{});
+}
+
+test "nested capture ownership producer bounds recursive environment inference" {
+    var t = try Tests.init(std.testing.allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const cycle = try t.ir.addFunction("cycle", signature, span);
+    t.ir.functions.items[@backingInt(cycle)].is_closure = true;
+    try t.ir.publishFunctionBody(cycle, &.{
+        .{ .ty = signature, .span = span, .op = .{ .closure_init = .{ .function = cycle, .captures = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{} } } },
+    }, @fromBackingInt(1));
+    var ownership = try Ownership.init(std.testing.allocator, &t.ir);
+    defer ownership.deinit();
+    try std.testing.expectError(error.UnresolvedOwnership, CaptureSummary.init(std.testing.allocator, &t.ir, &ownership, cycle));
+    var path: [32]Ir.FunctionId = undefined;
+    @memset(&path, cycle);
+    try std.testing.expectError(error.UnresolvedOwnership, CaptureSummary.initModePath(std.testing.allocator, &t.ir, &ownership, cycle, false, &.{}, &path));
 }
 
 test "callable capture ownership producer preserves copied and consuming environments" {
@@ -2535,7 +2613,7 @@ test "callable ownership producer rejects owning clones mutable environments and
     try testProducerError(std.testing.allocator, "let main: (f: () -> int) = {@println(f())}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet mut f = () -> []int {[2]}\nf = () -> []int {items}}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet f = () -> [][]int {[items, items]}\n}", error.InvalidClosureOwnership);
-    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet f = () -> () -> []int {() -> []int {items}}\n}", error.UnsupportedOwnershipOperation);
+    try testOwnerBorrowSource("let main: () = {let items = [1]\nlet f = () -> () -> []int {() -> []int {items}}\n}", null);
 }
 
 fn testKnownCallableAllocation(allocator: std.mem.Allocator) !void {

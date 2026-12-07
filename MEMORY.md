@@ -996,6 +996,21 @@ carriers are not relaxed. All 112 MoveCheck tests pass in Debug/ReleaseSafe, all
 137 IR and 48 borrow tests pass in ReleaseSafe, and the 3 callback-inference tests,
 closure-flow test, executable build, formatting and diff checks pass.
 
+Nested closure construction is now supported during staged capture analysis.
+Shared/exclusive/consuming effects of an inner environment propagate to the outer
+capture summary, retaining selected-field precision. Returned inner environments
+move the required owned captures, preserve one-shot versus reusable callability,
+and still reject escaping mutable cells. Analysis verifies each nested body and
+bounds the combined environment/returned-callable inference path to 32 functions;
+cycles reject as unresolved rather than recursing indefinitely. Calls returning
+callables during capture summarization remain conservatively unsupported.
+
+Five source/IR tests cover nested shared/mutable/consuming captures, sibling moves,
+internal loan conflicts, returned environments, cloning rejection, metadata
+reverification, recursion guards and exhaustive allocation failures. All 117
+MoveCheck tests pass in Debug/ReleaseSafe; the 137 IR, 48 borrow, 3 callback-inference
+and closure-flow tests pass in ReleaseSafe. Build, formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
