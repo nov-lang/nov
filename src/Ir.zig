@@ -420,6 +420,7 @@ pub const VerifyError = ValidationError || error{
     OperandTypeMismatch,
     InvalidOperation,
     BorrowConflict,
+    MoveFromGlobal,
     InvalidOwnershipAccess,
     UnresolvedOwnership,
     UseAfterMove,
@@ -746,6 +747,13 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     for (assertions.places, 0..) |place, i| {
         _ = self.getType(place.ty) orelse return error.InvalidTypeId;
         try self.validateSpan(place.span);
+        if (place.global) |global| {
+            const storage = self.getGlobal(global) orelse return error.InvalidGlobalId;
+            if (place.ty != storage.ty or place.projection != null or !place.initialized) return error.InvalidOwnershipAccess;
+            for (assertions.places[0..i]) |previous| {
+                if (previous.global == global) return error.InvalidOwnershipAccess;
+            }
+        }
         if (place.projection) |projection| {
             if (projection.parent >= i) return error.InvalidOwnershipAccess;
             const parent = self.getType(assertions.places[projection.parent].ty) orelse return error.InvalidTypeId;
@@ -766,6 +774,7 @@ fn requireMoveAvailability(conflict: ?MoveCheck.Conflict) VerifyError!void {
         .uninitialized => error.UninitializedValue,
         .use_after_move => error.UseAfterMove,
         .borrowed => error.BorrowConflict,
+        .move_from_global => error.MoveFromGlobal,
     };
 }
 

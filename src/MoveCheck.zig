@@ -25,6 +25,8 @@ pub const Place = struct {
     resolved: ?Ownership.Transfer = null,
     /// Canonical struct field; parents precede children and siblings are unique.
     projection: ?Projection = null,
+    /// Program-owned storage can be read/replaced, but never moved out.
+    global: ?Ir.GlobalId = null,
 };
 pub const AccessKind = enum {
     read,
@@ -36,7 +38,7 @@ pub const AccessKind = enum {
     /// Navigate a live aggregate without reading its possibly moved fields.
     address,
 };
-pub const ConflictKind = enum { uninitialized, use_after_move, borrowed };
+pub const ConflictKind = enum { uninitialized, use_after_move, borrowed, move_from_global };
 pub const ViewLoan = struct { origin: Ir.ValueId, owner: usize };
 pub const ClosureLoan = struct { origin: Ir.ValueId, owner: usize, mutable: bool = false };
 /// Local reference reservations and traversal capabilities share owner freezing.
@@ -107,7 +109,7 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const 
                 const reservation = body.instructions[@backingInt(borrow.reservation)].op;
                 if (reservation != .borrow_reserve) return null;
                 const owner = reservation.borrow_reserve;
-                if (body.instructions[@backingInt(owner)].op != .local_slot) return null;
+                if (body.instructions[@backingInt(owner)].op != .local_slot and (moving or body.instructions[@backingInt(owner)].op != .global_slot)) return null;
                 return .{ .start = current, .reservation = borrow.reservation, .owner = owner };
             },
             else => return null,
@@ -144,6 +146,7 @@ pub const AccessProducer = struct {
     /// Indexed/union projections cannot transfer ownership out of their parent yet.
     projected: std.ArrayList(bool) = .empty,
     fields: std.AutoHashMapUnmanaged(Projection, usize) = .empty,
+    globals: std.AutoHashMapUnmanaged(Ir.GlobalId, usize) = .empty,
     snapshots: std.ArrayList(?usize) = .empty,
     retained: std.ArrayList(struct { token: usize, root: usize }) = .empty,
     capture_places: std.ArrayList(?usize) = .empty,
@@ -298,6 +301,7 @@ pub const AccessProducer = struct {
         self.accesses.deinit(self.allocator);
         self.projected.deinit(self.allocator);
         self.fields.deinit(self.allocator);
+        self.globals.deinit(self.allocator);
         self.snapshots.deinit(self.allocator);
         self.retained.deinit(self.allocator);
         self.capture_places.deinit(self.allocator);
@@ -769,6 +773,20 @@ pub const AccessProducer = struct {
             var known_transfer: ?Ownership.Transfer = null;
             var facts_source: ?usize = null;
             switch (instruction.op) {
+                .global_slot => |global| {
+                    const storage = ir.getGlobal(global) orelse return error.InvalidGlobalId;
+                    if (self.globals.get(global)) |place| {
+                        self.values[i] = place;
+                    } else {
+                        const transfer = ownership.get(storage.ty).transfer();
+                        if (transfer == .unresolved or transfer == .value_dependent) return error.UnresolvedOwnership;
+                        const place = self.places.items.len;
+                        try self.places.append(allocator, .{ .ty = storage.ty, .span = storage.span, .initialized = true, .global = global });
+                        try self.globals.put(allocator, global, place);
+                        self.values[i] = place;
+                    }
+                    continue;
+                },
                 .array_loan => |loan| {
                     const owner = traversalOwner(body, loan.array) orelse return error.UnsupportedOwnershipOperation;
                     const place = self.values[@backingInt(owner)] orelse return error.UnsupportedOwnershipOperation;
@@ -1533,6 +1551,10 @@ fn findConflict(states: []State, all_accesses: []const Access, start: usize, end
     const accesses = all_accesses[start..end];
     for (accesses, start..) |access, a| {
         if (access.successor != successor) continue;
+        const root = tree.rootIndex(access.place);
+        if (access.kind == .consume and moves[access.place] and tree.places[root].global != null) {
+            return .{ .place = access.place, .kind = .move_from_global, .access = body.instructions[@backingInt(access.at)].span, .origin = tree.places[root].span };
+        }
         if (tree.missing(states, access)) |missing_place| {
             const state = states[missing_place];
             const lacks_initialization = state.missing & uninitialized != 0;
@@ -1564,9 +1586,12 @@ pub fn check(allocator: std.mem.Allocator, ownership: *const Ownership, body: Ir
         if (inferred != .value_dependent and inferred != resolved) return error.InvalidOwnershipAccess;
         is_move.* = resolved == .move;
     }
-    for (places, 0..) |place, i| if (place.projection) |projection| {
-        if (moves[i] and !moves[projection.parent]) return error.InvalidOwnershipAccess;
-    };
+    for (places, 0..) |place, i| {
+        if (place.global != null and (place.projection != null or !place.initialized)) return error.InvalidOwnershipAccess;
+        if (place.projection) |projection| {
+            if (moves[i] and !moves[projection.parent]) return error.InvalidOwnershipAccess;
+        }
+    }
     var previous: usize = 0;
     for (accesses) |access| {
         const at = @backingInt(access.at);
@@ -2111,6 +2136,128 @@ fn testClosureLoanAllocation(allocator: std.mem.Allocator) !void {
 test "local closure loan producer publication metadata last use reverification and OOM" {
     try testClosureLoanAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testClosureLoanAllocation, .{});
+}
+
+test "global ownership producer permits reads clones and scoped borrows" {
+    const values = "let values: []int = [1, 2, 3]\n";
+    try testOwnerBorrowSource(values ++ "let main: () = {@println(values, @len(values), values[0])}", null);
+    try testOwnerBorrowSource(values ++ "let main: () -> []int = @clone(values)", null);
+    try testOwnerBorrowSource(values ++ "let main: () = {let copy = @clone(values)\nlet again = @clone(values)\n@println(copy, again, values)}", null);
+    try testOwnerBorrowSource(values ++ "let main: () = {let view = values[1..]\nlet copy = @clone(view)\n@println(view, copy, values)}", null);
+
+    try testOwnerBorrowSource("let mut counter = 1\nlet main: () -> int = {let saved = counter\ncounter += 1\nsaved}", null);
+    try testOwnerBorrowSource("let mut values: []mut int = [1, 2]\nlet main: () = {values[0] = 3\nvalues = [4, 5]\n@println(values)}", null);
+}
+
+test "global ownership producer rejects all owned transfers from program storage" {
+    const values = "let values: []int = [1, 2, 3]\n";
+    for ([_][]const u8{
+        "let main: () -> []int = values",
+        "let main: () -> []int = {return values}",
+        "let main: () = {let moved = values\n@println(moved)}",
+        "let take: (items: []int) = {@println(items)}\nlet main: () = take(values)",
+        "let main: () = {let nested = [values]\n@println(nested)}",
+        "let main: (flag: bool) -> []int = if flag {values} else {[4]}",
+        "let main: () -> []int = loop {break values}",
+    }) |body| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ values, body });
+        defer std.testing.allocator.free(source);
+        try testOwnerBorrowSource(source, .move_from_global);
+    }
+    try testOwnerBorrowSource("let mut values: []int = [1, 2]\nlet main: () -> []int = {values = [3]\nvalues}", .move_from_global);
+    const record = "let Record = struct {values: []int, n: int,}\nlet data = Record.[values = [1], n = 2]\n";
+    try testOwnerBorrowSource(record ++ "let main: () -> Record = data", .move_from_global);
+    try testOwnerBorrowSource(record ++ "let main: () -> []int = data.values", .move_from_global);
+    try testOwnerBorrowSource(record ++ "let main: () -> int = data.n", null);
+    try testOwnerBorrowSource(record ++ "let main: () -> []int = @clone(data.values)", null);
+    try testOwnerBorrowSource("let Message = union {values: []int, none,}\nlet message: Message = .values[[1]]\nlet main: () -> Message = message", .move_from_global);
+}
+
+test "global ownership producer canonicalizes storage for live borrowed views" {
+    const prefix = "let mut values: []mut int = [1, 2]\nlet main: () = {let view = values[..]\n";
+    try testOwnerBorrowSource(prefix ++ "values = [3]\n@println(view)}", .borrowed);
+
+    try testOwnerBorrowSource(prefix ++ "@println(view)\nvalues = [3]\n@println(values)}", null);
+    try testOwnerBorrowSource(prefix ++ "@println(view)\nvalues[0] = 3\n@println(values)}", null);
+}
+
+fn testGlobalOwnershipAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const init = try t.ir.addFunction("global_init", t.callback, span);
+    try t.ir.publishFunctionBody(init, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const global = try t.ir.addGlobal("values", t.array, span, init);
+    const borrowed_clone = try t.ir.addFunction("borrowed_clone", t.callback, span);
+    try t.ir.publishFunctionBody(borrowed_clone, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .global_slot = global } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(0) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(1), .index = null, .mutable = false } } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(3) } },
+    }, @fromBackingInt(4));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const main = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(main, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .global_slot = global } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .global_slot = global } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(5)}, .newline = true } } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(4), .value = @fromBackingInt(7) } } },
+    }, @fromBackingInt(8));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, main);
+    defer produced.deinit();
+    try std.testing.expectEqual(produced.values[0], produced.values[4]);
+    const root = produced.values[0].?;
+    try std.testing.expectEqual(global, produced.places.items[root].global.?);
+    try std.testing.expect(produced.places.items[root].initialized);
+    try std.testing.expect(produced.values[2] != produced.values[1]);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(main, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(main).?.move_assertions.?;
+    const original = produced.places.items[root];
+    defer produced.places.items[root] = original;
+    produced.places.items[root].global = @fromBackingInt(99);
+    try expectOwnerAssertionError(error.InvalidGlobalId, t.ir.setMoveAssertions(main, assertions));
+    produced.places.items[root] = original;
+    produced.places.items[root].initialized = false;
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(main, assertions));
+    produced.places.items[root] = original;
+    produced.places.items[root].ty = t.boolean;
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(main, assertions));
+    produced.places.items[root] = original;
+    const duplicate = try allocator.alloc(Place, produced.places.items.len + 1);
+    defer allocator.free(duplicate);
+    @memcpy(duplicate[0..produced.places.items.len], produced.places.items);
+    duplicate[duplicate.len - 1] = original;
+    var invalid = assertions;
+    invalid.places = duplicate;
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(main, invalid));
+    const code = @constCast(t.ir.getFunction(main).?.body.?.instructions);
+    const saved = code[2];
+    code[2].op = .{ .local_load = @fromBackingInt(0) };
+    defer code[2] = saved;
+    try expectOwnerAssertionError(error.MoveFromGlobal, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromGlobal, t.ir.setMoveAssertions(main, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(main).?.move_assertions.?.places.ptr);
+    code[2] = saved;
+    var cloned = try AccessProducer.initFunction(allocator, &t.ir, &ownership, borrowed_clone);
+    defer cloned.deinit();
+    try std.testing.expect(cloned.values[3] != cloned.values[4]);
+    try t.ir.setMoveAssertions(borrowed_clone, .{ .places = cloned.places.items, .accesses = cloned.accesses.items, .reference_loans = cloned.reference_loans.items, .callback_contracts = true });
+    try t.ir.verify();
+}
+
+test "global ownership producer metadata publication reverification and OOM" {
+    try testGlobalOwnershipAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGlobalOwnershipAllocation, .{});
 }
 
 test "field capture ownership producer separates borrowed and moved sibling fields" {
@@ -2975,7 +3122,7 @@ fn testOwnerBorrowSource(source: []const u8, expected: ?ConflictKind) !void {
             try std.testing.expectEqual(found.access.source, found.origin.source);
             try std.testing.expect(found.access.end <= source.len and found.origin.end <= source.len);
         } else {
-            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null or produced.returned_callables or produced.closure_loans.items.len != 0, .closure_loans = produced.closure_loans.items });
+            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null or produced.returned_callables or produced.closure_loans.items.len != 0 or produced.globals.count() != 0, .closure_loans = produced.closure_loans.items });
             try sema.ir.verify();
         }
         return;
@@ -5399,7 +5546,6 @@ fn testLinearProducerAllocation(allocator: std.mem.Allocator) !void {
         .{ .capture_value = 0 },
 
         .{ .borrow_reserve = @fromBackingInt(1) },
-        .{ .global_slot = @fromBackingInt(0) },
     }) |operation| {
         unsupported[3].op = operation;
         var unexpected = AccessProducer.init(allocator, &t.ir, &t.ownership, .{ .instructions = &unsupported, .result = @fromBackingInt(3) }) catch |err| switch (err) {

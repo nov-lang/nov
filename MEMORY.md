@@ -25,6 +25,10 @@ leaving implicit shared ownership active.
 - Multiple readonly borrows may coexist. Mutable borrowing requires exclusive
   access, and moves/mutation must respect all still-live borrows. End loans at
   last use or scope exit; reject accesses the compiler cannot prove safe.
+- Non-copyable global storage (including owned fields) cannot be moved out, even
+  if replaced earlier in the function. Read/borrow it or explicitly `@clone` a
+  detached owner instead. Copyable global values still copy; ordinary replacement
+  remains allowed subject to live loans. Do not infer cross-call global move state.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1010,6 +1014,25 @@ internal loan conflicts, returned environments, cloning rejection, metadata
 reverification, recursion guards and exhaustive allocation failures. All 117
 MoveCheck tests pass in Debug/ReleaseSafe; the 137 IR, 48 borrow, 3 callback-inference
 and closure-flow tests pass in ReleaseSafe. Build, formatting and diff checks pass.
+
+Approved global restriction is now represented in the staged proof: global slots
+share a canonical place per global ID, initialized on entry, and consuming any
+non-copyable global place or owned field reports `move_from_global` (`MoveFromGlobal`
+at IR assertion publication/verification). Copyable loads remain independent
+snapshots. Reads, formatting, indexing, readonly slices, explicit cloning and
+replacement remain supported under existing loans; globals with unresolved callable
+ownership still reject rather than assuming copy permission. This does not add
+interprocedural global move-state tracking or activate new source ownership rules.
+
+Four source/IR tests cover implicit/explicit returns, arguments, constructors,
+branch/loop yields, array-bearing structs/unions and fields, copies/clones, readonly
+views, global replacement/loan liveness, repeated-slot identity, malformed metadata,
+publication/reverification and exhaustive allocation failures. Direct IR also covers
+adjacent cloning through a global reference; source named references to globals
+retain their frontend restriction. Current whole-program hidden-global effect checks
+remain active and are not replaced by this local availability proof. All 121
+MoveCheck tests pass in Debug/ReleaseSafe, and all 137 IR and 48 borrow tests pass
+in ReleaseSafe. Executable build, formatting and diff checks pass.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
