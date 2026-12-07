@@ -45,17 +45,41 @@ pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
 
 const LocalTarget = struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId };
 
-// Non-consuming clones may select fields or stable whole-local array elements;
-// temporary moves still require the whole mutable target.
+// Non-consuming clones may resolve straight-line reference loads at their exact
+// definition point. Temporary moves still require a stable whole mutable target.
 fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool) ?LocalTarget {
-    for (body.instructions) |instruction| if (instruction.op == .reference_rebind) return null;
+    var rebound = false;
+    var regions = false;
+    for (body.instructions) |instruction| switch (instruction.op) {
+        .reference_rebind => rebound = true,
+        .branch, .loop, .short_circuit, .loop_break, .loop_continue => regions = true,
+        else => {},
+    };
+    if (rebound and (moving or regions)) return null;
     var current = value;
     var remaining = body.instructions.len;
     while (remaining > 0) : (remaining -= 1) {
         const index = @backingInt(current);
         if (index >= body.instructions.len) return null;
         switch (body.instructions[index].op) {
-            .reference_slot, .reference_load => |source| current = source,
+            .reference_load => |slot| {
+                const definition = body.instructions[@backingInt(slot)].op;
+                if (definition != .reference_slot) return null;
+                current = definition.reference_slot;
+                // Loaded SSA capabilities retain their old target after a later
+                // slot rebind; do not resolve using the eventual slot contents.
+                for (body.instructions[0..index]) |instruction| {
+                    if (instruction.op == .reference_rebind and instruction.op.reference_rebind.slot == slot)
+                        current = instruction.op.reference_rebind.borrow;
+                }
+            },
+            .reference_slot => |source| {
+                // A raw slot has no load point at which to select its contents.
+                for (body.instructions) |instruction| {
+                    if (instruction.op == .reference_rebind and instruction.op.reference_rebind.slot == current) return null;
+                }
+                current = source;
+            },
             .borrow_start => |borrow| {
                 if (moving and (!borrow.mutable or borrow.path.len != 0 or borrow.index != null or borrow.array_snapshot != null)) return null;
                 if (borrow.index != null and (borrow.path.len != 0 or borrow.iteration != null)) return null;
@@ -1883,7 +1907,87 @@ test "borrow clone source preserves local and incoming owners and nested clone p
     try testProducerError(std.testing.allocator, "let main: () = {let a = [1]\nlet f = () -> []int {a}\nlet items = [[f]]\nlet p = &items\nlet copy = @clone(p.*)\n}", error.UnclonableClosure);
     try testProducerError(std.testing.allocator, "let main: (p: &[]() -> int) = {let copy = @clone(p.*)\n}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let main: () = {let a = [1]\nlet f = () -> []int {a}\nlet p = &f\nlet copy = @clone(p.*)\n}", error.UnclonableClosure);
-    try testProducerError(std.testing.allocator, "let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\np = &b\nlet copy = @clone(p.*)\n}", error.UnsupportedOwnershipOperation);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\np = &b\nlet copy = @clone(p.*)\n@println(a, b, copy)}", null);
+}
+
+test "borrow clone rebound source resolves each loaded target without moving owners" {
+    for ([_][]const u8{
+        "let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\nlet first = @clone(p.*)\np = &b\nlet moved = a\nlet second = @clone(p.*)\n@println(first, second, moved, b)}",
+        "let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\np = &b\np = &a\nlet moved = b\nlet copy = @clone(p.*)\n@println(copy, moved, a)}",
+        "let R = struct {a: []int, b: []int,}\nlet main: () = {let r = R.[a = [1], b = [2]]\nlet mut p = &r.a\nlet first = @clone(p.*)\np = &r.b\nlet moved = r.a\nlet second = @clone(p.*)\n@println(first, second, moved)}",
+        "let main: () = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet mut p: &mut []int = &a\nlet first = @clone(p.*)\np = &b\nlet second = @clone(p.*)\n@println(first, second, a, b)}",
+        "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet n = 2\nlet g = () -> []int {[n]}\nlet a = [f]\nlet b = [g]\nlet mut p = &a\np = &b\nlet copy = @clone(p.*)\n@println(@len(copy))}",
+    }) |source| try testOwnerBorrowSource(source, null);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet mut p = &a\np = &b\nlet moved = b\nlet copy = @clone(p.*)\n@println(copy, moved)}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet n = 2\nlet g = () -> []int {[n]}\nlet a = [f]\nlet b = [g]\nlet mut p = &a\nlet copy = @clone(p.*)\np = &b\n}", error.UnclonableClosure);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet mut p = &a\nif flag {p = &b}\nlet copy = @clone(p.*)\n}", error.UnsupportedOwnershipOperation);
+}
+
+fn testReboundCloneAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    for ([_]bool{ false, true }) |saved| {
+        const code = [_]Ir.Instruction{
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+            .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+            .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(1) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(4), .index = null, .mutable = false } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(5) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(6) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(3) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(8), .index = null, .mutable = false } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_rebind = .{ .slot = @fromBackingInt(6), .borrow = @fromBackingInt(if (saved) 5 else 9) } } },
+            .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(6) } },
+            .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(11) } },
+            .{ .ty = t.array, .span = span, .op = .{ .array_clone = @fromBackingInt(12) } },
+            .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(7) } },
+            .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(14) } },
+            .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+            .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{ @fromBackingInt(15), @fromBackingInt(16) }, .newline = true } } },
+        };
+        const function = try t.ir.addFunction(if (saved) "rebind_saved_clone" else "rebind_clone", signature, span);
+        try t.ir.publishFunctionBody(function, &code, @fromBackingInt(13));
+        var ownership = try Ownership.init(allocator, &t.ir);
+        defer ownership.deinit();
+        var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+        defer produced.deinit();
+        try std.testing.expectEqual(produced.values[if (saved) 1 else 3], produced.values[12]);
+        try std.testing.expectEqual(produced.values[1], produced.values[14]);
+        try std.testing.expect(produced.values[12] != produced.values[13]);
+        try std.testing.expect(produced.values[14] != produced.values[15]);
+        const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+        try t.ir.setMoveAssertions(function, assertions);
+        try t.ir.verify();
+        const retained = t.ir.getFunction(function).?.move_assertions.?;
+        for (produced.accesses.items) |*access| {
+            if (@backingInt(access.at) != 12) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+            try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);
+        }
+        for (@constCast(retained.accesses)) |*access| {
+            if (@backingInt(access.at) != 12) continue;
+            access.kind = .consume;
+            defer access.kind = .read;
+            try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+        }
+        try t.ir.verify();
+        // A raw mutable slot cannot stand in for a loaded SSA snapshot.
+        var invalid = code;
+        invalid[12].op.borrow_read = @fromBackingInt(6);
+        const body: Ir.Body = .{ .instructions = &invalid, .result = @fromBackingInt(13) };
+        try std.testing.expectError(error.InvalidOperation, t.ir.verifyBodyStructure(function, body));
+    }
+}
+
+test "borrow clone rebound loaded snapshots publication reverification and OOM" {
+    try testReboundCloneAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReboundCloneAllocation, .{});
 }
 
 test "borrow clone CFG source branches loops and zero trip preserve owners" {

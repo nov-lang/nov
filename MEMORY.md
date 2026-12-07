@@ -572,6 +572,25 @@ allocation failures. All 71 MoveCheck-filtered tests pass in Debug/ReleaseSafe;
 all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build,
 formatting and diff checks pass.
 
+Borrowed clones after reference rebinding: straight-line local reference loads now
+resolve the most recent preceding slot binding, rather than the slot's original
+or final target. Earlier loaded SSA capabilities retain their original target.
+Whole-value and canonical-field clones use the resolved owner's availability and
+callable clone policy; rebinding cannot grant earlier owning captures clone access.
+
+Rebinding in CFG bodies remains conservative, as do temporary move-outs in any
+body with rebinding. Indexed clones still require their effect-free capture interval;
+this step does not relax that whitelist. Raw reference slots cannot be dereferenced,
+and rebinding from loaded reference aliases remains structurally unsupported.
+No general alias semantics or source ownership switch is introduced.
+
+Two new tests cover lowered source and verified IR, repeated/shared/mutable/field
+rebinding, independent clones, released old targets, retained loaded snapshots,
+selected-owner moves, callable policies, publication/reverification and exhaustive
+allocation failures. All 73 MoveCheck-filtered tests pass in Debug/ReleaseSafe;
+all 47 borrow tests and 136 IR tests pass in ReleaseSafe. Executable build,
+formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
