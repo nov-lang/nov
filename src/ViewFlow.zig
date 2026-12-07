@@ -56,7 +56,7 @@ fn formal(body: Ir.Body, i: usize) usize {
 // Select the runtime merge input on this particular CFG edge. Empty then
 // arms share their predecessor with the branch dispatch, so the edge ordinal
 // (not just the predecessor index) is significant.
-fn mergeInput(body: Ir.Body, from: usize, to: usize, edge: usize) ?Ir.ValueId {
+pub fn mergeInput(body: Ir.Body, from: usize, to: usize, edge: usize) ?Ir.ValueId {
     if (to >= body.instructions.len) return null;
     return switch (body.instructions[to].op) {
         .branch => |b| if (from < b.else_start and

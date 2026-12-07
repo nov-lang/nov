@@ -844,6 +844,38 @@ owner spans. An explicit-clone positive case confirms owned detachment still wor
 The focused test passes in Debug/ReleaseSafe. Existing frontend rejection already
 enforced this boundary; no runtime behavior was changed.
 
+Local readonly borrowed closures: supported nonescaping closures may now borrow
+immutable local owned arrays/aggregates or owning reusable callbacks. Copies,
+explicit clones and transitive local wrappers retain the original loans until the
+last use of every derived callable. `ClosureFlow` uses strong slot updates, loaded
+SSA snapshots and edge-aware branch/loop transport; owner moves, replacement and
+mutation remain frozen while a shared environment loan is live.
+
+Move assertions own a fifth closure-loan table atomically. Persistent producer
+reverification recomputes lifetime protection after body mutation. Metadata remains
+staged lowering assertions, not a certificate of event/owner correspondence.
+Borrowed callable storage in arrays/records/unions, mutable capture cells, exclusive
+environments and escaping borrowed inputs remain unsupported. Aggregate insertion
+rejects instead of silently losing loan provenance. Nonescaping borrowed environments
+remain copyable/clonable only because their readonly loans follow every copy; owning
+closures remain unclonable. No source ownership switch is enabled.
+
+Four source/IR tests cover last use, clones, callback arguments, conditional/loop
+lifetimes, transitive captures, owning callback borrows, rebinding, loaded argument
+snapshots, rejected aggregate storage, atomic metadata, reverification and exhaustive
+allocation failures. An owning `ClosureFlow` test covers retained snapshots/clones
+under OOM and is discovered by the build runner (2/2 including root). All 95
+MoveCheck-filtered tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and closure-flow tests pass in both modes. Executable build,
+formatting and diff checks pass.
+
+Next mutable-capture decision: should invoking a reusable closure that mutates its
+captures require a mutable closure binding (`let mut increment`, like Rust FnMut),
+or should an immutable closure binding be callable when its inferred environment
+holds the necessary exclusive borrow (similar to an immutable `&mut` binding)?
+This invocation rule is not decided by readonly closure-loan support or provisional
+escape-based ownership; mutable environments remain withheld pending a decision.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

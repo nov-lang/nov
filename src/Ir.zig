@@ -66,6 +66,7 @@ pub const MoveAssertions = struct {
     reference_loans: ?[]const MoveCheck.ReferenceLoan = null,
     /// Rebuild staged producer coverage and inferred callback contracts on verify.
     callback_contracts: bool = false,
+    closure_loans: []const MoveCheck.ClosureLoan = &.{},
 };
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
@@ -735,12 +736,12 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     const body = function.body orelse return error.MissingFunctionBody;
     if (assertions.callback_contracts) {
         var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {
-            error.IncompatibleCallback, error.UnclonableClosure, error.InvalidClosureOwnership => return error.InvalidCall,
+            error.IncompatibleCallback, error.UnclonableClosure, error.InvalidClosureOwnership, error.EscapingBorrowedCapture => return error.InvalidCall,
             error.UnsupportedOwnershipOperation => return error.InvalidOwnershipAccess,
             else => return @errorCast(err),
         };
         defer produced.deinit();
-        try requireMoveAvailability(try MoveCheck.checkWithLoans(self.allocator, self, ownership, body, produced.places.items, produced.accesses.items, produced.view_loans.items, produced.reference_loans.items));
+        try requireMoveAvailability(try MoveCheck.checkWithClosureLoans(self.allocator, self, ownership, body, produced.places.items, produced.accesses.items, produced.view_loans.items, produced.reference_loans.items, produced.closure_loans.items));
     }
     for (assertions.places, 0..) |place, i| {
         _ = self.getType(place.ty) orelse return error.InvalidTypeId;
@@ -752,9 +753,12 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
                 parent.record.fields[projection.field].ty != place.ty) return error.InvalidOwnershipAccess;
         }
     }
-    if (assertions.reference_loans) |loans|
-        return MoveCheck.checkWithLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans, loans);
-    return MoveCheck.checkWithViewLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans);
+    const conflict = if (assertions.reference_loans) |loans|
+        try MoveCheck.checkWithLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans, loans)
+    else
+        try MoveCheck.checkWithViewLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.view_loans);
+    if (conflict) |issue| return issue;
+    return MoveCheck.checkClosureLoans(self.allocator, self, ownership, body, assertions.places, assertions.accesses, assertions.closure_loans);
 }
 
 fn requireMoveAvailability(conflict: ?MoveCheck.Conflict) VerifyError!void {
@@ -776,15 +780,18 @@ pub fn setMoveAssertions(self: *Ir, id: FunctionId, assertions: MoveAssertions) 
     const view_loans = try self.allocator.dupe(MoveCheck.ViewLoan, assertions.view_loans);
     errdefer self.allocator.free(view_loans);
     const reference_loans = if (assertions.reference_loans) |loans| try self.allocator.dupe(MoveCheck.ReferenceLoan, loans) else null;
+    errdefer if (reference_loans) |loans| self.allocator.free(loans);
+    const closure_loans = try self.allocator.dupe(MoveCheck.ClosureLoan, assertions.closure_loans);
     const function = &self.functions.items[@backingInt(id)];
     if (function.move_assertions) |previous| self.freeMoveAssertions(previous);
-    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans, .reference_loans = reference_loans, .callback_contracts = assertions.callback_contracts };
+    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans, .reference_loans = reference_loans, .callback_contracts = assertions.callback_contracts, .closure_loans = closure_loans };
 }
 
 fn freeMoveAssertions(self: *Ir, assertions: MoveAssertions) void {
     self.allocator.free(assertions.places);
     self.allocator.free(assertions.accesses);
     self.allocator.free(assertions.view_loans);
+    self.allocator.free(assertions.closure_loans);
     if (assertions.reference_loans) |loans| self.allocator.free(loans);
 }
 
