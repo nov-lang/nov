@@ -929,13 +929,17 @@ All 101 MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 137 IR and 48 bo
 tests, 3 inference tests and the closure-flow test pass in ReleaseSafe. Executable
 build, formatting and diff checks pass. Source ownership semantics remain staged.
 
-Next mutable-escape choice: an owning mutable environment could satisfy the owned-only
-escape rule, but the object transferred into it is not settled. Copying a copyable
-capture value (like Rust move captures) would detach a mutable counter from its
-original binding. Transferring the binding's storage cell instead would preserve its
-identity but make the original binding unusable, even for scalar contents. Keeping
-these environments unsupported until explicit capture control is designed is also
-an option. Do not silently choose copy-versus-cell ownership from escape analysis.
+Approved deferral: escaping mutable capture cells remain unsupported until explicit
+capture control is designed. Do not infer either a private copy of copyable contents
+(like Rust move captures) or ownership transfer of the binding's storage cell.
+Those alternatives change observable pre-return behavior and remain undecided.
+Local shared/exclusive cell captures continue to work under their existing loans;
+readonly owned captures may still move into escaping closures as previously approved.
+
+A regression checks the returned-counter example, explicit returns, aggregate escape
+and cloning a reader before return. Each rejects with `EscapingBorrowedCapture` in
+the staged producer rather than silently detaching or transferring a mutable cell.
+This does not activate the replacement source ownership model.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

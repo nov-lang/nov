@@ -1654,6 +1654,15 @@ test "shared mutable cell closure loans allow reads copies and coexistence" {
     try testProducerError(std.testing.allocator, "let main: () -> () -> int = {let mut count: int = 0\n() -> int {count}}", error.EscapingBorrowedCapture);
 }
 
+test "escaping mutable capture ownership remains deferred without implicit detachment" {
+    for ([_][]const u8{
+        "let main: () -> () -> int = {let mut count: int = 0\nlet increment = () -> int {count += 1\ncount}\n@println(increment())\n@println(count)\nincrement}",
+        "let main: () -> () -> int = {let mut count: int = 0\nlet increment = () -> int {count += 1\ncount}\nreturn increment}",
+        "let Holder = struct {run: () -> int,}\nlet main: () -> Holder = {let mut count: int = 0\nlet increment = () -> int {count += 1\ncount}\nHolder.[run = increment]}",
+        "let main: () -> () -> int = {let mut count: int = 0\nlet read = () -> int {count}\n@clone(read)}",
+    }) |source| try testProducerError(std.testing.allocator, source, error.EscapingBorrowedCapture);
+}
+
 fn testSharedMutableCellAllocation(allocator: std.mem.Allocator) !void {
     var t = try Tests.init(allocator);
     defer t.deinit();
