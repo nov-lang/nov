@@ -630,6 +630,25 @@ reverification and exhaustive allocation failures. All 76 MoveCheck-filtered tes
 pass in Debug/ReleaseSafe; all 48 borrow tests and 136 IR tests pass in ReleaseSafe.
 Executable build, formatting and diff checks pass.
 
+Traversal owner freezing: local `array_loan` capabilities now share the owned
+reference-loan table and liveness proof. The producer covers traversal activation,
+`loan_use`, iteration lengths and zipped length checks. Live traversal capabilities
+block owner replacement and moves even when the owner is subsequently restored;
+matching mutable iteration activations remain authorized through their own loan.
+Explicit loan metadata must cover every local traversal as well as reservations.
+
+Two source/IR tests cover ordinary iteration, scalar reference traversal, last-use
+expiry, replacement/restored moves, publication, missing metadata and exhaustive
+allocation failures. All 78 MoveCheck-filtered tests and all 48 borrow tests pass
+in Debug/ReleaseSafe; all 136 IR tests pass in ReleaseSafe. Executable build,
+formatting and diff checks pass.
+
+Remaining lowering gap: reference iteration currently materializes its source in
+a hidden ordinary local slot. The staged producer treats that as an owning move,
+so reusing the original after reference iteration still fails staged analysis.
+The next step must distinguish compiler-generated borrowed traversal snapshots
+from source-level owning bindings. No source ownership switch is enabled.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

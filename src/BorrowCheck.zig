@@ -1953,7 +1953,7 @@ const ReferenceFlow = struct {
                 slot_ids[i] = slot_count;
                 slot_count += 1;
             },
-            .borrow_reserve, .reference_parameter => {
+            .borrow_reserve, .reference_parameter, .array_loan => {
                 origin_ids[i] = origin_count;
                 origin_count += 1;
             },
@@ -1965,7 +1965,7 @@ const ReferenceFlow = struct {
         const origins = try BitRows.init(allocator, n, origin_count);
         errdefer allocator.free(origins.data);
         for (body.instructions, 0..) |instruction, i| switch (instruction.op) {
-            .borrow_reserve, .reference_parameter => origins.row(i).set(origin_ids[i]),
+            .borrow_reserve, .reference_parameter, .array_loan => origins.row(i).set(origin_ids[i]),
             .borrow_start => |b| origins.row(i).set(origin_ids[@backingInt(b.reservation)]),
             else => {},
         };
@@ -2025,7 +2025,11 @@ const ReferenceFlow = struct {
                 for (edges[i]) |next| _ = bits.merge(live.row(next));
                 bits.unset(i);
                 switch (body.instructions[i].op) {
-                    .borrow_start => |b| bits.set(@backingInt(b.reservation)),
+                    .borrow_start => |b| {
+                        bits.set(@backingInt(b.reservation));
+                        if (b.iteration) |loan| bits.set(@backingInt(loan));
+                    },
+                    .loan_use => |loan| bits.set(@backingInt(loan)),
                     .reference_slot => |b| bits.set(@backingInt(b)),
                     .reference_rebind => |b| {
                         bits.unset(@backingInt(b.slot));
@@ -2214,7 +2218,7 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
     for (loans) |loan| {
         const origin = @backingInt(loan.origin);
         if (origin >= n or loan.owner >= places.len) return error.InvalidOwnershipAccess;
-        if (body.instructions[origin].op != .borrow_reserve) return error.InvalidOwnershipAccess;
+        if (body.instructions[origin].op != .borrow_reserve and body.instructions[origin].op != .array_loan) return error.InvalidOwnershipAccess;
     }
     for (accesses) |access| {
         if (@backingInt(access.at) >= n or access.place >= places.len) return error.InvalidOwnershipAccess;
@@ -2249,6 +2253,8 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
             // through an unrelated access. Other live loans still conflict.
             if (access.kind == .mutate and body.instructions[at].op == .borrow_start and
                 @backingInt(body.instructions[at].op.borrow_start.reservation) == origin) continue;
+            if (access.kind == .mutate and body.instructions[at].op == .borrow_start and
+                body.instructions[at].op.borrow_start.iteration == loan.origin and access.place == loan.owner) continue;
             // Only the matching whole-target transfer is authorized through
             // this loan. Never exempt another loan or an extracted value's use.
             const through: ?Ir.ValueId = switch (body.instructions[at].op) {
