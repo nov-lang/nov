@@ -808,6 +808,33 @@ MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 3 inference tests, 137 I
 tests and 48 borrow tests pass in ReleaseSafe. Executable build, formatting and
 diff checks pass.
 
+Direct callback-valued captures now carry concrete callable facts into capture-body
+analysis. Copied callbacks preserve copy/clone permission; consuming callbacks make
+wrappers owning and one-shot. Escaping readonly captures of owning reusable callbacks
+move into the outer environment without making it one-shot. Backward escape flow
+also follows closure captures, so nested escaping environments promote their owned
+inputs transitively. Owning closure cloning still rejects at every nesting level.
+
+Unknown callable captures, callable-bearing aggregate captures, mutable callback
+cells, nonescaping borrowed environments and captured factory-return inference
+remain conservative. Callback-parameter escapes and general higher-order factories
+are not enabled by concrete local capture facts. No source ownership switch occurs.
+
+Three source/IR tests cover copied/owning/transitive environments, reused moved
+callbacks, cloning rejection, mutable cells, factory results, publication,
+reverification, atomic replacement and exhaustive allocation failures. All 91
+MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 3 inference tests, 137 IR
+tests and 48 borrow tests pass in ReleaseSafe. Executable build, formatting and
+diff checks pass.
+
+Next lifetime-interface decision: whether ordinary function types may describe
+returned closures with borrowed captures using inferred lifetime dependencies, or
+whether escaping closures must own their captures until explicit lifetime/trait
+contracts are designed. A factory accepting `&[int]` and returning a closure reading
+that view cannot convert the view into owned storage. Inferred borrowing would
+require the caller to keep the owner frozen until every derived closure's last use.
+No returned-borrowed-closure contract is approved by automatic owned-capture promotion.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
