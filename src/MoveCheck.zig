@@ -86,7 +86,7 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const 
             },
             .borrow_start => |borrow| {
                 if (moving and (!borrow.mutable or borrow.path.len != 0 or borrow.index != null or borrow.array_snapshot != null)) return null;
-                if (borrow.index != null and (borrow.path.len != 0 or borrow.iteration != null)) return null;
+                if (borrow.iteration != null) return null;
                 const reservation = body.instructions[@backingInt(borrow.reservation)].op;
                 if (reservation != .borrow_reserve) return null;
                 const owner = reservation.borrow_reserve;
@@ -623,11 +623,14 @@ pub const AccessProducer = struct {
                             self.values[@backingInt(borrow)].?
                         else selected: {
                             const local = localTarget(body, borrow, false, starts).?;
-                            self.projected.items[i] = body.instructions[@backingInt(local.start)].op.borrow_start.index != null;
+                            const selection = body.instructions[@backingInt(local.start)].op.borrow_start;
+                            self.projected.items[i] = selection.index != null;
                             var target = self.values[@backingInt(local.owner)].?;
-                            for (body.instructions[@backingInt(local.start)].op.borrow_start.path) |field| {
+                            // Indexed field paths project within an element, not
+                            // within the parent array's canonical place tree.
+                            if (selection.index == null) for (selection.path) |field| {
                                 target = try self.fieldPlace(ir, target, field, instruction.span);
-                            }
+                            };
                             break :selected target;
                         };
                         // This descriptor is not an independent owner. Exclusive
@@ -843,7 +846,9 @@ pub const AccessProducer = struct {
                         known_callable = try self.callable(value);
                         if (!known_callable.?.cloneable) return error.UnclonableClosure;
                     } else {
-                        known_clone = self.clonePolicy(ownership, value);
+                        // A projected field may retain a broader array owner.
+                        // Unrelated callable siblings cannot affect this layout.
+                        known_clone = if (ownership.get(instruction.ty).clone_callables) self.clonePolicy(ownership, value) else .allowed;
                         switch (known_clone.?) {
                             .allowed => {},
                             .forbidden => return error.UnclonableClosure,
@@ -2230,13 +2235,92 @@ test "borrow clone indexed source preserves parent and independent clones" {
     try testOwnerBorrowSource("let main: () = {let items = [[1]]\nlet p = &items[0]\nlet moved = items\nlet copy = @clone(p.*)\n@println(copy, moved)}", .use_after_move);
 }
 
-test "borrow clone indexed source rejects extraction projections calls and callable uncertainty" {
+test "borrow clone indexed field source preserves parent and independent clones" {
+    const prefix = "let Inner = struct {values: []int, other: []int,}\nlet Outer = struct {inner: Inner,}\n";
+    for ([_][]const u8{
+        "let main: () = {let items = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nlet p = &items[0].inner.values\nlet copy = @clone(p.*)\n@println(items, copy)}",
+        "let main: (flag: bool) = {let items = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nloop flag {let p = &items[0].inner.values\nlet copy = @clone(p.*)\n@println(copy)}\nlet moved = items\n@println(moved)}",
+        "let main: () = {let mut items: []mut Outer = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nlet p: &mut []int = &items[0].inner.values\nlet copy = @clone(p.*)\n@println(items, copy)}",
+    }) |body| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, body });
+        defer std.testing.allocator.free(source);
+        try testOwnerBorrowSource(source, null);
+    }
+    try testOwnerBorrowSource(prefix ++ "let main: () = {let items = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nlet p = &items[0].inner.values\nlet moved = items\nlet copy = @clone(p.*)\n@println(copy, moved)}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "let main: () = {let items = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nlet p = &items[0].inner.values\nlet copy = @clone(p.*)\nlet moved = copy\n@println(copy, items, moved)}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let main: () = {let items = [Outer.[inner = Inner.[values = [1], other = [2]]]]\nlet p = &items[0].inner.values\nlet extracted = p.*\n}", error.UnsupportedOwnershipOperation);
+    const callbacks = "let Box = struct {values: []int, callbacks: []() -> []int,}\n";
+    try testOwnerBorrowSource(callbacks ++ "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet items = [Box.[values = [2], callbacks = [f]]]\nlet p = &items[0].values\nlet copy = @clone(p.*)\n@println(copy)}", null);
+    try testProducerError(std.testing.allocator, callbacks ++ "let main: () = {let owned = [1]\nlet f = () -> []int {owned}\nlet items = [Box.[values = [2], callbacks = [f]]]\nlet p = &items[0].callbacks\nlet copy = @clone(p.*)\n}", error.UnclonableClosure);
+}
+
+fn testIndexedFieldCloneAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 74, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{ .{ .name = "values", .ty = t.array, .span = span }, .{ .name = "other", .ty = t.array, .span = span } });
+    const outer = try t.ir.internType(.{ .array = .{ .child = record, .mutable = false } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(0), @fromBackingInt(1) } } },
+        .{ .ty = outer, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } },
+        .{ .ty = outer, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = @fromBackingInt(5), .array_snapshot = @fromBackingInt(6), .mutable = false, .path = &.{0} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(8) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(9) } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(10) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_clone = @fromBackingInt(11) } },
+        .{ .ty = outer, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(13)}, .newline = true } } },
+    };
+    const function = try t.ir.addFunction("indexed_field_clone", signature, span);
+    try t.ir.publishFunctionBody(function, &code, @fromBackingInt(12));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expectEqual(produced.values[4], produced.values[11]);
+    try std.testing.expect(produced.values[11] != produced.values[12]);
+    try std.testing.expect(produced.projected.items[11]);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    for (produced.accesses.items) |*access| {
+        if (@backingInt(access.at) != 11) continue;
+        access.kind = .consume;
+        defer access.kind = .read;
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+        try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(function).?.move_assertions.?.accesses.ptr);
+    }
+    for (@constCast(retained.accesses)) |*access| {
+        if (@backingInt(access.at) != 11) continue;
+        access.kind = .consume;
+        defer access.kind = .read;
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    }
+    try t.ir.verify();
+}
+
+test "borrow clone indexed field publication reverification and OOM" {
+    try testIndexedFieldCloneAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIndexedFieldCloneAllocation, .{});
+}
+
+test "borrow clone indexed source rejects extraction calls and callable uncertainty" {
     for ([_][]const u8{
         "let main: () = {let items = [[1]]\nlet p = &items[0]\nlet extracted = p.*\n}",
         "let noop: () = {}\nlet main: () = {let items = [[1]]\nlet p = &items[0]\nnoop()\nlet copy = @clone(p.*)\n}",
         "let main: () = {let items = [[1]]\nlet p = &items[0]\n@println(items)\nlet copy = @clone(p.*)\n}",
         "let main: () = {let items = [[1]]\nlet other = [[2]]\nlet mut p = &items[0]\np = &other[0]\nlet copy = @clone(p.*)\n}",
-        "let Box = struct {values: []int,}\nlet main: () = {let items = [Box.[values = [1]]]\nlet p = &items[0].values\nlet copy = @clone(p.*)\n}",
     }) |source| testProducerError(std.testing.allocator, source, error.UnsupportedOwnershipOperation) catch |err| {
         std.debug.print("indexed rejection source: {s}\n", .{source});
         return err;

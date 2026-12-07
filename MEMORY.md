@@ -613,6 +613,23 @@ exercise the integrated table. All 74 MoveCheck-filtered tests pass in
 Debug/ReleaseSafe; all 48 borrow tests and 136 IR tests pass in ReleaseSafe.
 Executable build, formatting and diff checks pass.
 
+Borrowed clones of indexed record fields: direct adjacent clones now support
+`&items[index].field`, including nested struct field paths and captures refreshed
+inside a branch/loop basic block. The descriptor retains the whole array's owner
+identity, not a fictitious canonical element place. Array-wide loan protection,
+snapshot stability, single-use and whole-target-only temporary move rules remain.
+
+Clone checks inspect the selected layout: a field containing no callable values is
+not blocked by an unrelated owning-closure sibling. Fields that themselves contain
+callables still require the parent's conservative recursive clone guarantee; owning
+or unresolved callable contents reject. No source ownership switch is enabled.
+
+Two new source/IR tests cover nested paths, shared/mutable references, CFG refresh,
+owner/clone moves, callable siblings, rejected extraction, assertion publication,
+reverification and exhaustive allocation failures. All 76 MoveCheck-filtered tests
+pass in Debug/ReleaseSafe; all 48 borrow tests and 136 IR tests pass in ReleaseSafe.
+Executable build, formatting and diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
