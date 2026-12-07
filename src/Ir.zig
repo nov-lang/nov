@@ -64,6 +64,8 @@ pub const MoveAssertions = struct {
     view_loans: []const MoveCheck.ViewLoan = &.{},
     /// Null retains legacy reference checking without claiming owner coverage.
     reference_loans: ?[]const MoveCheck.ReferenceLoan = null,
+    /// Rebuild staged producer coverage and inferred callback contracts on verify.
+    callback_contracts: bool = false,
 };
 /// `result` is either a continuing value or the final terminal instruction.
 pub const Body = struct { instructions: []const Instruction, result: ValueId };
@@ -722,13 +724,24 @@ pub fn checkMoveAssertions(self: *const Ir, id: FunctionId, assertions: MoveAsse
     const body = function.body orelse return error.MissingFunctionBody;
     try self.validateFunction(function);
     try self.validateBodyStructure(function, body);
+    if (assertions.callback_contracts) try self.verifyStructure();
     var ownership = try Ownership.init(self.allocator, self);
     defer ownership.deinit();
-    return self.checkMoveAssertionsWithFacts(function, assertions, &ownership);
+    return self.checkMoveAssertionsWithFacts(id, assertions, &ownership);
 }
 
-fn checkMoveAssertionsWithFacts(self: *const Ir, function: Function, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
+fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
+    const function = self.getFunction(id) orelse return error.InvalidFunctionId;
     const body = function.body orelse return error.MissingFunctionBody;
+    if (assertions.callback_contracts) {
+        var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {
+            error.IncompatibleCallback, error.UnclonableClosure, error.InvalidClosureOwnership => return error.InvalidCall,
+            error.UnsupportedOwnershipOperation => return error.InvalidOwnershipAccess,
+            else => return @errorCast(err),
+        };
+        defer produced.deinit();
+        try requireMoveAvailability(try MoveCheck.checkWithLoans(self.allocator, self, ownership, body, produced.places.items, produced.accesses.items, produced.view_loans.items, produced.reference_loans.items));
+    }
     for (assertions.places, 0..) |place, i| {
         _ = self.getType(place.ty) orelse return error.InvalidTypeId;
         try self.validateSpan(place.span);
@@ -765,7 +778,7 @@ pub fn setMoveAssertions(self: *Ir, id: FunctionId, assertions: MoveAssertions) 
     const reference_loans = if (assertions.reference_loans) |loans| try self.allocator.dupe(MoveCheck.ReferenceLoan, loans) else null;
     const function = &self.functions.items[@backingInt(id)];
     if (function.move_assertions) |previous| self.freeMoveAssertions(previous);
-    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans, .reference_loans = reference_loans };
+    function.move_assertions = .{ .places = places, .accesses = accesses, .view_loans = view_loans, .reference_loans = reference_loans, .callback_contracts = assertions.callback_contracts };
 }
 
 fn freeMoveAssertions(self: *Ir, assertions: MoveAssertions) void {
@@ -953,8 +966,8 @@ pub fn verify(self: *const Ir) VerifyError!void {
     if (has_moves) {
         var ownership = try Ownership.init(self.allocator, self);
         defer ownership.deinit();
-        for (self.functions.items) |function| if (function.move_assertions) |assertions| {
-            try requireMoveAvailability(try self.checkMoveAssertionsWithFacts(function, assertions, &ownership));
+        for (self.functions.items, 0..) |function, i| if (function.move_assertions) |assertions| {
+            try requireMoveAvailability(try self.checkMoveAssertionsWithFacts(@fromBackingInt(@intCast(i)), assertions, &ownership));
         };
     }
     if (try BorrowCheck.checkSharedProgram(self.allocator, self) != null) return error.BorrowConflict;

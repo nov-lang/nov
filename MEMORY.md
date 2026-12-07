@@ -726,6 +726,22 @@ tests pass in Debug/ReleaseSafe, all 3 callback-inference tests pass in both mod
 and all 48 borrow tests and 137 IR tests pass in ReleaseSafe. Executable build,
 formatting and diff checks pass.
 
+Persistent staged callback checking: `MoveAssertions.callback_contracts` now opts a
+function into rebuilding producer coverage and inferred callback requirements on
+publication and every IR verification. Reverification detects changed callee bodies
+or targets, rather than trusting an earlier contract snapshot. Incompatible callable
+capabilities map to `InvalidCall`; unsupported producer coverage still rejects.
+The flag is copied atomically with the assertion tables and defaults off for legacy
+assertions. Existing structural and borrow/effect checks remain active.
+
+Extended callback OOM tests cover the retained flag, helper mutation from one call
+to repeated calls, verification failure and atomic rejection of replacement assertions.
+All 83 MoveCheck-filtered tests pass in Debug/ReleaseSafe, all 3 inference tests pass
+in ReleaseSafe, and all 137 IR and 48 borrow tests pass in ReleaseSafe. A combined
+validation command timed out during the final borrow-test compilation; the remaining
+checks subsequently passed separately. Executable build, formatting and diff checks
+pass. Callback parameter bodies and general higher-order flow are still staged gaps.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

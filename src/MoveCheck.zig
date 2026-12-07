@@ -1455,11 +1455,18 @@ fn testCallbackContractsAllocation(allocator: std.mem.Allocator) !void {
     var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, main);
     defer produced.deinit();
     try std.testing.expect(!produced.contracts.?.get(helper, 0).repeatable());
-    try t.ir.setMoveAssertions(main, .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items });
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(main, assertions);
     try t.ir.verify();
+    const retained = t.ir.getFunction(main).?.move_assertions.?;
+    try std.testing.expect(retained.callback_contracts);
     const code = @constCast(t.ir.getFunction(helper).?.body.?.instructions);
     code[2] = code[1];
     defer code[2] = .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } };
+    try expectOwnerAssertionError(error.InvalidCall, t.ir.verify());
+    try expectOwnerAssertionError(error.InvalidCall, t.ir.setMoveAssertions(main, assertions));
+    try std.testing.expectEqual(retained.accesses.ptr, t.ir.getFunction(main).?.move_assertions.?.accesses.ptr);
+    try std.testing.expect(t.ir.getFunction(main).?.move_assertions.?.callback_contracts);
     var rejected = AccessProducer.initFunction(allocator, &t.ir, &ownership, main) catch |err| {
         if (err == error.OutOfMemory) return err;
         try std.testing.expectEqual(error.IncompatibleCallback, err);
@@ -1845,7 +1852,7 @@ fn testOwnerBorrowSource(source: []const u8, expected: ?ConflictKind) !void {
             try std.testing.expectEqual(found.access.source, found.origin.source);
             try std.testing.expect(found.access.end <= source.len and found.origin.end <= source.len);
         } else {
-            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items });
+            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null });
             try sema.ir.verify();
         }
         return;
