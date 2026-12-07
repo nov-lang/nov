@@ -785,6 +785,29 @@ exhaustive allocation failures. All 86 MoveCheck-filtered tests pass in
 Debug/ReleaseSafe, all 3 inference tests pass in ReleaseSafe, and all 137 IR and
 48 borrow tests pass in ReleaseSafe. Executable build, formatting and diff checks pass.
 
+Returned-callable ownership now flows through supported known factory calls. The
+producer checks the factory body, combines compatible explicit/implicit returns,
+and carries the returned target's transfer, one-shot and cloning facts into the
+caller. Forwarding factories work; owning reusable results remain non-copyable and
+unclonable, while copied environments retain their copy/clone permissions. Caller
+arguments still transfer normally. Distinct factory targets cannot be merged under
+a representative with potentially different returned-environment policies.
+
+Inference rejects recursive factory cycles and uses a bounded return path rather
+than recursing indefinitely. Unknown callbacks, callback-valued captures, borrowed
+returned environments and factory results inside capture summaries remain
+unsupported. Returned-callable callers opt into persistent producer reverification;
+changing a returned closure from reusable to one-shot invalidates a caller that
+invokes it twice. Source ownership semantics remain staged.
+
+Two new source tests cover owning/reusable/one-shot/copied results, forwarding,
+argument/result moves, unclonable environments, mixed factories and recursion.
+Expanded IR/OOM tests cover factory callers, independent environments, persistent
+reverification and atomic rejection after returned-policy mutation. All 88
+MoveCheck-filtered tests pass in Debug/ReleaseSafe; all 3 inference tests, 137 IR
+tests and 48 borrow tests pass in ReleaseSafe. Executable build, formatting and
+diff checks pass.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

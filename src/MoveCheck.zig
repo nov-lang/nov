@@ -150,6 +150,7 @@ pub const AccessProducer = struct {
     view_loans: std.ArrayList(ViewLoan) = .empty,
     reference_loans: std.ArrayList(ReferenceLoan) = .empty,
     contracts: ?CallbackRequirements = null,
+    returned_callables: bool = false,
 
     const ClonePolicy = enum {
         allowed,
@@ -168,11 +169,15 @@ pub const AccessProducer = struct {
         one_shot: bool = false,
         cloneable: bool = true,
         target: ?Ir.FunctionId = null,
+        returns_callable: bool = false,
     };
 
     fn sameCallablePolicy(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) bool {
-        if (a.transfer != b.transfer or a.one_shot != b.one_shot or a.cloneable != b.cloneable) return false;
+        if (a.transfer != b.transfer or a.one_shot != b.one_shot or a.cloneable != b.cloneable or a.returns_callable != b.returns_callable) return false;
         if (a.target == b.target) return true;
+        // A representative target cannot stand in for factories whose returned
+        // environments may have different ownership or callability policies.
+        if (a.returns_callable) return false;
         if (self.contracts) |*contracts| {
             return contracts.compatible(a.target orelse return false, b.target orelse return false);
         }
@@ -640,7 +645,42 @@ pub const AccessProducer = struct {
         return escaped;
     }
 
+    fn returnedCallable(self: *const AccessProducer, allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, target: Ir.FunctionId, path: []const Ir.FunctionId) ProducerError!KnownCallable {
+        // This is bounded staged interprocedural inference, not recursive
+        // polymorphic environment unification.
+        if (path.len >= 32) return error.UnresolvedOwnership;
+        for (path) |active| if (active == target) return error.UnresolvedOwnership;
+        const function = ir.getFunction(target) orelse return error.InvalidFunctionId;
+        const body = function.body orelse return error.UnresolvedOwnership;
+        try ir.verifyBodyStructure(target, body);
+        const nested_path = try allocator.alloc(Ir.FunctionId, path.len + 1);
+        defer allocator.free(nested_path);
+        @memcpy(nested_path[0..path.len], path);
+        nested_path[path.len] = target;
+        var producer = try initWithReturns(allocator, ir, ownership, body, target, false, nested_path);
+        defer producer.deinit();
+        if (try checkWithLoans(allocator, ir, ownership, body, producer.places.items, producer.accesses.items, producer.view_loans.items, producer.reference_loans.items) != null)
+            return error.InvalidClosureOwnership;
+        var result: ?KnownCallable = null;
+        if (!Ir.terminates(body, body.result) and ir.getType(body.instructions[@backingInt(body.result)].ty).? == .function)
+            result = try producer.callable(body.result);
+        for (body.instructions) |instruction| {
+            if (instruction.op != .return_value) continue;
+            const value = instruction.op.return_value orelse continue;
+            const incoming = try producer.callable(value);
+            if (result) |previous| {
+                if (!self.sameCallablePolicy(previous, incoming)) return error.UnresolvedOwnership;
+            }
+            result = incoming;
+        }
+        return result orelse error.UnresolvedOwnership;
+    }
+
     fn initInner(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool) ProducerError!AccessProducer {
+        return initWithReturns(allocator, ir, ownership, body, id, summarizing, &.{});
+    }
+
+    fn initWithReturns(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool, return_path: []const Ir.FunctionId) ProducerError!AccessProducer {
         const edges = try ControlFlow.build(allocator, body);
         defer allocator.free(edges);
         var rebound = false;
@@ -945,7 +985,7 @@ pub const AccessProducer = struct {
                         },
                         .shared, .exclusive => return error.UnsupportedOwnershipOperation,
                     };
-                    known_callable = .{ .transfer = summary.transfer, .one_shot = summary.one_shot, .cloneable = summary.cloneable, .target = closure.function };
+                    known_callable = .{ .transfer = summary.transfer, .one_shot = summary.one_shot, .cloneable = summary.cloneable, .target = closure.function, .returns_callable = ownership.get(ir.getType(instruction.ty).?.function.result).callables };
                 },
                 .call => |call| {
                     const callee = try self.callable(call.callee);
@@ -962,10 +1002,15 @@ pub const AccessProducer = struct {
                         }
                         try self.consume(arg);
                     }
+                    if (ir.getType(instruction.ty).? == .function) {
+                        self.returned_callables = true;
+                        if (summarizing) return error.UnsupportedOwnershipOperation;
+                        known_callable = try self.returnedCallable(allocator, ir, ownership, callee.target orelse return error.UnresolvedOwnership, return_path);
+                    }
                 },
                 .function_ref => |function| {
                     if (ir.getFunction(function).?.captures.len != 0) return error.UnresolvedOwnership;
-                    known_callable = .{ .transfer = .copy, .target = function };
+                    known_callable = .{ .transfer = .copy, .target = function, .returns_callable = ownership.get(ir.getType(instruction.ty).?.function.result).callables };
                 },
                 .value_clone, .array_clone => |value| {
                     try self.read(at, value);
@@ -1063,7 +1108,7 @@ pub const AccessProducer = struct {
                         if (required.unresolved) return error.UnresolvedOwnership;
                         // The formal owns an abstract environment. Reusability
                         // permits calls, never copying that environment.
-                        known_callable = .{ .transfer = .move, .one_shot = !required.repeatable(), .cloneable = required.cloneable };
+                        known_callable = .{ .transfer = .move, .one_shot = !required.repeatable(), .cloneable = required.cloneable, .returns_callable = ownership.get(ty.function.result).callables };
                     }
                 },
                 .constant, .loop_continue, .short_circuit => {},
@@ -1486,6 +1531,28 @@ fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected:
     return error.MissingMain;
 }
 
+test "returned callable ownership producer preserves owning reusable and one shot facts" {
+    const factories = "let make: (items: []int) -> () -> uint = () { @len(items) }\n" ++
+        "let take: (items: []int) -> () -> []int = () { items }\n" ++
+        "let copied: (n: int) -> () -> int = () { n }\n";
+    try testOwnerBorrowSource(factories ++ "let main: () = {let get = make([1, 2])\n@println(get(), get())}", null);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let get = copied(1)\nlet alias = get\nlet clone = @clone(get)\n@println(get(), alias(), clone())}", null);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let consume = take([1])\n@println(consume())}", null);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let get = make([1])\nlet moved = get\n@println(moved(), moved())}", null);
+    try testOwnerBorrowSource(factories ++ "let again: (items: []int) -> () -> uint = make(items)\nlet main: () = {let get = again([1])\n@println(get(), get())}", null);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let get = make([1])\nlet moved = get\n@println(get(), moved())}", .use_after_move);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let consume = take([1])\n@println(consume(), consume())}", .use_after_move);
+    try testOwnerBorrowSource(factories ++ "let main: () = {let items = [1]\nlet get = make(items)\n@println(items, get())}", .use_after_move);
+    try testProducerError(std.testing.allocator, factories ++ "let main: () = {let get = make([1])\nlet copy = @clone(get)\n}", error.UnclonableClosure);
+}
+
+test "returned callable ownership producer rejects mixed factories and recursive inference" {
+    const factories = "let make: (items: []int) -> () -> uint = () { @len(items) }\n" ++
+        "let other: (items: []int) -> () -> uint = () { @len(items) }\n";
+    try testProducerError(std.testing.allocator, factories ++ "let main: (flag: bool) = {let factory = if flag {make} else {other}\nlet get = factory([1])\n}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let recursive: () -> () -> int = recursive()\nlet main: () = {let f = recursive()\n}", error.UnresolvedOwnership);
+}
+
 test "escaping capture ownership producer moves readonly owners into reusable closures" {
     for ([_][]const u8{
         "let main: (items: []int) -> () -> uint = () { @len(items) }",
@@ -1514,13 +1581,16 @@ fn testEscapingCaptureAllocation(allocator: std.mem.Allocator) !void {
     const count = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .unsigned } });
     const callback = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = count } });
     const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.array}, .result = callback } });
+    const outer = try t.ir.internType(.{ .array = .{ .child = t.array } });
     const closure = try t.ir.addFunction("escaped_length", callback, span);
     t.ir.functions.items[@backingInt(closure)].is_closure = true;
     t.ir.functions.items[@backingInt(closure)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
     try t.ir.publishFunctionBody(closure, &.{
         .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
-        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(0) } },
-    }, @fromBackingInt(1));
+        .{ .ty = t.array, .span = span, .op = .{ .array_clone = @fromBackingInt(0) } },
+        .{ .ty = outer, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(1)} } },
+        .{ .ty = count, .span = span, .op = .{ .array_len = @fromBackingInt(2) } },
+    }, @fromBackingInt(3));
     const factory = try t.ir.addFunction("factory", signature, span);
     try t.ir.publishFunctionBody(factory, &.{
         .{ .ty = t.array, .span = span, .op = .{ .parameter = 0 } },
@@ -1531,6 +1601,19 @@ fn testEscapingCaptureAllocation(allocator: std.mem.Allocator) !void {
         .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
         .{ .ty = t.unit, .span = span, .op = .{ .return_value = @fromBackingInt(5) } },
     }, @fromBackingInt(6));
+    const main_signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const caller = try t.ir.addFunction("factory_caller", main_signature, span);
+    try t.ir.publishFunctionBody(caller, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = signature, .span = span, .op = .{ .function_ref = factory } },
+        .{ .ty = callback, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(1), .args = &.{@fromBackingInt(0)} } } },
+        .{ .ty = callback, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = count, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(4), .args = &.{} } } },
+        .{ .ty = callback, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = count, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(6), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{ @fromBackingInt(5), @fromBackingInt(7) }, .newline = true } } },
+    }, @fromBackingInt(8));
     var ownership = try Ownership.init(allocator, &t.ir);
     defer ownership.deinit();
     var borrowed = try CaptureSummary.init(allocator, &t.ir, &ownership, closure);
@@ -1555,6 +1638,25 @@ fn testEscapingCaptureAllocation(allocator: std.mem.Allocator) !void {
         try t.ir.setMoveAssertions(factory, assertions);
     }
     try t.ir.verify();
+    var caller_proof = try AccessProducer.initFunction(allocator, &t.ir, &ownership, caller);
+    defer caller_proof.deinit();
+    try std.testing.expect(caller_proof.returned_callables);
+    const caller_assertions: Ir.MoveAssertions = .{ .places = caller_proof.places.items, .accesses = caller_proof.accesses.items, .reference_loans = caller_proof.reference_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(caller, caller_assertions);
+    try t.ir.verify();
+    const caller_retained = t.ir.getFunction(caller).?.move_assertions.?;
+    // Consuming the original capture instead of a clone makes the returned
+    // closure one-shot without changing its ordinary function signature.
+    const closure_code = @constCast(t.ir.getFunction(closure).?.body.?.instructions);
+    const saved_clone = closure_code[1];
+    closure_code[1].op = .{ .array_literal = &.{} };
+    defer closure_code[1] = saved_clone;
+    const elements = @constCast(closure_code[2].op.array_literal);
+    elements[0] = @fromBackingInt(0);
+    defer elements[0] = @fromBackingInt(1);
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(caller, caller_assertions));
+    try std.testing.expectEqual(caller_retained.accesses.ptr, t.ir.getFunction(caller).?.move_assertions.?.accesses.ptr);
 }
 
 test "escaping capture ownership producer publication reusable ownership and OOM" {
@@ -2026,7 +2128,7 @@ fn testOwnerBorrowSource(source: []const u8, expected: ?ConflictKind) !void {
             try std.testing.expectEqual(found.access.source, found.origin.source);
             try std.testing.expect(found.access.end <= source.len and found.origin.end <= source.len);
         } else {
-            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null });
+            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null or produced.returned_callables });
             try sema.ir.verify();
         }
         return;
