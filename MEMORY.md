@@ -1060,6 +1060,29 @@ nested arrays, field moves, loans, evaluation order, global restrictions, closur
 callability/escape, publication/reverification and exhaustive allocation failures.
 The runtime allocation path is unchanged; consumed inputs permit later reuse.
 
+Built-in array `+=` now mutates the selected target and consumes its RHS in the
+staged producer. It preserves the target's initialization and version checks,
+validates recursive callable clone-policy writes, and propagates escapes from
+returned/global array storage into appended closures. Exclusive target captures
+remain reusable with fresh RHS values; consuming a captured RHS makes the closure
+one-shot. Five source/IR tests cover owner/source reuse, cloning, self-extension,
+restoration, globals/fields, live loans, captures, escaping callable storage,
+publication/reverification and exhaustive allocation failures.
+
+Legacy readonly-to-writable capability adaptation can still insert implicit clones
+before `+`/`+=` operands; source tests use matching capabilities, and direct IR covers
+a readonly RHS consumed without copying. Those inserted clones retain their actual
+IR meaning until the coordinated migration, rather than being mistaken for explicit
+source moves. Local-reference/indexed descriptor transport remains conservatively
+limited. Replacing the LHS while evaluating the RHS fails existing staged version
+checks; this does not settle the deferred source evaluation-order proposal. Backend
+allocation and capacity behavior remain unchanged; reuse of consumed storage is a
+deferred optimization, not part of this ownership-proof change. All 133 MoveCheck
+tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
+and the 3 callback-inference tests, closure-flow test, executable build, formatting
+and diff checks pass. New focused concat/extend OOM groups each finish under a second
+in Debug; no full frontend/backend or CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
