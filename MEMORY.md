@@ -1133,8 +1133,10 @@ retain their ordinary ownership behavior. Published assertions always rebuild
 consuming-iteration coverage, even when callback contracts were not requested.
 
 The bounded proof supports single-array iteration and array-driven zips, including
-open indices and user continuations after compiler cursor progression. Mixed zips
-with string/range drivers and unresolved callable-element policies remain conservative.
+open indices and user continuations after compiler cursor progression. At this
+checkpoint, mixed zips with string/range drivers and unresolved callable-element
+policies remained conservative; array-driver normalization below removes the former
+source-level restriction.
 String/range projection and UTF8 cursor reads are covered as copyable operations.
 No runtime removal, per-element hole bitmap, storage reuse or source ownership switch
 is introduced. GC may retain consumed handles in private cursor backing storage;
@@ -1150,6 +1152,24 @@ IR, 48 borrow, 3 callback-inference and closure-flow tests pass in ReleaseSafe.
 Frontend iteration/zip groups pass, the CLI iteration suite passes 5/5 with a 20s
 per-test timeout, and build/formatting/diff checks pass. The new focused group,
 including exhaustive allocation failures, finishes under a second in Debug.
+
+Mixed-source zip lowering now prefers the first array as its private driver, even
+when a string, range or borrowed view precedes it in the header. Source evaluation
+remains left-to-right, and every bounded cardinality is checked before loans/body
+execution. This gives consuming arrays the existing validated array-driven cursor
+shape without trusting a new range/UTF8 progression annotation. Visible bindings,
+continuations, early exits and Unicode scalar cardinalities are unchanged; inclusive
+MAX ranges do not advance on exhaustion. Raw non-array-driven owned cursor IR still
+rejects when it lacks a proof, rather than weakening the validator.
+
+A staged producer test covers leading Unicode strings/ranges/views, nested owned
+rows, continuation moves, empty arrays and narrow inclusive endpoints. The frontend
+OOM matrix now includes driver replacement, and a Nov runtime regression covers
+left-to-right header effects with strings/ranges before arrays and MAX endpoints.
+All 142 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and the five frontend zip tests (including OOM) pass. All seven
+CLI zip tests pass at O0/O3 with a 20s per-test timeout. Build, Zig/Nov formatting
+and diff checks pass; no full frontend/backend or CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

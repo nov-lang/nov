@@ -65,6 +65,38 @@ let source_order: () = {
 }
 
 @[test]
+let nonarray_sources_before_array: () = {
+    let mut order: uint = 0
+    let mut count: uint = 0
+    loop ch, n, row in {
+        order = order * 10 + 1
+        "é😀"
+    }, {
+        order = order * 10 + 2
+        @as(uint, 4)..6
+    }, {
+        order = order * 10 + 3
+        @as([][]uint, [[7], [8]])
+    } {
+        @assert(order == 123)
+        @assert(ch == if count == 0 { 'é' } else { '😀' })
+        @assert(n == count + 4)
+        @assert(row[0] == count + 7)
+        count += 1
+    }
+    @assert(order == 123 and count == 2)
+
+    loop n, value in @as(u8, 255)..=255, [1] {
+        @assert(n == 255 and value == 1)
+        continue
+    }
+    loop n, value in @as(i8, 127)..=127, [1] {
+        @assert(n == 127 and value == 1)
+        continue
+    }
+}
+
+@[test]
 let range_cardinalities: () = {
     let mut count: int = 0
     loop a, b, c in -2..1, @as(int, 4)..=6, [1, 2, 3] {

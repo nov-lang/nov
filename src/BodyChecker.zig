@@ -5179,7 +5179,9 @@ const Context = struct {
                 else => return self.fail(.unsupported_iteration, source_node, null),
             };
             state.* = .{ .node = source_node, .binding = binding_node, .ty = ty, .element = element, .index_type = if (source == .range) element else try self.ir.internType(.{ .integer = .{ .signedness = .signed, .bits = Ir.native_pointer_bits } }), .open = open, .by_ref = by_ref, .owner = owner };
-            if (!open and driver == null) driver = i;
+            // Equal cardinalities let an array provide a canonical monotone
+            // driver without changing source evaluation or visible bindings.
+            if (!open and (driver == null or (source == .array and self.ir.getType(states[driver.?].ty).? != .array))) driver = i;
             if (source == .array and owner != null) {
                 const binding = owner.?;
                 reservation.* = .{ .owner = if (binding.loan_owner) |loan| loan.owner else binding.name_span, .origin = location_span, .parent = self.reservation, .reads_allowed = !by_ref, .iteration = true };
@@ -14953,7 +14955,8 @@ test "zip iteration asserts cardinalities before the body and open overflow only
 test "zip iteration source reservations probes and lowering clean up under OOM" {
     for ([_][]const u8{
         "let mut a=[1]\nlet mut b=[2]\nloop &x,&y,r,i in a,b,\"é\",0.. {x.* +=y.*\n@println(r,i)} else {}",
-        "let n=loop a,b,i in [1],[2],-1.. {break b} else {0}\n@println(n)",
+        "loop ch,n,row in \"é😀\",@as(uint,4)..6,[[1],[2]] {@println(ch,n,row)}",
+        "let n=loop a,b,i in [1],[2],-1.. {break b} else {0}",
         "let sink:(value:int)={}\nsink(loop a,b in [true],[1] {break b} else {0})",
     }) |body| try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testZipBody, .{ body, @as(?Module.Diagnostic.Tag, null) });
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testZipBody, .{ "let mut a=[1]\nloop &x,&y in a,a {}", @as(?Module.Diagnostic.Tag, .borrow_conflict) });

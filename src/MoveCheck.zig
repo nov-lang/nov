@@ -5656,6 +5656,20 @@ test "owned iteration producer consumes zipped arrays and preserves copied indic
     try testOwnerBorrowSource("let main: () = {let a = [1, 2]\nlet b = [3, 4]\nloop left, right in a[..], b[..] {@println(left, right)}\n@println(a, b)}", null);
 }
 
+test "owned iteration producer handles leading strings ranges and views in zips" {
+    const take = "let take: (row: []int) = {@println(row)}\n";
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop ch, row in \"é😀\", rows {@println(ch)\ntake(row)}\n}", null);
+    try testOwnerBorrowSource(take ++ "let main: () = {let range = 4..=5\nlet rows = [[1], [2]]\nloop n, row in range, rows {@println(n)\ntake(row)}\n@println(range)}", null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1], [2]]\nloop ch, row in \"é😀\", rows {@println(ch, row)}\n@println(rows)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let labels = [1, 2]\nlet rows = [[3], [4]]\nloop label, row in labels[..], rows {@println(label, row)}\n@println(labels)}", null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1], [2]]\nloop ch, n, row, i in \"é😀\", 4..6, rows, 0.. {@println(ch, n, row, i)}\n}", null);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop ch, row in \"é😀\", rows : take(row) {@println(ch, row)}\n}", null);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop ch, row in \"é😀\", rows : @println(row) {take(row)}\n}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1]]\nloop n, row in @as(u8, 255)..=255, rows {@println(n, row)}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1]]\nloop n, row in @as(i8, 127)..=127, rows {@println(n, row)}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let rows: [][]int = []\nloop n, row in 0..0, rows {@println(n, row)}\n@println(rows)}", .use_after_move);
+}
+
 fn testOwnedIterationAllocation(allocator: std.mem.Allocator) !void {
     var t = try Tests.init(allocator);
     defer t.deinit();
