@@ -1171,6 +1171,37 @@ pass in ReleaseSafe, and the five frontend zip tests (including OOM) pass. All s
 CLI zip tests pass at O0/O3 with a 20s per-test timeout. Build, Zig/Nov formatting
 and diff checks pass; no full frontend/backend or CLI-suite pass is claimed.
 
+Concrete callable array elements now retain a uniform inferred environment policy
+through literals, owner transfers, top-level capability conversions, explicit clones,
+readonly views, inline record fields and concatenation. Copyable function elements
+can be copied by indexing or borrowed-view iteration; consuming iteration transfers
+non-copyable elements and enforces one-shot calls/cloning restrictions. A reusable
+owning closure can also be invoked readonly through an index, but cannot move out
+through indexing or be implicitly copied. Borrowed callable storage remains rejected.
+
+Known element policies are invariant across writes, including callback-parameter
+requirements; mismatched or unresolved writes reject rather than letting an earlier
+loop or retained snapshot assume stale callability. Literal emptiness is not retained
+as a storage invariant across moves/clones into slots/fields: a later loop backedge
+may observe replacement. Empty or incompatible element facts never silently grant
+copy/call permissions. Opaque reference forwarding and shared/exclusive captures of
+tracked callable-array storage remain unsupported until policy-preserving argument
+and capture flow is proven. Owning captures may still move storage away normally.
+
+Indexed callable instructions force producer rebuilding on assertion publication
+and verification even without the caller's optional callback-contract flag. Five
+source/IR tests cover copyable/reusable/one-shot elements, views/clones, ordinary
+indexing, record fields, constructors/writes/concatenation, callback contracts,
+reference/capture boundaries, stale empty-state loops, publication/reverification
+and exhaustive allocation failures. Mixed-capability arrays, opaque callable-array
+parameters/results, nested callable-element layouts and generalized capability joins
+remain unresolved rather than acquiring guessed permissions. No new callable syntax,
+trait contract, implicit clone, runtime layout or source ownership switch is added.
+All 147 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and the 3 callback-inference tests, closure-flow test, executable
+build, formatting and diff checks pass. The new focused source/IR/OOM group finishes
+in about one second in Debug; no full frontend/backend or CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

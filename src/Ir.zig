@@ -739,11 +739,12 @@ pub fn checkMoveAssertions(self: *const Ir, id: FunctionId, assertions: MoveAsse
 fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
     const function = self.getFunction(id) orelse return error.InvalidFunctionId;
     const body = function.body orelse return error.MissingFunctionBody;
-    var owned_iteration = false;
+    var derived_policies = false;
     for (body.instructions) |instruction| {
-        if (instruction.op == .array_loan and instruction.op.array_loan.consuming) owned_iteration = true;
+        if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
+        if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
     }
-    if (assertions.callback_contracts or owned_iteration) {
+    if (assertions.callback_contracts or derived_policies) {
         var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {
             error.IncompatibleCallback, error.UnclonableClosure, error.InvalidClosureOwnership, error.EscapingBorrowedCapture => return error.InvalidCall,
             error.UnsupportedOwnershipOperation => return error.InvalidOwnershipAccess,
