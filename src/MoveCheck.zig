@@ -143,8 +143,8 @@ pub const AccessProducer = struct {
     accesses: std.ArrayList(Access) = .empty,
     /// A load names its storage place, not a new independent owner.
     values: []?usize,
-    /// Indexed/union projections cannot transfer ownership out of their parent yet.
-    projected: std.ArrayList(bool) = .empty,
+    /// Indexing may borrow non-copyable elements, but never move them out.
+    projected: std.ArrayList(ValueProjection) = .empty,
     fields: std.AutoHashMapUnmanaged(Projection, usize) = .empty,
     globals: std.AutoHashMapUnmanaged(Ir.GlobalId, usize) = .empty,
     snapshots: std.ArrayList(?usize) = .empty,
@@ -157,6 +157,8 @@ pub const AccessProducer = struct {
     contracts: ?CallbackRequirements = null,
     returned_callables: bool = false,
     closure_loans: std.ArrayList(ClosureLoan) = .empty,
+
+    const ValueProjection = enum { none, indexed, other };
 
     const ClonePolicy = enum {
         allowed,
@@ -354,16 +356,20 @@ pub const AccessProducer = struct {
     }
 
     fn requireWholeValue(self: *const AccessProducer, value: Ir.ValueId) !void {
-        if (self.projected.items[@backingInt(value)]) return error.UnsupportedOwnershipOperation;
+        switch (self.projected.items[@backingInt(value)]) {
+            .none => {},
+            .indexed => return error.MoveFromIndex,
+            .other => return error.UnsupportedOwnershipOperation,
+        }
     }
 
-    fn project(self: *AccessProducer, ownership: *const Ownership, at: Ir.ValueId, ty: Ir.TypeId, base: Ir.ValueId) !bool {
+    fn project(self: *AccessProducer, ownership: *const Ownership, at: Ir.ValueId, ty: Ir.TypeId, base: Ir.ValueId, kind: ValueProjection) !bool {
         try self.read(at, base);
         switch (ownership.get(ty).transfer()) {
             .copy => return false,
             .move => {
                 self.values[@backingInt(at)] = self.values[@backingInt(base)];
-                self.projected.items[@backingInt(at)] = true;
+                self.projected.items[@backingInt(at)] = if (kind == .indexed or self.projected.items[@backingInt(base)] == .indexed) .indexed else .other;
                 self.snapshots.items[@backingInt(at)] = self.snapshots.items[@backingInt(base)];
                 return true;
             },
@@ -778,7 +784,7 @@ pub const AccessProducer = struct {
             @memset(self.capture_places.items, null);
         }
         try self.projected.resize(allocator, body.instructions.len);
-        @memset(self.projected.items, false);
+        @memset(self.projected.items, .none);
         try self.snapshots.resize(allocator, body.instructions.len);
         @memset(self.snapshots.items, null);
         // Lexical adjacency must also be execution adjacency: the descriptor
@@ -863,7 +869,7 @@ pub const AccessProducer = struct {
                         else selected: {
                             const local = localTarget(body, borrow, false, starts).?;
                             const selection = body.instructions[@backingInt(local.start)].op.borrow_start;
-                            self.projected.items[i] = selection.index != null;
+                            self.projected.items[i] = if (selection.index != null) .indexed else .none;
                             var target = self.values[@backingInt(local.owner)].?;
                             // Indexed field paths project within an element, not
                             // within the parent array's canonical place tree.
@@ -970,8 +976,8 @@ pub const AccessProducer = struct {
                 },
                 .field_read => |field| {
                     try self.readSnapshot(at, field.base);
-                    if (self.projected.items[@backingInt(field.base)]) {
-                        if (try self.project(ownership, at, instruction.ty, field.base)) continue;
+                    if (self.projected.items[@backingInt(field.base)] != .none) {
+                        if (try self.project(ownership, at, instruction.ty, field.base, .other)) continue;
                     } else {
                         const parent = self.values[@backingInt(field.base)] orelse return error.UnsupportedOwnershipOperation;
                         const place = try self.fieldPlace(ir, parent, field.index, instruction.span);
@@ -998,11 +1004,11 @@ pub const AccessProducer = struct {
                     }
                 },
                 .union_payload, .union_tag => |field| {
-                    if (try self.project(ownership, at, instruction.ty, field.base)) continue;
+                    if (try self.project(ownership, at, instruction.ty, field.base, .other)) continue;
                 },
                 .array_index => |index| {
                     try self.read(at, index.index);
-                    if (try self.project(ownership, at, instruction.ty, index.array)) continue;
+                    if (try self.project(ownership, at, instruction.ty, index.array, .indexed)) continue;
                 },
                 .field_store => |store| {
                     try self.requireOwnedCallableStorage(ir, store.value, body);
@@ -1064,7 +1070,7 @@ pub const AccessProducer = struct {
                         try self.read(at, value);
                         self.values[i] = self.values[@backingInt(value)];
                         self.snapshots.items[i] = self.snapshots.items[@backingInt(value)];
-                        self.projected.items[i] = true;
+                        self.projected.items[i] = .other;
                         continue;
                     }
                     // Lowering materializes an immutable capture in a local slot
@@ -4048,7 +4054,8 @@ fn testTraversalOwnerAllocation(allocator: std.mem.Allocator) !void {
     try t.ir.verify();
     const retained = t.ir.getFunction(function).?.move_assertions.?;
     try std.testing.expectEqual(produced.values[1], produced.values[4]);
-    try std.testing.expect(produced.projected.items[4] and produced.projected.items[5]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.other, produced.projected.items[4]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.other, produced.projected.items[5]);
     {
         var escaping = code;
         escaping[6].op = .{ .local_slot = @fromBackingInt(5) };
@@ -4135,7 +4142,7 @@ fn testIndexedFieldCloneAllocation(allocator: std.mem.Allocator) !void {
     defer produced.deinit();
     try std.testing.expectEqual(produced.values[4], produced.values[11]);
     try std.testing.expect(produced.values[11] != produced.values[12]);
-    try std.testing.expect(produced.projected.items[11]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.indexed, produced.projected.items[11]);
     const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
     try t.ir.setMoveAssertions(function, assertions);
     try t.ir.verify();
@@ -4231,8 +4238,8 @@ fn testIndexedBorrowClone(allocator: std.mem.Allocator) !void {
         try std.testing.expectEqual(root, produced.values[11].?);
         try std.testing.expectEqual(root, produced.reference_loans.items[0].owner);
         try std.testing.expect(root != produced.values[12].?);
-        try std.testing.expect(produced.projected.items[11]);
-        try std.testing.expect(!produced.projected.items[12]);
+        try std.testing.expectEqual(AccessProducer.ValueProjection.indexed, produced.projected.items[11]);
+        try std.testing.expectEqual(AccessProducer.ValueProjection.none, produced.projected.items[12]);
         try std.testing.expect(localMoveTarget(.{ .instructions = &code, .result = @fromBackingInt(12) }, @fromBackingInt(9)) == null);
         const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
         try t.ir.setMoveAssertions(function, assertions);
@@ -5537,29 +5544,91 @@ test "partial struct ownership producer moves and restores canonical fields thro
     try testSource(std.testing.allocator, arguments ++ "let main: () = {let r = R.[a = [1], n = 2]\ntake(r.a, {@println(r)\n2})}", true);
 }
 
+test "indexed ownership producer rejects transfers without leaving element holes" {
+    const rows = "let main: () = {let rows = [[1], [2]]\n";
+    for ([_][]const u8{
+        "let row = rows[0]\n}",
+        "let nested = [rows[0]]\n}",
+        "let joined = rows[0] + [3]\n}",
+        "let view = rows[..]\nlet row = view[0]\n}",
+        "let row = rows[-1]\n}",
+    }) |body| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ rows, body });
+        defer std.testing.allocator.free(source);
+        try testProducerError(std.testing.allocator, source, error.MoveFromIndex);
+    }
+    try testProducerError(std.testing.allocator, "let take: (row: []int) = {}\nlet main: () = {let rows = [[1]]\ntake(rows[0])}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () = {let row = [[1]][0]\n}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () = {let rows: [][]mut int = [[1]]\nlet mut target = [2]\ntarget += rows[0]}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () = {let rows = [[1]]\nlet take = () -> []int {rows[0]}\n}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () -> []int = {let rows = [[1]]\nreturn rows[0]}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () -> []int = {let rows = [[1]]\nrows[0]}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) -> []int = {let rows = [[1]]\nif flag {rows[0]} else {[2]}}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let main: () = {let rows: [][]mut int = [[1]]\nlet row: []int = rows[0]\n}", error.MoveFromIndex);
+}
+
+test "indexed ownership producer permits borrowed reads explicit clones and copyable elements" {
+    try testOwnerBorrowSource("let main: () = {let rows = [[1], [2]]\n@println(rows[0], @len(rows[0]), @TypeOf(rows[0]))\nlet row = @clone(rows[0])\n@println(rows, row)}", null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1], [2]]\nlet view = rows[..]\nlet row = @clone(view[0])\n@println(rows, view, row)}", null);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1]]\nlet p = &rows[0]\nlet row = @clone(p.*)\n@println(rows, row)}", null);
+    try testOwnerBorrowSource("let take: (row: []int) = {@println(row)}\nlet main: () = {let rows = [[1]]\ntake(@clone(rows[0]))\n@println(rows)}", null);
+    try testOwnerBorrowSource("let main: () = {let numbers = [1, 2]\nlet number = numbers[0]\nlet strings = [\"hi\"]\nlet text = strings[0]\n@println(numbers, number, strings, text)}", null);
+    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet rows = [[() -> []int {items}]]\nlet copy = @clone(rows[0])\n}", error.UnclonableClosure);
+    const record = "let R = struct {values: []int, n: int,}\n";
+    try testOwnerBorrowSource(record ++ "let main: () = {let rows = [R.[values = [1], n = 2]]\nlet number = rows[0].n\nlet values = @clone(rows[0].values)\n@println(rows, number, values)}", null);
+    try testProducerError(std.testing.allocator, record ++ "let main: () = {let rows = [R.[values = [1], n = 2]]\nlet row = rows[0]\n}", error.MoveFromIndex);
+}
+
+fn testIndexedMoveAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const rows = try t.ir.internType(.{ .array = .{ .child = t.array } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{rows}, .result = t.array } });
+    const function = try t.ir.addFunction("clone_index", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = rows, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = rows, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = rows, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_index = .{ .array = @fromBackingInt(2), .index = @fromBackingInt(3) } } },
+        .{ .ty = t.array, .span = span, .op = .{ .value_clone = @fromBackingInt(4) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+    }, @fromBackingInt(7));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expectEqual(AccessProducer.ValueProjection.indexed, produced.projected.items[4]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.none, produced.projected.items[5]);
+    try std.testing.expect(produced.values[4] != produced.values[5]);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const code = @constCast(t.ir.getFunction(function).?.body.?.instructions);
+    code[6].op.local_slot = @fromBackingInt(4);
+    defer code[6].op.local_slot = @fromBackingInt(5);
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "indexed ownership producer publication reverification and OOM" {
+    try testIndexedMoveAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testIndexedMoveAllocation, .{});
+}
+
 test "projection ownership producer rejects indexed and union ownership transfers" {
     for ([_][]const u8{
         "let main: () = {let a = [[1]]\nlet b = a[0]\n}",
         "let R = struct {values: []int,}\nlet main: () = {let a = [R.[values = [1]]]\nlet b = a[0].values\n}",
-        "let U = union {some: []int, none,}\nlet main: () = {let a: U = .some[[1]]\nmatch a {.some[items] => {let b = items\n}\n.none => {}}}",
         "let main: () -> []int = {let a = [[1]]\nloop {break a[0]}}",
-    }) |source| {
-        var module = try Module.init(std.testing.allocator, "partial-move.nov", source);
-        defer module.deinit();
-        var sema = try Lowering.lower(&module);
-        defer sema.deinit();
-        try std.testing.expect(sema.lowering_complete);
-        try sema.ir.verifyStructure();
-        var ownership = try Ownership.init(std.testing.allocator, &sema.ir);
-        defer ownership.deinit();
-        var found = false;
-        for (sema.ir.functions.items) |function| {
-            if (!std.mem.eql(u8, function.name, "main")) continue;
-            found = true;
-            try std.testing.expectError(error.UnsupportedOwnershipOperation, AccessProducer.init(std.testing.allocator, &sema.ir, &ownership, function.body.?));
-        }
-        try std.testing.expect(found);
-    }
+    }) |source| try testProducerError(std.testing.allocator, source, error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, "let U = union {some: []int, none,}\nlet main: () = {let a: U = .some[[1]]\nmatch a {.some[items] => {let b = items\n}\n.none => {}}}", error.UnsupportedOwnershipOperation);
 }
 
 test "snapshot ownership producer rejects stale retained owners without poisoning fresh reads" {
@@ -5666,9 +5735,9 @@ fn testProjectionProducerAllocation(allocator: std.mem.Allocator) !void {
     var produced = try AccessProducer.init(allocator, &t.ir, &ownership, t.ir.getFunction(function).?.body.?);
     defer produced.deinit();
     try std.testing.expectEqual(produced.values[3].?, produced.places.items[produced.values[5].?].projection.?.parent);
-    try std.testing.expect(!produced.projected.items[5]);
-    try std.testing.expect(!produced.projected.items[6]);
-    try std.testing.expect(!produced.projected.items[7]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.none, produced.projected.items[5]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.none, produced.projected.items[6]);
+    try std.testing.expectEqual(AccessProducer.ValueProjection.none, produced.projected.items[7]);
     try std.testing.expect(produced.values[3].? != produced.values[6].?);
     try t.ir.setMoveAssertions(function, .{ .places = produced.places.items, .accesses = produced.accesses.items });
     try t.ir.verify();

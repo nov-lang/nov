@@ -421,6 +421,7 @@ pub const VerifyError = ValidationError || error{
     InvalidOperation,
     BorrowConflict,
     MoveFromGlobal,
+    MoveFromIndex,
     InvalidOwnershipAccess,
     UnresolvedOwnership,
     UseAfterMove,

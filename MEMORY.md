@@ -29,6 +29,11 @@ leaving implicit shared ownership active.
   if replaced earlier in the function. Read/borrow it or explicitly `@clone` a
   detached owner instead. Copyable global values still copy; ordinary replacement
   remains allowed subject to live loans. Do not infer cross-call global move state.
+- Ordinary indexing cannot move out a non-copyable element, even from a temporary
+  array or through a selected field/readonly conversion. Borrowed reads remain
+  valid; copyable elements still copy. Use `@clone(rows[i])` for a detached owner.
+  A future explicit removal operation may transfer an element while maintaining a
+  valid array; no removal builtin/API or uninitialized element holes are introduced.
 - Built-in array `a + b` consumes both inputs. `a += b` mutates `a` and consumes
   `b`; preserve an input explicitly with `@clone`. Nested elements transfer rather
   than being implicitly cloned, including unclonable owning closures. Consumption
@@ -1082,6 +1087,25 @@ tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseS
 and the 3 callback-inference tests, closure-flow test, executable build, formatting
 and diff checks pass. New focused concat/extend OOM groups each finish under a second
 in Debug; no full frontend/backend or CLI-suite pass is claimed.
+
+Approved ordinary-indexing rule: the staged producer distinguishes indexed
+provenance from other conservative projections and rejects non-copyable indexed
+transfers specifically with `MoveFromIndex`. Struct-field projections, nested
+indexing and readonly conversions preserve that provenance; copying a scalar or
+explicitly cloning an element creates an independent value. Union/traversal
+projections retain their previous conservative restrictions instead of acquiring
+indexed-move semantics accidentally. Source activation is still deferred with the
+rest of the ownership migration.
+
+Three source/IR tests cover binding/argument/return/constructor transfers, branch
+and loop results, temporary arrays, negative indices, slices, selected struct
+fields, concatenation/extension, closure bodies, borrowed reads, copyable elements,
+explicit clones and owning-closure clone rejection. Assertion publication and
+reverification preserve the specific error and prior metadata; exhaustive allocation
+failures cover successful borrowed/cloned paths and failed indexed transfers.
+All 136 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and executable build/formatting/diff checks pass. The new
+focused source/IR/OOM group finishes under a second in Debug.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
