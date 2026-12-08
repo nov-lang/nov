@@ -665,6 +665,10 @@ pub const AccessProducer = struct {
                 switch (instruction.op) {
                     .local_slot, .local_load, .array_readonly, .value_clone, .array_clone => |value| marker(escaped, value, &changed),
                     .record_init, .array_literal => |values| for (values) |value| marker(escaped, value, &changed),
+                    .array_append => |append| {
+                        marker(escaped, append.lhs, &changed);
+                        marker(escaped, append.rhs, &changed);
+                    },
                     .closure_init => |closure| for (closure.captures) |value| marker(escaped, value, &changed),
                     .field_read, .union_payload, .union_tag => |field| marker(escaped, field.base, &changed),
                     .array_index => |element| marker(escaped, element.array, &changed),
@@ -993,6 +997,13 @@ pub const AccessProducer = struct {
                         try self.invalidateSnapshots(at, place);
                     }
                     try self.event(at, place, .initialize);
+                },
+                .array_append => |append| {
+                    try self.requireOwnedCallableStorage(ir, append.lhs, body);
+                    try self.requireOwnedCallableStorage(ir, append.rhs, body);
+                    known_clone = ClonePolicy.merge(self.clonePolicy(ownership, append.lhs), self.clonePolicy(ownership, append.rhs));
+                    try self.consume(append.lhs);
+                    try self.consume(append.rhs);
                 },
                 .array_clear => |clear| {
                     var place = switch (clear.target) {
@@ -2269,6 +2280,69 @@ fn testGlobalOwnershipAllocation(allocator: std.mem.Allocator) !void {
 test "global ownership producer metadata publication reverification and OOM" {
     try testGlobalOwnershipAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGlobalOwnershipAllocation, .{});
+}
+
+test "concat ownership producer consumes both inputs and preserves explicit clones" {
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet joined = a + b\n@println(joined)}", null);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet joined = a + b\n@println(a, joined)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet joined = a + b\n@println(b, joined)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet joined = a + a\n@println(joined)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet joined = @clone(a) + a\n@println(joined)}", null);
+    try testOwnerBorrowSource("let main: () = {let a = [[1]]\nlet b = [[2]]\nlet joined = @clone(a) + b\n@println(a, joined)}", null);
+    try testOwnerBorrowSource("let main: () = {let mut a = [1]\nlet joined = a + [2]\na = [3]\n@println(a, joined)}", null);
+    try testOwnerBorrowSource("let values = [1]\nlet main: () -> []int = values + [2]", .move_from_global);
+    try testOwnerBorrowSource("let values = [1]\nlet main: () -> []int = @clone(values) + [2]", null);
+}
+
+test "concat ownership producer respects fields loans and operand evaluation" {
+    const record = "let R = struct {a: []int, b: []int,}\n";
+    try testOwnerBorrowSource(record ++ "let main: () = {let r = R.[a = [1], b = [2]]\nlet joined = r.a + [3]\n@println(joined, r.b)}", null);
+    try testOwnerBorrowSource(record ++ "let main: () = {let r = R.[a = [1], b = [2]]\nlet joined = r.a + r.b\n@println(joined, r)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet view = a[..]\nlet joined = a + [2]\n@println(view, joined)}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet view = a[..]\n@println(view)\nlet joined = a + [2]\n@println(joined)}", null);
+    try testOwnerBorrowSource("let main: () = {let a: []uint = [1]\nlet joined = a + [@len(a)]\n@println(joined)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let mut a = [1]\nlet joined = a + {a = [9]\n[2]}\n@println(a, joined)}", null);
+}
+
+test "concat ownership producer tracks callable cloning and escaping captures" {
+    try testOwnerBorrowSource("let main: () = {let n = 1\nlet a = [() -> int {n}]\nlet joined = a + [() -> int {2}]\nlet copy = @clone(joined)\n@println(@len(joined), @len(copy))}", null);
+    try testOwnerBorrowSource("let main: () -> []() -> uint = {let items = [1]\n[() -> uint {@len(items)}] + []}", null);
+    try testProducerError(std.testing.allocator, "let main: () = {let items = [1]\nlet a = [() -> []int {items}]\nlet joined = a + []\nlet copy = @clone(joined)\n}", error.UnclonableClosure);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet join = () -> []int {a + b}\n@println(join())}", null);
+    try testOwnerBorrowSource("let main: () = {let a = [1]\nlet b = [2]\nlet join = () -> []int {a + b}\n@println(join(), join())}", .use_after_move);
+}
+
+fn testConcatOwnershipAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{ t.array, t.array }, .result = t.array } });
+    const function = try t.ir.addFunction("concat", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .parameter = 1 } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_append = .{ .lhs = @fromBackingInt(0), .rhs = @fromBackingInt(1) } } },
+    }, @fromBackingInt(2));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expect(produced.values[2] != produced.values[0] and produced.values[2] != produced.values[1]);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const code = @constCast(t.ir.getFunction(function).?.body.?.instructions);
+    code[2].op.array_append.rhs = @fromBackingInt(0);
+    defer code[2].op.array_append.rhs = @fromBackingInt(1);
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "concat ownership producer publication reverification and OOM" {
+    try testConcatOwnershipAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testConcatOwnershipAllocation, .{});
 }
 
 test "clear ownership producer mutates without consuming owned arrays" {

@@ -29,6 +29,11 @@ leaving implicit shared ownership active.
   if replaced earlier in the function. Read/borrow it or explicitly `@clone` a
   detached owner instead. Copyable global values still copy; ordinary replacement
   remains allowed subject to live loans. Do not infer cross-call global move state.
+- Built-in array `a + b` consumes both inputs. `a += b` mutates `a` and consumes
+  `b`; preserve an input explicitly with `@clone`. Nested elements transfer rather
+  than being implicitly cloned, including unclonable owning closures. Consumption
+  enables future backing-storage/capacity reuse, but does not require it: defer
+  these optimizations and retain the current backend allocation behavior for now.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1046,6 +1051,14 @@ publication/reverification and exhaustive allocation failures. All 124 MoveCheck
 tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
 and build/formatting/diff checks pass. A combined validation command timed out after
 IR tests; the remaining borrow/build/check commands passed separately.
+
+Built-in array `+` now consumes both operands in the staged producer at operand
+evaluation and creates an independent result owner. It preserves recursive callable
+clone restrictions and propagates escapes through both inputs; no hidden element
+clone is introduced. Four source/IR tests cover moves/restoration, explicit cloning,
+nested arrays, field moves, loans, evaluation order, global restrictions, closure
+callability/escape, publication/reverification and exhaustive allocation failures.
+The runtime allocation path is unchanged; consumed inputs permit later reuse.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
