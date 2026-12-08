@@ -994,6 +994,17 @@ pub const AccessProducer = struct {
                     }
                     try self.event(at, place, .initialize);
                 },
+                .array_clear => |clear| {
+                    var place = switch (clear.target) {
+                        .slot => |slot| self.values[@backingInt(slot)] orelse return error.UnsupportedOwnershipOperation,
+                        .borrow => |borrow| if (body.instructions[@backingInt(borrow)].op == .reference_parameter)
+                            self.values[@backingInt(borrow)] orelse return error.UnsupportedOwnershipOperation
+                        else
+                            return error.UnsupportedOwnershipOperation,
+                    };
+                    for (clear.path) |field| place = try self.fieldPlace(ir, place, field, instruction.span);
+                    try self.event(at, place, .mutate);
+                },
                 .array_set => |store| {
                     try self.requireOwnedCallableStorage(ir, store.value, body);
                     try self.readSnapshot(at, store.array);
@@ -2258,6 +2269,70 @@ fn testGlobalOwnershipAllocation(allocator: std.mem.Allocator) !void {
 test "global ownership producer metadata publication reverification and OOM" {
     try testGlobalOwnershipAllocation(std.testing.allocator);
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGlobalOwnershipAllocation, .{});
+}
+
+test "clear ownership producer mutates without consuming owned arrays" {
+    try testOwnerBorrowSource("let main: () = {let mut items = [1, 2]\n@clear(items)\n@println(items)\n@clear(items)\nlet moved = items\n@println(moved)}", null);
+    try testOwnerBorrowSource("let main: () = {let mut items = [1, 2]\nlet moved = items\n@clear(items)\n@println(moved)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let mut items = [1, 2]\nlet moved = items\nitems = [3]\n@clear(items)\n@println(items, moved)}", null);
+    try testOwnerBorrowSource("let mut values: []mut int = [1, 2]\nlet main: () = {@clear(values)\n@println(values)\nvalues = [3]\n@clear(values)}", null);
+    const record = "let R = struct {left: []mut int, right: []int,}\n";
+    try testOwnerBorrowSource(record ++ "let main: () = {let mut r = R.[left = [1], right = [2]]\nlet right = r.right\n@clear(r.left)\n@println(r.left, right)}", null);
+    try testOwnerBorrowSource(record ++ "let main: () = {let mut r = R.[left = [1], right = [2]]\nlet clear = () {@clear(r.left)}\nlet right = r.right\nclear()\nclear()\n@println(right)}", null);
+}
+
+test "clear ownership producer checks views and infers exclusive capture effects" {
+    try testOwnerBorrowSource("let main: () = {let mut items = [1]\nlet view = items[..]\n@println(view)\n@clear(items)\n@println(items)}", null);
+
+    try testOwnerBorrowSource("let main: () = {let mut items = [1]\nlet clear = () {@clear(items)}\n@println(items)\nclear()}", .borrowed);
+    try testOwnerBorrowSource("let main: () = {let mut items = [1]\nlet clear = () {@clear(items)}\nclear()\n@println(items)}", null);
+    try testOwnerBorrowSource("let main: (items: &mut []mut int) = {@clear(items.*)}", null);
+    try testOwnerBorrowSource("let R = struct {values: []mut int,}\nlet main: (r: &mut R) = {@clear(r.values)}", null);
+}
+
+fn testClearOwnershipAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const array = try t.ir.internType(.{ .array = .{ .child = t.boolean, .mutable = true } });
+    const view = try t.ir.internType(.{ .array_view = t.boolean });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{array}, .result = t.unit } });
+    const function = try t.ir.addFunction("clear_view", signature, span);
+    const clear: Ir.Instruction = .{ .ty = t.unit, .span = span, .op = .{ .array_clear = .{ .target = .{ .slot = @fromBackingInt(1) } } } };
+    const print: Ir.Instruction = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(3)}, .newline = true } } };
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = array, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = view, .span = span, .op = .{ .array_view_slice = .{ .base = @fromBackingInt(2), .start = null, .end = null } } },
+        print,
+        clear,
+    }, @fromBackingInt(5));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = true };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const code = @constCast(t.ir.getFunction(function).?.body.?.instructions);
+    const saved_print = code[4];
+    const saved_clear = code[5];
+    code[4] = saved_clear;
+    code[5] = saved_print;
+    defer {
+        code[4] = saved_print;
+        code[5] = saved_clear;
+    }
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.verify());
+    try expectOwnerAssertionError(error.BorrowConflict, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "clear ownership producer publication reverification and OOM" {
+    try testClearOwnershipAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testClearOwnershipAllocation, .{});
 }
 
 test "field capture ownership producer separates borrowed and moved sibling fields" {

@@ -1034,6 +1034,19 @@ remain active and are not replaced by this local availability proof. All 121
 MoveCheck tests pass in Debug/ReleaseSafe, and all 137 IR and 48 borrow tests pass
 in ReleaseSafe. Executable build, formatting and diff checks pass.
 
+`@clear` is now covered by the staged ownership producer as a mutation, not a
+consumption or replacement. Local/global array owners, nested struct fields and
+direct mutable reference parameters remain initialized after clearing. Availability,
+view/reference loans and inferred exclusive closure captures guard the operation;
+clearing one field does not consume a disjoint sibling. General local-reference
+forwarding and indexed-owner transport still reject when provenance is unsupported.
+Three source/IR tests cover moves/restoration, repeated clearing, global mutation,
+partial structs, capture permissions, reference parameters, last-use release,
+publication/reverification and exhaustive allocation failures. All 124 MoveCheck
+tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
+and build/formatting/diff checks pass. A combined validation command timed out after
+IR tests; the remaining borrow/build/check commands passed separately.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
