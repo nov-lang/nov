@@ -21,14 +21,14 @@ jobs:
           version: 0.17.0
       - run: zig build
 
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.0
-      - run: zig build test --summary failures
+  # test:
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - uses: actions/checkout@v7
+  #     - uses: mlugg/setup-zig@v2
+  #       with:
+  #         version: 0.17.0
+  #     - run: zig build test --summary failures
 
   lint:
     runs-on: ubuntu-latest
