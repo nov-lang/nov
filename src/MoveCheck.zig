@@ -7,6 +7,7 @@ const Ownership = @import("Ownership.zig");
 const ControlFlow = @import("ControlFlow.zig");
 const ViewFlow = @import("ViewFlow.zig");
 const ClosureFlow = @import("ClosureFlow.zig");
+const OwnedIteration = @import("OwnedIteration.zig");
 const BorrowCheck = @import("BorrowCheck.zig");
 const CallbackRequirements = @import("CallbackRequirements.zig");
 const TestAllocations = @import("TestAllocations.zig");
@@ -156,6 +157,7 @@ pub const AccessProducer = struct {
     reference_loans: std.ArrayList(ReferenceLoan) = .empty,
     contracts: ?CallbackRequirements = null,
     returned_callables: bool = false,
+    owned_iteration: bool = false,
     closure_loans: std.ArrayList(ClosureLoan) = .empty,
 
     const ValueProjection = enum { none, indexed, other };
@@ -759,6 +761,12 @@ pub const AccessProducer = struct {
     fn initWithReturns(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, body: Ir.Body, id: ?Ir.FunctionId, summarizing: bool, return_path: []const Ir.FunctionId, capture_facts: []const ?KnownCallable) ProducerError!AccessProducer {
         const edges = try ControlFlow.build(allocator, body);
         defer allocator.free(edges);
+        var iteration = try OwnedIteration.init(allocator, ir, body);
+        defer iteration.deinit();
+        const cursors = try allocator.alloc(usize, iteration.sources.len);
+        defer allocator.free(cursors);
+        const elements = try allocator.alloc(usize, iteration.sources.len);
+        defer allocator.free(elements);
         var rebound = false;
         for (body.instructions) |instruction| {
             if (instruction.op == .reference_rebind) rebound = true;
@@ -772,6 +780,15 @@ pub const AccessProducer = struct {
         var self: AccessProducer = .{ .allocator = allocator, .values = try allocator.alloc(?usize, body.instructions.len) };
         errdefer self.deinit();
         @memset(self.values, null);
+        self.owned_iteration = iteration.sources.len != 0;
+        for (iteration.sources, cursors, elements) |source, *cursor, *element| {
+            cursor.* = self.places.items.len;
+            const descriptor = body.instructions[@backingInt(source.value)];
+            try self.places.append(allocator, .{ .ty = descriptor.ty, .span = descriptor.span });
+            element.* = self.places.items.len;
+            const selected = body.instructions[@backingInt(source.body_element)];
+            try self.places.append(allocator, .{ .ty = selected.ty, .span = selected.span });
+        }
         var needs_contracts = false;
         for (ir.functions.items) |function| {
             for (ir.getType(function.ty).?.function.params) |param| {
@@ -818,6 +835,17 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .array_loan => |loan| {
+                    if (loan.consuming) {
+                        for (iteration.sources, 0..) |source, index| {
+                            if (source.loan != at) continue;
+                            const policy = self.clonePolicy(ownership, loan.array);
+                            try self.clone_policies.put(allocator, cursors[index], policy);
+                            try self.clone_policies.put(allocator, elements[index], policy);
+                            try self.consume(loan.array);
+                            try self.event(loan.array, cursors[index], .initialize);
+                        }
+                        continue;
+                    }
                     const owner = traversalOwner(body, loan.array) orelse return error.UnsupportedOwnershipOperation;
                     const place = self.values[@backingInt(owner)] orelse return error.UnsupportedOwnershipOperation;
                     try self.read(at, loan.array);
@@ -826,6 +854,13 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .loan_use => |loan| {
+                    var owned = false;
+                    for (iteration.sources, 0..) |source, index| {
+                        if (source.loan != loan) continue;
+                        try self.event(at, cursors[index], .read);
+                        owned = true;
+                    }
+                    if (owned) continue;
                     const owner = traversalOwner(body, body.instructions[@backingInt(loan)].op.array_loan.array) orelse return error.UnsupportedOwnershipOperation;
                     try self.event(at, self.values[@backingInt(owner)].?, .read);
                     continue;
@@ -1008,6 +1043,14 @@ pub const AccessProducer = struct {
                 },
                 .array_index => |index| {
                     try self.read(at, index.index);
+                    if (iteration.elements[i]) |selection| {
+                        const transfer = ownership.get(instruction.ty).transfer();
+                        if (transfer == .unresolved or transfer == .value_dependent) return error.UnresolvedOwnership;
+                        try self.event(at, cursors[selection.source], .read);
+                        self.values[i] = elements[selection.source];
+                        if (selection.initialize) try self.event(at, elements[selection.source], .initialize);
+                        continue;
+                    }
                     if (try self.project(ownership, at, instruction.ty, index.array, .indexed)) continue;
                 },
                 .field_store => |store| {
@@ -1066,6 +1109,10 @@ pub const AccessProducer = struct {
                     continue;
                 },
                 .local_slot => |value| {
+                    if (instruction.iteration_binding) {
+                        self.values[i] = self.values[@backingInt(value)] orelse return error.InvalidOwnershipAccess;
+                        continue;
+                    }
                     if (instruction.traversal_snapshot) {
                         try self.read(at, value);
                         self.values[i] = self.values[@backingInt(value)];
@@ -1207,14 +1254,39 @@ pub const AccessProducer = struct {
                         }
                     }
                 },
-                .array_len, .iteration_len => |value| try self.read(at, value),
+                .range_init => |range| {
+                    try self.read(at, range.start);
+                    try self.read(at, range.end);
+                },
+                .range_start, .range_end, .range_inclusive => |value| try self.read(at, value),
+                .string_decode, .string_next => |cursor| {
+                    try self.read(at, cursor.array);
+                    try self.read(at, cursor.index);
+                },
+                .array_len => |value| try self.read(at, value),
+                .iteration_len => |value| {
+                    var owned = false;
+                    for (iteration.sources, 0..) |source, index| {
+                        if (source.value != value) continue;
+                        try self.event(at, cursors[index], .read);
+                        owned = true;
+                    }
+                    if (!owned) try self.read(at, value);
+                },
                 .to_string => |value| {
                     try self.requireOwnedCallableStorage(ir, value, body);
                     try self.read(at, value);
                 },
                 .iteration_equal_length => |lengths| {
-                    try self.read(at, lengths.lhs);
-                    try self.read(at, lengths.rhs);
+                    for ([_]Ir.ValueId{ lengths.lhs, lengths.rhs }) |value| {
+                        var owned = false;
+                        for (iteration.sources, 0..) |source, index| {
+                            if (source.value != value) continue;
+                            try self.event(at, cursors[index], .read);
+                            owned = true;
+                        }
+                        if (!owned) try self.read(at, value);
+                    }
                 },
                 .print => |print| for (print.args) |arg| {
                     try self.requireOwnedCallableStorage(ir, arg, body);
@@ -3402,7 +3474,7 @@ fn testOwnerBorrowSource(source: []const u8, expected: ?ConflictKind) !void {
             try std.testing.expectEqual(found.access.source, found.origin.source);
             try std.testing.expect(found.access.end <= source.len and found.origin.end <= source.len);
         } else {
-            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null or produced.returned_callables or produced.closure_loans.items.len != 0 or produced.globals.count() != 0, .closure_loans = produced.closure_loans.items });
+            try sema.ir.setMoveAssertions(@fromBackingInt(@intCast(i)), .{ .places = produced.places.items, .accesses = produced.accesses.items, .view_loans = produced.view_loans.items, .reference_loans = produced.reference_loans.items, .callback_contracts = produced.contracts != null or produced.returned_callables or produced.closure_loans.items.len != 0 or produced.globals.count() != 0 or produced.owned_iteration, .closure_loans = produced.closure_loans.items });
             try sema.ir.verify();
         }
         return;
@@ -4018,7 +4090,7 @@ test "borrow clone iteration publication reverification and OOM" {
 }
 
 test "traversal ownership producer protects owners until traversal ends" {
-    try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop x in items {@println(x)}\nlet moved = items\n@println(moved)}", null);
+    try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop x in items {@println(x)}\nlet moved = items\n@println(moved)}", .use_after_move);
     try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop x in items {let moved = items\n@println(x, moved)}}", .use_after_move);
 
     try testOwnerBorrowSource("let main: () = {let items = [1, 2]\nloop &x in items {@println(x.*)}\nlet moved = items\n@println(moved)}", null);
@@ -5234,7 +5306,7 @@ pub fn checkWithLoans(allocator: std.mem.Allocator, ir: *const Ir, ownership: *c
         const op = body.instructions[origin].op;
         const owner = switch (op) {
             .borrow_reserve => |slot| slot,
-            .array_loan => |traversal| traversalOwner(body, traversal.array) orelse return error.InvalidOwnershipAccess,
+            .array_loan => |traversal| if (traversal.consuming) return error.InvalidOwnershipAccess else traversalOwner(body, traversal.array) orelse return error.InvalidOwnershipAccess,
             else => return error.InvalidOwnershipAccess,
         };
         if (body.instructions[@backingInt(owner)].ty != places[loan.owner].ty) return error.InvalidOwnershipAccess;
@@ -5242,6 +5314,7 @@ pub fn checkWithLoans(allocator: std.mem.Allocator, ir: *const Ir, ownership: *c
     }
     for (body.instructions, 0..) |instruction, i| {
         if (instruction.op != .borrow_reserve and instruction.op != .array_loan) continue;
+        if (instruction.op == .array_loan and instruction.op.array_loan.consuming) continue;
         var covered = false;
         for (references) |loan| if (@backingInt(loan.origin) == i) {
             covered = true;
@@ -5542,6 +5615,106 @@ test "partial struct ownership producer moves and restores canonical fields thro
     const arguments = "let R = struct {a: []int, n: int,}\nlet take: (a: []int, n: int) = {}\n";
     try testSource(std.testing.allocator, arguments ++ "let main: () = {let r = R.[a = [1], n = 2]\ntake(r.a, r.n)}", false);
     try testSource(std.testing.allocator, arguments ++ "let main: () = {let r = R.[a = [1], n = 2]\ntake(r.a, {@println(r)\n2})}", true);
+}
+
+test "owned iteration producer consumes sources even for copyable elements and early exits" {
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop value in values {@println(value)}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop value in values {@println(value)}\n@println(values)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop value in values {break}\n@println(values)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let values: []uint = []\nloop value in values {}\n@println(values)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let mut values = [1, 2]\nloop value in values {@println(value)}\nvalues = [3]\n@println(values)}", null);
+    try testOwnerBorrowSource("let values = [1, 2]\nlet main: () = {loop value in values {@println(value)}\n}", .move_from_global);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nlet visit = () {loop value in values {@println(value)}\n}\nvisit()\nvisit()}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nlet view = values[..]\nloop value in values {@println(value)}\n@println(view)}", .borrowed);
+}
+
+test "owned iteration producer transfers each element once across iterations and continuations" {
+    const take = "let take: (row: []int) = {@println(row)}\n";
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop row in rows {@println(row)\ntake(row)}\n}", null);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop row in rows {take(row)\ntake(row)}\n}", .use_after_move);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop row in rows : @println(row) {take(row)}\n}", .use_after_move);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop row in rows : @println(\"next\") {take(row)}\n}", null);
+    try testOwnerBorrowSource(take ++ "let main: () = {let rows = [[1], [2]]\nloop row in rows : take(row) {@println(row)}\n}", null);
+    try testOwnerBorrowSource("let main: () -> []int = {let rows = [[1], [2]]\nloop row in rows {break row} else {[]}}", null);
+    try testOwnerBorrowSource("let R = struct {a: []int, b: []int,}\nlet main: () = {let rows = [R.[a = [1], b = [2]], R.[a = [3], b = [4]]]\nloop row in rows {let a = row.a\nlet b = row.b\n@println(a, b)}\n}", null);
+    try testOwnerBorrowSource("let U = union {some: []int, none,}\nlet take: (value: U) = {@println(value)}\nlet main: () = {let values = [U.some[[1]], U.none[]]\nloop value in values {take(value)}\n}", null);
+}
+
+test "owned iteration producer preserves explicitly borrowed or cloned sources" {
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop value in values[..] {@println(value)}\n@println(values)}", null);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop value in @clone(values) {@println(value)}\n@println(values)}", null);
+    try testOwnerBorrowSource("let main: () = {let values = [1, 2]\nloop &value in values {@println(value.*)}\n@println(values)}", null);
+    try testOwnerBorrowSource("let take: (row: []int) = {}\nlet main: () = {let rows = [[1], [2]]\nloop row in @clone(rows) {take(row)}\n@println(rows)}", null);
+    try testProducerError(std.testing.allocator, "let take: (row: []int) = {}\nlet main: () = {let rows = [[1], [2]]\nloop row in rows[..] {take(row)}\n}", error.MoveFromIndex);
+    try testOwnerBorrowSource("let main: () = {let text = \"abc\"\nloop ch in text {@println(ch)}\nlet range = 0..3\nloop value in range {@println(value)}\n@println(text, range)}", null);
+}
+
+test "owned iteration producer consumes zipped arrays and preserves copied indices" {
+    try testOwnerBorrowSource("let main: () = {let a = [1, 2]\nlet b = [3, 4]\nloop left, right in a, b {@println(left, right)}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let a = [1, 2]\nlet b = [3, 4]\nloop left, right in a, b {@println(left, right)}\n@println(a, b)}", .use_after_move);
+    try testOwnerBorrowSource("let main: () = {let rows = [[1], [2]]\nloop row, index in rows, 0.. {@println(index, row)}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let a = [1, 2]\nlet b = [3, 4]\nloop left, right in a[..], b[..] {@println(left, right)}\n@println(a, b)}", null);
+}
+
+fn testOwnedIterationAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const rows = try t.ir.internType(.{ .array = .{ .child = t.array } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const one = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 1 } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{rows}, .result = t.unit } });
+    const function = try t.ir.addFunction("consume_rows", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = rows, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = rows, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = rows, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .array_loan = .{ .array = @fromBackingInt(2), .mutable = false, .consuming = true } } },
+        .{ .ty = integer, .span = span, .op = .{ .iteration_len = @fromBackingInt(2) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = integer, .span = span, .op = .{ .local_slot = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .loan_use = @fromBackingInt(3) } },
+        .{ .ty = integer, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .binary = .{ .op = .lt, .lhs = @fromBackingInt(8), .rhs = @fromBackingInt(4) } } },
+        .{ .ty = integer, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_index = .{ .array = @fromBackingInt(2), .index = @fromBackingInt(10) } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(11) }, .iteration_binding = true },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(12) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(13) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = integer, .span = span, .op = .{ .local_load = @fromBackingInt(6) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = one } },
+        .{ .ty = integer, .span = span, .op = .{ .binary = .{ .op = .add, .lhs = @fromBackingInt(16), .rhs = @fromBackingInt(17) } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(6), .value = @fromBackingInt(18) } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .loop = .{ .condition_start = 7, .body_start = 10, .continuation_start = 16, .condition = @fromBackingInt(9), .body = @fromBackingInt(15), .continuation = @fromBackingInt(19) } } },
+    }, @fromBackingInt(20));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    try std.testing.expect(produced.owned_iteration);
+    try std.testing.expectEqual(produced.values[11], produced.values[12]);
+    try std.testing.expect(produced.values[14] != produced.values[12]);
+    // Consuming metadata forces fresh coverage even without callback contracts.
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = &.{} };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const code = @constCast(t.ir.getFunction(function).?.body.?.instructions);
+    const saved = code[15];
+    const args = try allocator.dupe(Ir.ValueId, &.{@fromBackingInt(13)});
+    defer allocator.free(args);
+    code[15].op = .{ .print = .{ .args = args, .newline = true } };
+    defer code[15] = saved;
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "owned iteration producer publication reverification and OOM" {
+    try testOwnedIterationAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testOwnedIterationAllocation, .{});
 }
 
 test "indexed ownership producer rejects transfers without leaving element holes" {

@@ -5108,6 +5108,7 @@ const Context = struct {
         };
         if (!source.by_ref and binding.slot != null) {
             binding.slot = try emitter.append(source.element, self.irSpan(node), .{ .local_slot = binding.value.? });
+            emitter.instructions.items[@backingInt(binding.slot.?)].iteration_binding = self.ir.getType(source.ty).? == .array;
             binding.value = null;
         }
     }
@@ -5199,7 +5200,7 @@ const Context = struct {
             // evaluated and validated before any whole-array capability exists.
             for (states) |*state| {
                 const source = self.ir.getType(state.ty).?;
-                if (source == .array) state.traversal_loan = try emitter.append(unit, location_span, .{ .array_loan = .{ .array = try emitter.value(state.node), .mutable = state.by_ref and source.array.mutable } });
+                if (source == .array) state.traversal_loan = try emitter.append(unit, location_span, .{ .array_loan = .{ .array = try emitter.value(state.node), .mutable = state.by_ref and source.array.mutable, .consuming = !state.by_ref } });
             }
             for (states, 0..) |*state, i| {
                 const source = self.ir.getType(state.ty).?;
@@ -5278,7 +5279,13 @@ const Context = struct {
                     else => unreachable,
                 };
             }
-            if (!discard) try self.bindLocal(name, .{ .known = if (state.by_ref) try self.iterationReference(state.node, state.element) else .{ .ty = state.element }, .name_span = self.module.tokenSpan(token), .value = value, .borrowed = state.by_ref, .borrow = loan, .loan_owner = if (state.by_ref) .{ .owner = state.owner.?.name_span, .origin = location_span } else null });
+            var slot: ?Ir.ValueId = null;
+            if (!discard and !state.by_ref and self.ir.getType(state.ty).? == .array) if (self.emitter) |emitter| {
+                slot = try emitter.append(state.element, location_span, .{ .local_slot = value.? });
+                emitter.instructions.items[@backingInt(slot.?)].iteration_binding = true;
+                value = null;
+            };
+            if (!discard) try self.bindLocal(name, .{ .known = if (state.by_ref) try self.iterationReference(state.node, state.element) else .{ .ty = state.element }, .name_span = self.module.tokenSpan(token), .value = value, .slot = slot, .borrowed = state.by_ref, .borrow = loan, .loan_owner = if (state.by_ref) .{ .owner = state.owner.?.name_span, .origin = location_span } else null });
         }
         if (loop.else_expr != 0 and context.result == null) context.result = (try self.probeBreaks(loop.body, depth + 1)) orelse try self.probeBreaks(loop.continuation, depth + 1);
         if (try self.expression(loop.body, .{ .ty = unit }, depth + 1) == null) return null;
@@ -5399,7 +5406,7 @@ const Context = struct {
         defer self.reservation = parent_reservation;
         var traversal_loan: ?Ir.ValueId = null;
         if (source == .array) if (self.emitter) |emitter| {
-            traversal_loan = try emitter.append(unit, self.irSpan(node), .{ .array_loan = .{ .array = try emitter.value(loop.source), .mutable = by_ref and source.array.mutable } });
+            traversal_loan = try emitter.append(unit, self.irSpan(node), .{ .array_loan = .{ .array = try emitter.value(loop.source), .mutable = by_ref and source.array.mutable, .consuming = !by_ref } });
         };
         var loan: ?Ir.ValueId = null;
         if (by_ref and loop.continuation == 0) if (self.emitter) |emitter| {
@@ -5485,7 +5492,13 @@ const Context = struct {
             else
                 index;
         }
-        if (!discard) try self.bindLocal(name, .{ .known = if (by_ref) .{ .ty = try self.ir.internType(.{ .reference = .{ .child = element_type, .mutable = source.array.mutable } }) } else known.?, .name_span = self.module.tokenSpan(binding_token), .value = current, .borrowed = by_ref, .borrow = element_loan, .loan_owner = if (by_ref) .{ .owner = owner.?.name_span, .origin = self.irSpan(node) } else null });
+        var element_slot: ?Ir.ValueId = null;
+        if (!discard and !by_ref and source == .array) if (self.emitter) |emitter| {
+            element_slot = try emitter.append(element_type, self.irSpan(node), .{ .local_slot = current.? });
+            emitter.instructions.items[@backingInt(element_slot.?)].iteration_binding = true;
+            current = null;
+        };
+        if (!discard) try self.bindLocal(name, .{ .known = if (by_ref) .{ .ty = try self.ir.internType(.{ .reference = .{ .child = element_type, .mutable = source.array.mutable } }) } else known.?, .name_span = self.module.tokenSpan(binding_token), .value = current, .slot = element_slot, .borrowed = by_ref, .borrow = element_loan, .loan_owner = if (by_ref) .{ .owner = owner.?.name_span, .origin = self.irSpan(node) } else null });
         if (source == .array and owner != null) self.reservation = &iteration_reservation;
         if (loop.else_expr != 0 and context.result == null) context.result = (try self.probeBreaks(loop.body, depth + 1)) orelse try self.probeBreaks(loop.continuation, depth + 1);
         if (try self.expression(loop.body, .{ .ty = unit }, depth + 1) == null) return null;

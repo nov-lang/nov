@@ -6,6 +6,7 @@ const Compilation = @import("Compilation.zig");
 const BorrowCheck = @import("BorrowCheck.zig");
 const Ownership = @import("Ownership.zig");
 const MoveCheck = @import("MoveCheck.zig");
+
 const ExportNames = @import("ExportNames.zig");
 
 // Integer widths describe resolved values; no literal defaults or overflow policy
@@ -78,6 +79,8 @@ pub const Instruction = struct {
     boxed: bool = false,
     /// Compiler-generated non-owning array storage for reference iteration.
     traversal_snapshot: bool = false,
+    /// Body/continuation storage for one element of a proven consuming cursor.
+    iteration_binding: bool = false,
 };
 pub const UnaryOp = enum { negate, bit_not, bool_not };
 pub const BinaryOp = enum { add, sub, mul, div, mod, bit_and, bit_or, bit_xor, eq, ne, lt, le, gt, ge };
@@ -92,7 +95,7 @@ pub const Operation = union(enum) {
     // The reservation still protects the entire owner; paths do not split loans.
     borrow_start: struct { reservation: ValueId, index: ?ValueId, array_snapshot: ?ValueId = null, path: []const u32 = &.{}, mutable: bool = true, iteration: ?ValueId = null },
     /// Logical traversal permission; neither operation has a runtime value.
-    array_loan: struct { array: ValueId, mutable: bool },
+    array_loan: struct { array: ValueId, mutable: bool, consuming: bool = false },
     loan_use: ValueId,
     // Reference slots hold raw loans; loads snapshot the target before RHS evaluation.
     reference_slot: ValueId,
@@ -736,7 +739,11 @@ pub fn checkMoveAssertions(self: *const Ir, id: FunctionId, assertions: MoveAsse
 fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: MoveAssertions, ownership: *const Ownership) VerifyError!?MoveCheck.Conflict {
     const function = self.getFunction(id) orelse return error.InvalidFunctionId;
     const body = function.body orelse return error.MissingFunctionBody;
-    if (assertions.callback_contracts) {
+    var owned_iteration = false;
+    for (body.instructions) |instruction| {
+        if (instruction.op == .array_loan and instruction.op.array_loan.consuming) owned_iteration = true;
+    }
+    if (assertions.callback_contracts or owned_iteration) {
         var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {
             error.IncompatibleCallback, error.UnclonableClosure, error.InvalidClosureOwnership, error.EscapingBorrowedCapture => return error.InvalidCall,
             error.UnsupportedOwnershipOperation => return error.InvalidOwnershipAccess,
@@ -1515,6 +1522,18 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
         }
         if (instruction.boxed and instruction.op != .local_slot and instruction.op != .capture_cell) return error.InvalidOperation;
         if (instruction.traversal_snapshot and (instruction.op != .local_slot or ty != .array or instruction.boxed)) return error.InvalidOperation;
+        if (instruction.iteration_binding) {
+            if (instruction.op != .local_slot or instruction.boxed or instruction.traversal_snapshot) return error.InvalidOperation;
+            const element = instruction.op.local_slot;
+            _ = try operandType(body, element, i);
+            const selected = body.instructions[@backingInt(element)].op;
+            if (selected != .array_index) return error.InvalidOperation;
+            var owned = false;
+            for (body.instructions[0..@backingInt(element)]) |candidate| {
+                if (candidate.op == .array_loan and candidate.op.array_loan.consuming and candidate.op.array_loan.array == selected.array_index.array) owned = true;
+            }
+            if (!owned) return error.InvalidOperation;
+        }
         switch (instruction.op) {
             .closure_specialize => |closure| {
                 const target = self.getFunction(closure.function) orelse return error.InvalidFunctionId;
@@ -1565,7 +1584,7 @@ fn validateBodyStructure(self: *const Ir, function: Function, body: Body) Verify
             .array_loan => |loan| {
                 if (ty != .void) return error.InvalidOperation;
                 const source = self.getType(try operandType(body, loan.array, i)) orelse return error.InvalidTypeId;
-                if (source != .array or (loan.mutable and !source.array.mutable)) return error.InvalidOperation;
+                if (source != .array or (loan.mutable and !source.array.mutable) or (loan.consuming and loan.mutable)) return error.InvalidOperation;
             },
             .loan_use => |loan| {
                 if (ty != .void) return error.InvalidOperation;

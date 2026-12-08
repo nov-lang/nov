@@ -6,6 +6,7 @@ const Ownership = @import("Ownership.zig");
 const MoveCheck = @import("MoveCheck.zig");
 const CallbackRequirements = @import("CallbackRequirements.zig");
 const ClosureFlow = @import("ClosureFlow.zig");
+const OwnedIteration = @import("OwnedIteration.zig");
 const TypeResolver = @import("TypeResolver.zig");
 const GenericFunctions = @import("GenericFunctions.zig");
 const TypeAliases = @import("TypeAliases.zig");
@@ -1140,6 +1141,7 @@ test {
     _ = MoveCheck;
     _ = CallbackRequirements;
     _ = ClosureFlow;
+    _ = OwnedIteration;
     _ = Module;
     _ = Dependencies;
     _ = TypeResolver;

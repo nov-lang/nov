@@ -39,6 +39,14 @@ leaving implicit shared ownership active.
   than being implicitly cloned, including unclonable owning closures. Consumption
   enables future backing-storage/capacity reuse, but does not require it: defer
   these optimizations and retain the current backend allocation behavior for now.
+- `loop item in items` consumes an owned array, even for copyable elements, empty
+  input or early `break`; non-copyable elements move once per iteration. A move
+  in the body also makes that item unavailable in its continuation. Strings and
+  ranges remain copyable. Each by-value owned array in a zip is consumed.
+- To preserve the array while getting copyable values, iterate `items[..]` (a
+  borrowed view). Non-copyable elements cannot move out of a view. Use `loop &item
+  in items` for borrowed access, `loop item in @clone(items)` to consume an
+  independent copy, or explicitly clone individual referenced elements as needed.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1106,6 +1114,42 @@ failures cover successful borrowed/cloned paths and failed indexed transfers.
 All 136 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
 pass in ReleaseSafe, and executable build/formatting/diff checks pass. The new
 focused source/IR/OOM group finishes under a second in Debug.
+
+Consuming array iteration now has explicit staged metadata: `array_loan.consuming`
+and immutable `iteration_binding` transport slots distinguish ownership transfer
+from a borrowed indexed read. `src/OwnedIteration.zig` validates private source SSA,
+zero-initialized monotone counters, unconditional driver progress, checked zip
+cardinalities, guarded follower progress, and unique body/continuation selectors.
+It rejects forged cursor escape, mutation or repeated selection rather than trusting
+an annotation. Iteration-binding slots cannot be replaced or mutably borrowed.
+
+The producer consumes each source at evaluation and uses an independent logical
+cursor owner for internal length/control reads. Each body entry initializes one
+logical element owner; continuation materialization aliases that same owner without
+reviving it. Actual loads therefore reject use after a body move, while unused
+continuation materialization does not create a spurious read. Partial struct moves,
+whole-union transfers, early break results, fresh iterations and explicit clones
+retain their ordinary ownership behavior. Published assertions always rebuild
+consuming-iteration coverage, even when callback contracts were not requested.
+
+The bounded proof supports single-array iteration and array-driven zips, including
+open indices and user continuations after compiler cursor progression. Mixed zips
+with string/range drivers and unresolved callable-element policies remain conservative.
+String/range projection and UTF8 cursor reads are covered as copyable operations.
+No runtime removal, per-element hole bitmap, storage reuse or source ownership switch
+is introduced. GC may retain consumed handles in private cursor backing storage;
+physical root/layout optimization remains deferred. Existing whole-program alias
+checks remain active; the CLI iteration suite still passes its legacy runtime rules.
+
+New validator tests cover forged cursor/slot/counter/guard/control metadata and OOM;
+five producer source/IR tests cover scalar/nested/record/union elements, moves,
+continuations, borrowed/cloned alternatives, zips, captures, global restrictions,
+publication/reverification and exhaustive allocation failures. All 141 MoveCheck
+tests and the 24-test consuming-iteration group pass in Debug/ReleaseSafe. All 137
+IR, 48 borrow, 3 callback-inference and closure-flow tests pass in ReleaseSafe.
+Frontend iteration/zip groups pass, the CLI iteration suite passes 5/5 with a 20s
+per-test timeout, and build/formatting/diff checks pass. The new focused group,
+including exhaustive allocation failures, finishes under a second in Debug.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
