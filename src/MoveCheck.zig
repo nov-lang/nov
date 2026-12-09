@@ -395,7 +395,9 @@ pub const AccessProducer = struct {
             if (!self.sameCallablePolicy(before, combined)) return error.UnresolvedOwnership;
             return;
         }
-        if (try self.transferForPlace(ownership, source) != try self.transferForPlace(ownership, target)) return error.UnresolvedOwnership;
+        const incoming = try self.transferForPlace(ownership, source);
+        const established = try self.transferForPlace(ownership, target);
+        if (incoming != established and !(ty == .record and !ty.record.tagged and incoming == .copy and established == .move)) return error.UnresolvedOwnership;
         if (self.clone_policies.get(target) == .allowed and self.clonePolicyForPlace(ownership, source) != .allowed) return error.UnresolvedOwnership;
         if (functionElement(ir, self.places.items[target].ty) != null) {
             try self.validateElements(target, self.element_callables.get(source) orelse .unknown);
@@ -2406,6 +2408,104 @@ test "narrow callable replacement producer rejects weaker and incompatible capab
     try testProducerError(std.testing.allocator, "let main: () = {let data = [1]\nlet mut callback = () -> uint {0}\ncallback = () -> uint {@len(data)}\n}", error.UnresolvedOwnership);
     const helpers = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\n";
     try testProducerError(std.testing.allocator, helpers ++ "let main: () = {let mut callback = once\ncallback = twice\n}", error.UnresolvedOwnership);
+}
+
+test "narrow record replacement producer retains destination field and whole value bounds" {
+    const prefix = "let Job = struct {run: () -> []int, id: int,}\nlet main: () = {let data = [1]\nlet mut job = Job.[run = () -> []int {data}, id = 1]\nlet replacement = Job.[run = () -> []int {[2]}, id = 2]\njob = replacement\n";
+    try testOwnerBorrowSource(prefix ++ "@println(job.run(), replacement.run(), replacement.run(), job.id)}", null);
+    try testOwnerBorrowSource(prefix ++ "@println(job.run(), job.run())}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(job)\n}", error.UnclonableClosure);
+    try testOwnerBorrowSource(prefix ++ "let moved = job\n@println(job.id)}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "@println(job.run())\njob = replacement\n@println(job.run())}", null);
+    try testOwnerBorrowSource("let Job = struct {run: () -> []int, id: int,}\nlet main: () = {let data = [1]\nlet mut job = Job.[run = () -> []int {data}, id = 1]\nlet old = job\njob = Job.[run = () -> []int {[2]}, id = 2]\n@println(old.run(), job.run())}", null);
+}
+
+test "narrow record replacement producer retains nested struct and field bounds" {
+    const prefix = "let Inner = struct {run: () -> []int,}\nlet Outer = struct {inner: Inner, id: int,}\nlet main: () = {let data = [1]\nlet mut job = Outer.[inner = Inner.[run = () -> []int {data}], id = 1]\n";
+    try testOwnerBorrowSource(prefix ++ "job = Outer.[inner = Inner.[run = () -> []int {[2]}], id = 2]\n@println(job.inner.run(), job.id)}", null);
+    try testOwnerBorrowSource(prefix ++ "job.inner = Inner.[run = () -> []int {[2]}]\n@println(job.inner.run(), job.inner.run())}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "job.inner = Inner.[run = () -> []int {[2]}]\nlet copy = @clone(job.inner)\n}", error.UnclonableClosure);
+}
+
+test "narrow record replacement producer preserves stable bounds across control flow" {
+    const prefix = "let Job = struct {run: () -> []int, id: int,}\nlet main: (again: bool) = {let data = [1]\nlet mut job = Job.[run = () -> []int {data}, id = 1]\n";
+    try testOwnerBorrowSource(prefix ++ "if again {job = Job.[run = () -> []int {[2]}, id = 2]}\n@println(job.run(), job.id)}", null);
+    try testOwnerBorrowSource(prefix ++ "loop again {job = Job.[run = () -> []int {[2]}, id = 2]\n@println(job.run())}\n}", null);
+    try testOwnerBorrowSource(prefix ++ "loop again {if again {job = Job.[run = () -> []int {[2]}, id = 2]}\n@println(job.run())}\n}", .use_after_move);
+}
+
+test "narrow record replacement producer rejects weaker callable and borrowing policies" {
+    const copied = "let Job = struct {run: () -> []int, id: int,}\nlet main: () = {let data = [1]\nlet mut job = Job.[run = () -> []int {[2]}, id = 2]\njob = Job.[run = () -> []int {data}, id = 1]\n}";
+    try testProducerError(std.testing.allocator, copied, error.UnresolvedOwnership);
+    const borrowed = "let make: (data: []int) -> () -> uint = () -> uint {@len(data)}\nlet Job = struct {run: () -> uint,}\nlet main: () = {let data = [1]\nlet mut job = Job.[run = make([2])]\njob = Job.[run = () -> uint {@len(data)}]\n}";
+    try testProducerError(std.testing.allocator, borrowed, error.UnresolvedOwnership);
+    const contracts = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\nlet Job = struct {run: (f: () -> []int),}\nlet main: () = {let mut job = Job.[run = once]\njob = Job.[run = twice]\n}";
+    try testProducerError(std.testing.allocator, contracts, error.UnresolvedOwnership);
+}
+
+fn testNarrowRecordReplacementAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 64, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{.{ .name = "run", .ty = t.callback, .span = span }});
+    const plain = try t.ir.addFunction("plain", t.callback, span);
+    try t.ir.publishFunctionBody(plain, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const borrowed = try t.ir.addFunction("borrowed", t.callback, span);
+    t.ir.functions.items[@backingInt(borrowed)].is_closure = true;
+    t.ir.functions.items[@backingInt(borrowed)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(borrowed, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(0)}, .newline = true } } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+    }, @fromBackingInt(2));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(0)} } } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{@fromBackingInt(1)} } },
+        .{ .ty = record, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = .{ .function_ref = plain } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{@fromBackingInt(5)} } },
+        .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(3), .value = @fromBackingInt(6) } } },
+        .{ .ty = record, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = t.callback, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(8), .index = 0 } } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(9) } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(10) } },
+        .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(11), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(12)}, .newline = true } } },
+    }, @fromBackingInt(13));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const target = produced.values[3].?;
+    try std.testing.expectEqual(Ownership.Transfer.move, try produced.transferForPlace(&ownership, target));
+    const field = produced.fields.get(.{ .parent = target, .field = 0 }).?;
+    const facts = produced.callables.get(field).?;
+    try std.testing.expect(facts.one_shot and !facts.cloneable and facts.transfer == .move);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(t.ir.getFunction(function).?.body.?.instructions)[5];
+    const saved = instruction.op;
+    instruction.op = .{ .closure_init = .{ .function = borrowed, .captures = &.{@fromBackingInt(4)} } };
+    defer instruction.op = saved;
+    try expectOwnerAssertionError(error.UnresolvedOwnership, t.ir.verify());
+    try expectOwnerAssertionError(error.UnresolvedOwnership, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "narrow record replacement producer publication reverification and OOM" {
+    try testNarrowRecordReplacementAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNarrowRecordReplacementAllocation, .{});
 }
 
 fn testNarrowCallableReplacementAllocation(allocator: std.mem.Allocator, owning: bool) !void {

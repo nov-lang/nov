@@ -756,7 +756,7 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
             else => null,
         };
         if (stored) |value| {
-            if (self.getType(body.instructions[@backingInt(value)].ty).? == .function) derived_policies = true;
+            if (ownership.get(body.instructions[@backingInt(value)].ty).clone_callables) derived_policies = true;
         }
     }
     if (assertions.callback_contracts or derived_policies) {

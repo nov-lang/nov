@@ -1453,6 +1453,31 @@ build, formatting and diff checks pass. This remains provisional callable infere
 for the trait/capture redesign. No source ownership activation or full frontend/
 backend/CLI-suite pass is claimed.
 
+Whole inline struct replacement now accepts a Copy source when every callable
+field fits the destination's established conservative bound. This closes the gap
+between replacing one callable field and assigning a more-capable whole struct.
+The destination retains move-only/one-shot/unclonable policies after replacement;
+Copy source records stay independently reusable. Nested struct/field replacements,
+consumed-owner restoration and CFG reinitialization use the same recursive check.
+Reverse capability changes, new borrow requirements, incompatible callback targets
+and tagged-layout changes still reject. No policy is upgraded from a last write.
+
+Five source/IR tests cover whole/nested replacement, Copy sources and siblings,
+old/new owners, consumed-field restoration, conditional/loop writes, weaker bounds,
+clone rejection, stale IR metadata and atomic assertion replacement. Exhaustive
+allocation failures cover publication and reverification. Callable-bearing aggregate
+stores now automatically rebuild policies rather than relying on stale assertions.
+All 206 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build, formatting
+and diff checks pass. This remains provisional trait-revisitable inference, with
+no source ownership activation or full frontend/backend/CLI-suite pass claimed.
+
+Next contract boundary: opaque callable-array/struct parameters still have no
+per-element/per-field callable requirements. Decide whether to extend the existing
+inferred direct-callback contracts to those aggregate parameters now, provisionally,
+or leave them unsupported until distinct callable types/traits are designed. Known
+factory result inference does not supply or approve an abstract parameter contract.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
