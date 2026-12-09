@@ -1222,8 +1222,9 @@ established bound. They cannot retroactively make an earlier repeatable/copyable
 clonable promise invalid, nor upgrade a one-shot bound after replacement. Callback
 parameter requirements must still be compatible, and distinct factories with
 callable-dependent results remain unresolved: choosing an arbitrary representative
-would not prove the returned environment's policy. General CFG/slot capability joins,
-opaque array carriers and nested callable layouts remain separate work. The previous
+would not prove the returned environment's policy. General function-value CFG/slot
+capability joins, opaque array carriers and nested callable layouts remain separate
+work; the array-result flow step below extends only callable-element summaries. The previous
 reference/capture and empty-storage guards remain unchanged.
 
 Five source/algebra tests cover both literal orders, concatenation, consuming versus
@@ -1236,6 +1237,23 @@ pass in ReleaseSafe, and the 3 callback-inference tests, closure-flow test, exec
 build, formatting and diff checks pass. Focused mixed-policy tests and the existing
 callable-element publication/OOM group pass in Debug; no full frontend/backend or
 CLI-suite pass is claimed.
+
+Callable-element summaries now flow through conditional array/view results and
+loop break/exhaustion results. Continuing paths use the approved common capability
+bound; terminal arms do not inject unknown facts, nested-loop breaks belong only to
+their own loop, and any genuinely unknown or incompatible yielding path keeps the
+result unresolved. Existing edge-specific owner transfers and borrowed-view origin
+tracking remain unchanged. This is not a general function-variable policy join.
+
+Five source/IR tests cover copyable and mixed one-shot results, terminal/empty arms,
+borrowed views and last use, loop exhaustion, nested loops, opaque/incompatible
+inputs, mutation-driven reverification, atomic assertion replacement and exhaustive
+allocation failures. No new syntax, implicit copy, runtime layout or source ownership
+activation is introduced. All 157 MoveCheck tests pass in Debug/ReleaseSafe, all
+137 IR and 48 borrow tests pass in ReleaseSafe, and the 3 callback-inference tests,
+closure-flow test, executable build, formatting and diff checks pass. The focused
+source/IR/OOM group finishes in about one second in Debug; no full frontend/backend
+or CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

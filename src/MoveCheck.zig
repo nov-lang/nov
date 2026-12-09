@@ -1465,9 +1465,16 @@ pub const AccessProducer = struct {
                     try self.read(at, binary.rhs);
                 },
                 .branch => |branch| {
-                    if (!Ir.terminates(body, branch.then_value)) known_clone = self.clonePolicy(ownership, branch.then_value);
+                    if (!Ir.terminates(body, branch.then_value)) {
+                        known_clone = self.clonePolicy(ownership, branch.then_value);
+                        known_elements = self.elementCallable(ir, branch.then_value);
+                    }
                     if (branch.else_value) |value| {
-                        if (!Ir.terminates(body, value)) known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
+                        if (!Ir.terminates(body, value)) {
+                            known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
+                            const incoming = self.elementCallable(ir, value);
+                            known_elements = if (Ir.terminates(body, branch.then_value)) incoming else self.mergeElements(known_elements, incoming);
+                        }
                     }
                     if (ir.getType(instruction.ty).? == .function) {
                         if (!Ir.terminates(body, branch.then_value)) known_callable = try self.mergeCallable(known_callable, branch.then_value);
@@ -1487,15 +1494,20 @@ pub const AccessProducer = struct {
                     }
                 },
                 .loop => |loop| {
+                    known_elements = .empty;
                     for (body.instructions[loop.condition_start..i], loop.condition_start..) |candidate, index| {
                         if (candidate.op != .loop_break or Ir.enclosingLoop(body, index) != i) continue;
                         if (candidate.op.loop_break) |value| {
                             known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
+                            known_elements = self.mergeElements(known_elements, self.elementCallable(ir, value));
                             if (ir.getType(instruction.ty).? == .function) known_callable = try self.mergeCallable(known_callable, value);
                         }
                     }
                     if (loop.else_value) |value| {
-                        if (!Ir.terminates(body, value)) known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
+                        if (!Ir.terminates(body, value)) {
+                            known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
+                            known_elements = self.mergeElements(known_elements, self.elementCallable(ir, value));
+                        }
                     }
                     if (ir.getType(instruction.ty).? == .function) {
                         if (loop.else_value) |value| {
@@ -5923,6 +5935,105 @@ test "mixed callable element producer joins capabilities conservatively and asso
             try std.testing.expect(producer.sameCallablePolicy(left, right));
         }
     };
+}
+
+test "callable array flow producer joins conditional results and ignores terminal arms" {
+    try testOwnerBorrowSource("let main: (flag: bool) = {let callbacks = if flag {[() -> int {1}]} else {[() -> int {2}]}\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let callbacks = if flag {@panic(\"stop\")} else {[() -> int {2}]}\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let callbacks = if flag {[]} else {[() -> int {2}]}\nloop callback in callbacks {@println(callback())}\n}", null);
+    const prefix = "let main: (flag: bool) = {let data = [1]\nlet callbacks = if flag {[() -> []int {data}]} else {[() -> []int {[2]}]}\n";
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback(), callback())}\n}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(callbacks)\n}", error.UnclonableClosure);
+}
+
+test "callable array flow producer preserves borrowed view origins through conditional results" {
+    try testOwnerBorrowSource("let main: (flag: bool) = {let a = [() -> int {1}]\nlet b = [() -> int {2}]\nlet view = if flag {a[..]} else {b[..]}\nloop callback in view {@println(callback(), callback())}\nlet movedA = a\nlet movedB = b\n@println(@len(movedA), @len(movedB))}", null);
+    const prefix = "let main: (flag: bool) = {let data = [1]\nlet a = [() -> []int {data}]\nlet b = [() -> []int {[2]}]\nlet view = if flag {a[..]} else {b[..]}\n";
+    try testProducerError(std.testing.allocator, prefix ++ "loop callback in view {@println(callback())}\n}", error.MoveFromIndex);
+    try testOwnerBorrowSource(prefix ++ "let moved = a\n@println(@len(view), @len(moved))}", .borrowed);
+}
+
+test "callable array flow producer joins loop breaks and exhaustion without nested break pollution" {
+    const prefix = "let main: (flag: bool) = {let data = [1]\nlet callbacks = loop flag {break [() -> []int {data}]} else {[() -> []int {[2]}]}\n";
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback(), callback())}\n}", .use_after_move);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet callbacks = loop {if flag {break [() -> []int {[2]}]}\nbreak [() -> []int {data}]}\nloop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet callbacks = loop {let inner = loop {break [() -> []int {data}]}\nbreak [() -> []int {[2]}]}\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+}
+
+test "callable array flow producer does not resolve opaque or incompatible yielding paths" {
+    try testProducerError(std.testing.allocator, "let main: (flag: bool, input: []() -> int) = {let callbacks = if flag {input} else {[() -> int {1}]}\nloop callback in callbacks {}\n}", error.UnresolvedOwnership);
+    const helpers = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\n";
+    try testProducerError(std.testing.allocator, helpers ++ "let main: (flag: bool) = {let callbacks = if flag {[once]} else {[twice]}\nloop callback in callbacks {}\n}", error.UnresolvedOwnership);
+}
+
+fn testCallableArrayFlowAllocation(allocator: std.mem.Allocator, looping: bool) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const callbacks = try t.ir.internType(.{ .array = .{ .child = t.callback } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const copied = try t.ir.addFunction("copied", t.callback, span);
+    try t.ir.publishFunctionBody(copied, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    var code: [17]Ir.Instruction = undefined;
+    code[0] = .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } };
+    code[1] = .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } };
+    code[2] = .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } };
+    code[3] = .{ .ty = t.callback, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(1)} } } };
+    const merge: usize = if (looping) 8 else 6;
+    const right: usize = if (looping) 7 else 5;
+    if (looping) {
+        code[4] = .{ .ty = t.boolean, .span = span, .op = .{ .unary = .{ .op = .bool_not, .operand = @fromBackingInt(0) } } };
+        code[5] = .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } };
+        code[6] = .{ .ty = t.unit, .span = span, .op = .{ .loop_break = @fromBackingInt(5) } };
+        code[7] = .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } };
+        code[8] = .{ .ty = callbacks, .span = span, .op = .{ .loop = .{ .condition_start = 4, .body_start = 5, .condition = @fromBackingInt(4), .body = @fromBackingInt(6), .else_start = 7, .else_value = @fromBackingInt(7) } } };
+    } else {
+        code[4] = .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } };
+        code[5] = .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } };
+        code[6] = .{ .ty = callbacks, .span = span, .op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 4, .else_start = 5, .then_value = @fromBackingInt(4), .else_value = @fromBackingInt(5) } } };
+    }
+    code[merge + 1] = .{ .ty = callbacks, .span = span, .op = .{ .local_slot = @fromBackingInt(@intCast(merge)) } };
+    code[merge + 2] = .{ .ty = callbacks, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 1)) } };
+    code[merge + 3] = .{ .ty = integer, .span = span, .op = .{ .constant = zero } };
+    code[merge + 4] = .{ .ty = t.callback, .span = span, .op = .{ .array_index = .{ .array = @fromBackingInt(@intCast(merge + 2)), .index = @fromBackingInt(@intCast(merge + 3)) } } };
+    code[merge + 5] = .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(@intCast(merge + 4)) } };
+    code[merge + 6] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 5)) } };
+    code[merge + 7] = .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(@intCast(merge + 6)), .args = &.{} } } };
+    const result = [_]Ir.ValueId{@fromBackingInt(@intCast(merge + 7))};
+    code[merge + 8] = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &result, .newline = true } } };
+    try t.ir.publishFunctionBody(function, code[0 .. merge + 9], @fromBackingInt(@intCast(merge + 8)));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const facts = produced.element_callables.get(produced.values[merge].?).?;
+    try std.testing.expectEqual(Ownership.Transfer.copy, facts.known.transfer);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = &.{} };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const values = @constCast(t.ir.getFunction(function).?.body.?.instructions[right].op.array_literal);
+    values[0] = @fromBackingInt(3);
+    defer values[0] = @fromBackingInt(2);
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "callable array flow producer publication reverification and OOM" {
+    for ([_]bool{ false, true }) |looping| {
+        try testCallableArrayFlowAllocation(std.testing.allocator, looping);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCallableArrayFlowAllocation, .{looping});
+    }
 }
 
 fn testCallableElementAllocation(allocator: std.mem.Allocator, iterating: bool) !void {
