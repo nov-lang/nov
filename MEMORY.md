@@ -1472,11 +1472,12 @@ pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build, format
 and diff checks pass. This remains provisional trait-revisitable inference, with
 no source ownership activation or full frontend/backend/CLI-suite pass claimed.
 
-Next contract boundary: opaque callable-array/struct parameters still have no
-per-element/per-field callable requirements. Decide whether to extend the existing
-inferred direct-callback contracts to those aggregate parameters now, provisionally,
-or leave them unsupported until distinct callable types/traits are designed. Known
-factory result inference does not supply or approve an abstract parameter contract.
+Approved deferral: APIs requiring per-element/per-field callable contracts for
+opaque array/struct parameters remain unsupported until distinct function/closure
+types are designed with the trait/capture redesign. Do not extend inferred direct-
+callback contracts to these aggregate parameters in the interim. Existing direct
+callback support and known factory-result inference remain unchanged; concrete
+result facts do not supply an abstract parameter contract.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
@@ -2061,6 +2062,9 @@ implicit-copy semantics, while preserving explicit-clone independence coverage.
 
 ## Deferred work
 
+- Callable-array/struct parameter APIs requiring per-element/per-field callable
+  contracts are deferred until distinct callable types and their trait/capture
+  contracts are designed. No interim aggregate-parameter inference is approved.
 - Reference-taking collection callbacks, including a separate `sortRef` versus
   reference-by-default `sort`, are postponed; neither API change is approved.
 - Prefer stack storage for nonescaping values where possible; broader escape
