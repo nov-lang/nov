@@ -57,7 +57,8 @@ pub fn traversalOwner(body: Ir.Body, source: Ir.ValueId) ?Ir.ValueId {
     }
     return null;
 }
-/// Resolve only stable local whole-target references. Rebinding requires a
+/// Resolve only stable local whole-pointee references, including struct fields.
+/// Rebinding requires a
 /// program-point alias proof and is deliberately outside temporary moves.
 pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
     return localTarget(body, value, true, null);
@@ -66,7 +67,7 @@ pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
 const LocalTarget = struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId };
 
 // Non-consuming clones may resolve straight-line reference loads at their exact
-// definition point. Temporary moves still require a stable whole mutable target.
+// definition point. Temporary moves still require a stable whole mutable pointee.
 fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const ?Ir.ValueId) ?LocalTarget {
     var rebound = false;
     var regions = false;
@@ -105,7 +106,7 @@ fn localTarget(body: Ir.Body, value: Ir.ValueId, moving: bool, starts: ?[]const 
                 current = source;
             },
             .borrow_start => |borrow| {
-                if (moving and (!borrow.mutable or borrow.path.len != 0 or borrow.index != null or borrow.array_snapshot != null)) return null;
+                if (moving and (!borrow.mutable or borrow.index != null or borrow.array_snapshot != null)) return null;
                 if (borrow.iteration != null and (moving or borrow.array_snapshot != null)) return null;
                 const reservation = body.instructions[@backingInt(borrow.reservation)].op;
                 if (reservation != .borrow_reserve) return null;
@@ -766,7 +767,7 @@ pub const AccessProducer = struct {
                     const target = @backingInt(if (local) |l| l.start else borrow);
                     const op = body.instructions[target].op;
                     if ((op != .reference_parameter and local == null) or holes[target]) return error.UnsupportedOwnershipOperation;
-                    const child = if (local) |l| body.instructions[@backingInt(l.owner)].ty else ir.getType(op.reference_parameter.ty).?.reference.child;
+                    const child = instruction.ty;
                     if (local == null and !ir.getType(op.reference_parameter.ty).?.reference.mutable) return error.UnsupportedOwnershipOperation;
                     if (moving) {
                         if (ownership.get(child).transfer() != .move or ownership.get(child).clone_callables)
@@ -804,6 +805,13 @@ pub const AccessProducer = struct {
             }
         }
         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
+    }
+
+    fn temporaryMovePlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, local: LocalTarget, span: Ir.Span) ProducerError!usize {
+        var place = self.values[@backingInt(local.owner)] orelse return error.UnsupportedOwnershipOperation;
+        for (body.instructions[@backingInt(local.start)].op.borrow_start.path) |field|
+            place = try self.fieldPlace(ir, place, field, span);
+        return place;
     }
 
     fn storageEscapes(body: Ir.Body, escaped: []const bool, value: Ir.ValueId) bool {
@@ -1159,7 +1167,7 @@ pub const AccessProducer = struct {
                         try self.event(at, place, if (moving) .consume else .read);
                     } else if (ownership.get(instruction.ty).transfer() != .copy) {
                         const local = localMoveTarget(body, borrow) orelse return error.UnsupportedOwnershipOperation;
-                        const place = self.values[@backingInt(local.owner)].?;
+                        const place = try self.temporaryMovePlace(ir, body, local, instruction.span);
                         try self.invalidateSnapshots(at, place);
                         try self.event(at, place, .consume);
                     }
@@ -1170,7 +1178,7 @@ pub const AccessProducer = struct {
                         (local != null and ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy))
                     {
                         if (store.path.len != 0) return error.UnsupportedOwnershipOperation;
-                        const place = if (local) |l| self.values[@backingInt(l.owner)].? else self.values[@backingInt(store.borrow)].?;
+                        const place = if (local) |l| try self.temporaryMovePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
                         try self.validateFacts(ir, ownership, self.values[@backingInt(store.value)].?, place, 0);
                         try self.validateCloneWrite(ownership, place, store.value);
                         try self.invalidateEmptyElements(place, self.elementCallable(ir, store.value));
@@ -4780,6 +4788,95 @@ test "temporary reference move local source replacement returns extracted value 
         \\    extracted
         \\}
     , null);
+}
+
+test "temporary field reference move restores selected nested pointee and preserves siblings" {
+    const types = "let Inner = struct {items: []int, other: []int,}\nlet Outer = struct {inner: Inner, id: int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: () -> []int = {let mut record = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet replacement = [4]\nlet p: &mut []int = &record.inner.items\nlet old = p.*\np.* = replacement\n@println(record.inner.items, record.inner.other, record.id)\nold}", null);
+    try testOwnerBorrowSource(types ++ "let main: () -> []int = {let mut record = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet replacement = [4]\nlet p = &record.inner.items\nlet old = p.*\np.* = replacement\nlet again = p.*\np.* = again\n@println(record.inner.items, record.inner.other)\nold}", null);
+    try testOwnerBorrowSource("let plain: () -> int = 1\nlet R = struct {items: []int, callback: () -> int,}\nlet main: () -> []int = {let mut record = R.[items = [1], callback = plain]\nlet replacement = [2]\nlet p = &record.items\nlet old = p.*\np.* = replacement\n@println(record.callback())\nold}", null);
+    try testOwnerBorrowSource(types ++ "let main: () -> Inner = {let mut record = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet replacement = Inner.[items = [4], other = [5]]\nlet p = &record.inner\nlet old = p.*\np.* = replacement\n@println(record.inner.items, record.id)\nold}", null);
+}
+
+test "temporary field reference move transfers restored fields in separate intervals" {
+    const types = "let R = struct {left: []int, right: []int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: () = {let mut record = R.[left = [1], right = [2]]\nlet first = [3]\nlet second = [4]\nlet p = &record.left\nlet left = p.*\np.* = first\nlet q = &record.right\nlet right = q.*\nq.* = second\n@println(record.left, record.right, left, right)}", null);
+    try testOwnerBorrowSource(types ++ "let main: () = {let mut record = R.[left = [1], right = [2]]\nlet replacement = [3]\nlet p = &record.left\nlet old = p.*\np.* = replacement\n@println(replacement)}", .use_after_move);
+}
+
+test "temporary field reference move rejects missing wrong and observable restoration" {
+    const prefix = "let R = struct {left: []int, right: []int,}\nlet main: () -> []int = {let mut record = R.[left = [1], right = [2]]\nlet replacement = [3]\nlet p = &record.left\nlet old = p.*\n";
+    try testProducerError(std.testing.allocator, prefix ++ "old}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, prefix ++ "record.right = replacement\nold}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, prefix ++ "@println(1)\np.* = replacement\nold}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, prefix ++ "let sibling = record.right\nold}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let R = struct {items: []int,}\nlet main: () -> []int = {let mut record = R.[items = [1]]\nlet replacement = [2]\nlet p: &[]int = &record.items\nlet old = p.*\nold}", error.UnsupportedOwnershipOperation);
+}
+
+fn testTemporaryFieldMove(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 65, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{ .{ .name = "left", .ty = t.array, .span = span }, .{ .name = "right", .ty = t.array, .span = span } });
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.array } });
+    const function = try t.ir.addFunction("replace_field", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(0), @fromBackingInt(1) } } },
+        .{ .ty = record, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(4) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(6), .index = null, .mutable = true, .path = &.{0} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(7) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(8) } },
+        .{ .ty = t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(9) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(10) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(8) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(13), .value = @fromBackingInt(12), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(11) } },
+    }, @fromBackingInt(15));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const root = produced.values[3].?;
+    const selected = produced.fields.get(.{ .parent = root, .field = 0 }).?;
+    var consumed = false;
+    var restored = false;
+    for (produced.accesses.items) |access| {
+        if (@backingInt(access.at) == 10 and access.kind == .consume) {
+            try std.testing.expect(access.place != root);
+            if (access.place == selected) consumed = true;
+        }
+        if (@backingInt(access.at) == 14 and access.kind == .initialize) {
+            try std.testing.expect(access.place != root);
+            if (access.place == selected) restored = true;
+        }
+    }
+    try std.testing.expect(consumed and restored);
+    const body = t.ir.getFunction(function).?.body.?;
+    const ancestor = try BorrowCheck.checkOwnerTransfers(allocator, &t.ir, &ownership, body, produced.places.items, &.{.{ .at = @fromBackingInt(10), .place = root, .kind = .consume }}, produced.reference_loans.items);
+    try std.testing.expectEqual(ConflictKind.borrowed, ancestor.?.kind);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(body.instructions)[14];
+    const saved = instruction.op;
+    instruction.op = .{ .field_store = .{ .slot = @fromBackingInt(3), .index = 1, .value = @fromBackingInt(12) } };
+    defer instruction.op = saved;
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.verify());
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "temporary field reference move publication reverification and OOM" {
+    try testTemporaryFieldMove(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testTemporaryFieldMove, .{});
 }
 
 test "temporary reference move local source rejects missing restore and owner read in gap" {

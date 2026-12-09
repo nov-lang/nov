@@ -1479,6 +1479,34 @@ callback contracts to these aggregate parameters in the interim. Existing direct
 callback support and known factory-result inference remain unchanged; concrete
 result facts do not supply an abstract parameter contract.
 
+Restricted temporary move-out now accepts stable mutable references directly to
+local struct fields, including nested fields and complete selected subrecords.
+The producer consumes/restores the canonical selected pointee, not its containing
+record, and checks that pointee's layout independently of unrelated callable
+siblings. Restoration must still target the whole pointee through the same stable
+reference. Borrow-owner exemptions authorize only the exact selected place under
+its own reservation; ancestors are never exempted. Field-move assertion checking
+rebuilds the producer so stale metadata cannot hide wrong-field restoration.
+
+The existing straight-line/no-observable-effect hole rule is unchanged. Shared,
+indexed/snapshot/iteration, rebound, global/captured and callable-dependent targets
+remain restricted, as do CFG bodies. Whole-reference `p.field = ...` restoration
+paths are not added; take `&record.field` and restore `p.*`. Existing legacy shared-
+array checks are preserved, including conservative rejection of simultaneous
+mutable references to array-valued sibling fields. Sequential field intervals work.
+No deferred aggregate callback-parameter APIs are implemented.
+
+Four source/IR tests cover nested/selected-subrecord extraction, exact restoration,
+Copy and owned siblings, repeated/sequential intervals, moved replacement values,
+missing/wrong restoration, observable gaps, ancestor loan conflicts, assertion
+publication/reverification, atomic replacement and exhaustive allocation failures.
+All 210 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build, formatting
+and diff checks pass. An independent static review found no concrete issues. The
+IR regression caught overly broad rebuilding of legacy whole-local assertions;
+the trigger is now limited to field references, and the affected suites pass.
+No source ownership activation or full frontend/backend/CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

@@ -2180,6 +2180,23 @@ test "reference reaching starts distinguish definite targets merges snapshots an
     try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testUniqueReferenceStarts, .{});
 }
 
+fn referenceSelectedPlace(places: []const MoveCheck.Place, root: usize, path: []const u32) ?usize {
+    var target = root;
+    for (path) |field| {
+        var child: ?usize = null;
+        for (places, 0..) |place, i| {
+            if (place.projection) |projection| {
+                if (projection.parent == target and projection.field == field) {
+                    child = i;
+                    break;
+                }
+            }
+        }
+        target = child orelse return null;
+    }
+    return target;
+}
+
 fn referenceOwnerOverlaps(body: Ir.Body, places: []const MoveCheck.Place, loan: MoveCheck.ReferenceLoan, accessed: usize) bool {
     if (!MoveCheck.placesOverlap(places, loan.owner, accessed)) return false;
     var selected = false;
@@ -2190,19 +2207,7 @@ fn referenceOwnerOverlaps(body: Ir.Body, places: []const MoveCheck.Place, loan: 
         // The published owner remains the reservation root. Narrow only the
         // overlap footprint, and only when every activation proves disjoint.
         if (borrow.index != null or borrow.array_snapshot != null) return true;
-        var target = loan.owner;
-        for (borrow.path) |field| {
-            var child: ?usize = null;
-            for (places, 0..) |place, i| {
-                if (place.projection) |projection| {
-                    if (projection.parent == target and projection.field == field) {
-                        child = i;
-                        break;
-                    }
-                }
-            }
-            target = child orelse return true;
-        }
+        const target = referenceSelectedPlace(places, loan.owner, borrow.path) orelse return true;
         if (MoveCheck.placesOverlap(places, target, accessed)) return true;
         selected = true;
     }
@@ -2255,8 +2260,8 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
                 @backingInt(body.instructions[at].op.borrow_start.reservation) == origin) continue;
             if (access.kind == .mutate and body.instructions[at].op == .borrow_start and
                 body.instructions[at].op.borrow_start.iteration == loan.origin and access.place == loan.owner) continue;
-            // Only the matching whole-target transfer is authorized through
-            // this loan. Never exempt another loan or an extracted value's use.
+            // Only the exact selected-pointee transfer is authorized through
+            // this loan. Never exempt an ancestor, sibling, or extracted value.
             const through: ?Ir.ValueId = switch (body.instructions[at].op) {
                 .borrow_read => |borrow| if (access.kind == .consume) borrow else null,
                 .borrow_store => |store| if (access.kind == .initialize and store.path.len == 0) store.borrow else null,
@@ -2264,7 +2269,10 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
             };
             if (through) |borrow| {
                 if (MoveCheck.localMoveTarget(body, borrow)) |target| {
-                    if (@backingInt(target.reservation) == origin and access.place == loan.owner) continue;
+                    if (@backingInt(target.reservation) == origin) {
+                        const path = body.instructions[@backingInt(target.start)].op.borrow_start.path;
+                        if (referenceSelectedPlace(places, loan.owner, path) == access.place) continue;
+                    }
                 }
             }
             switch (access.kind) {
