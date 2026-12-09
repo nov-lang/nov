@@ -57,9 +57,14 @@ leaving implicit shared ownership active.
   one-shot; cloning requires every alternative to permit it. Preserve borrow and
   exclusive-call requirements. Incompatible callback contracts and unresolved
   factory results still reject. Callable replacements may fit a more conservative
-    established policy, but never upgrade that binding's capabilities or weaken its
-    promises. Incompatible callback targets and added borrow requirements reject.
+  established policy, but never upgrade that binding's capabilities or weaken its
+  promises. Incompatible callback targets and added borrow requirements reject.
   Revisit this inference with the trait/explicit-capture redesign.
+- Inline struct-valued `if`/`loop` results infer capabilities field by field,
+  recursively through nested structs. Copy siblings stay Copy; any owning field
+  makes the containing struct move-only. Callable and callable-array fields keep
+  their conservative common bounds. Borrowed callable result fields remain
+  unsupported, and incompatible direct callback contracts still reject.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1376,6 +1381,29 @@ failures cover both return forms. All 184 MoveCheck tests pass in Debug/ReleaseS
 all 137 IR and 48 borrow tests pass in ReleaseSafe, and callback-inference (3),
 closure-flow (1), build, formatting and diff checks pass. No source ownership
 activation or full frontend/backend/CLI-suite pass is claimed.
+
+Fieldwise common capability inference now covers inline struct-valued `if`/`loop`
+results. Nested function and callable-array fields join their own ownership,
+one-shot and cloning bounds; scalar/Copy siblings remain independent. Result
+storage is a fresh canonical place with recursive field facts, not an alias of an
+arbitrary input. Selected incoming edges transfer the appropriate original owner;
+Copy alternatives stay available. Terminal arms and nested-loop breaks do not
+contaminate the result. Borrowed callable result fields reject rather than lose
+loan provenance, incompatible direct callback targets reject, and unresolved
+array-element policies remain unknown rather than granting permissions. Tagged
+union payload joins and opaque aggregate result inference are not added.
+
+Six source/IR tests cover yield order, branch/loop/exhaustion results, nested
+fields, complementary owning fields, Copy siblings, cloning, reusable environments,
+array fields, stable writes and unsupported boundaries. Stale assertion rejection
+and atomic replacement are tested with exhaustive allocation failures for both
+control-flow forms. Verification automatically rebuilds policies for callable-
+containing aggregate results. All 190 MoveCheck tests pass in Debug/ReleaseSafe,
+all 137 IR and 48 borrow tests pass in ReleaseSafe, and callback-inference (3),
+closure-flow (1), build, formatting and diff checks pass. The combined validation
+command timed out during ReleaseSafe compilation after the Debug pass; a separate
+ReleaseSafe rerun passed. Independent review found no concrete issues. No source
+ownership activation or full frontend/backend/CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

@@ -415,6 +415,50 @@ pub const AccessProducer = struct {
         return incoming;
     }
 
+    fn mergeResultFacts(self: *AccessProducer, ir: *const Ir, ownership: *const Ownership, source: usize, target: usize, depth: usize) ProducerError!void {
+        if (depth > Ir.max_record_depth) return error.RecordNestingLimit;
+        const ty = self.places.items[target].ty;
+        if (self.places.items[source].ty != ty) return error.UnresolvedOwnership;
+        const before = try self.transferForPlace(ownership, target);
+        const incoming = try self.transferForPlace(ownership, source);
+        const clone = ClonePolicy.merge(self.clonePolicyForPlace(ownership, target), self.clonePolicyForPlace(ownership, source));
+        if (ir.getType(ty).? == .function) {
+            const previous = self.callables.get(target) orelse return error.UnresolvedOwnership;
+            const next = self.callables.get(source) orelse return error.UnresolvedOwnership;
+            const joined = self.commonCallablePolicy(previous, next) orelse return error.UnresolvedOwnership;
+            try self.callables.put(self.allocator, target, joined);
+        }
+        if (functionElement(ir, ty) != null) {
+            const joined = self.mergeElements(self.element_callables.get(target) orelse .unknown, self.element_callables.get(source) orelse .unknown);
+            try self.element_callables.put(self.allocator, target, joined);
+        }
+        const layout = ir.getType(ty).?;
+        if (layout == .record and !layout.record.tagged) {
+            for (layout.record.fields, 0..) |field, index| {
+                if (!ownership.get(field.ty).clone_callables) continue;
+                const target_field = try self.fieldPlace(ir, target, @intCast(index), self.places.items[target].span);
+                const source_field = try self.fieldPlace(ir, source, @intCast(index), self.places.items[source].span);
+                try self.mergeResultFacts(ir, ownership, source_field, target_field, depth + 1);
+            }
+        }
+        self.places.items[target].resolved = if (before == .move or incoming == .move) .move else .copy;
+        if (ownership.get(ty).clone_callables) try self.clone_policies.put(self.allocator, target, clone);
+    }
+
+    fn mergeRecordResult(self: *AccessProducer, ir: *const Ir, ownership: *const Ownership, current: ?usize, value: Ir.ValueId, span: Ir.Span) ProducerError!usize {
+        try self.requireWholeValue(value);
+        const source = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+        if (try self.hasBorrowedCallable(ir, source, 0)) return error.UnsupportedOwnershipOperation;
+        if (current) |target| {
+            try self.mergeResultFacts(ir, ownership, source, target, 0);
+            return target;
+        }
+        const place = self.places.items.len;
+        try self.places.append(self.allocator, .{ .ty = self.places.items[source].ty, .span = span, .resolved = try self.transferForPlace(ownership, source) });
+        try self.seedFacts(ir, ownership, source, place, 0);
+        return place;
+    }
+
     pub fn deinit(self: *AccessProducer) void {
         self.places.deinit(self.allocator);
         self.accesses.deinit(self.allocator);
@@ -933,6 +977,9 @@ pub const AccessProducer = struct {
             var known_clone: ?ClonePolicy = null;
             var known_elements: ElementCallable = .unknown;
             var known_transfer: ?Ownership.Transfer = null;
+            var known_record: ?usize = null;
+            const result_type = ir.getType(instruction.ty).?;
+            const record_result = result_type == .record and !result_type.record.tagged and ownership.get(instruction.ty).clone_callables;
             var facts_source: ?usize = null;
             switch (instruction.op) {
                 .global_slot => |global| {
@@ -1503,12 +1550,14 @@ pub const AccessProducer = struct {
                     if (!Ir.terminates(body, branch.then_value)) {
                         known_clone = self.clonePolicy(ownership, branch.then_value);
                         known_elements = self.elementCallable(ir, branch.then_value);
+                        if (record_result) known_record = try self.mergeRecordResult(ir, ownership, known_record, branch.then_value, instruction.span);
                     }
                     if (branch.else_value) |value| {
                         if (!Ir.terminates(body, value)) {
                             known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
                             const incoming = self.elementCallable(ir, value);
                             known_elements = if (Ir.terminates(body, branch.then_value)) incoming else self.mergeElements(known_elements, incoming);
+                            if (record_result) known_record = try self.mergeRecordResult(ir, ownership, known_record, value, instruction.span);
                         }
                     }
                     if (ir.getType(instruction.ty).? == .function) {
@@ -1517,7 +1566,8 @@ pub const AccessProducer = struct {
                             if (!Ir.terminates(body, value)) known_callable = try self.mergeCallable(known_callable, value);
                         }
                     }
-                    const transfer = if (known_callable) |facts| facts.transfer else ownership.get(instruction.ty).transfer();
+                    if (known_record) |place| known_transfer = try self.transferForPlace(ownership, place);
+                    const transfer = if (known_callable) |facts| facts.transfer else known_transfer orelse ownership.get(instruction.ty).transfer();
                     if (transfer == .move or known_callable != null) {
                         // Both empty arms share one indistinguishable edge. The
                         // CFG must distinguish those choices before owning yields
@@ -1536,12 +1586,14 @@ pub const AccessProducer = struct {
                             known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
                             known_elements = self.mergeElements(known_elements, self.elementCallable(ir, value));
                             if (ir.getType(instruction.ty).? == .function) known_callable = try self.mergeCallable(known_callable, value);
+                            if (record_result) known_record = try self.mergeRecordResult(ir, ownership, known_record, value, instruction.span);
                         }
                     }
                     if (loop.else_value) |value| {
                         if (!Ir.terminates(body, value)) {
                             known_clone = ClonePolicy.merge(known_clone orelse .allowed, self.clonePolicy(ownership, value));
                             known_elements = self.mergeElements(known_elements, self.elementCallable(ir, value));
+                            if (record_result) known_record = try self.mergeRecordResult(ir, ownership, known_record, value, instruction.span);
                         }
                     }
                     if (ir.getType(instruction.ty).? == .function) {
@@ -1549,7 +1601,8 @@ pub const AccessProducer = struct {
                             if (!Ir.terminates(body, value)) known_callable = try self.mergeCallable(known_callable, value);
                         }
                     }
-                    if ((if (known_callable) |facts| facts.transfer else ownership.get(instruction.ty).transfer()) == .move or known_callable != null) {
+                    if (known_record) |place| known_transfer = try self.transferForPlace(ownership, place);
+                    if ((if (known_callable) |facts| facts.transfer else known_transfer orelse ownership.get(instruction.ty).transfer()) == .move or known_callable != null) {
                         if (loop.else_value) |value|
                             try self.yieldEdges(body, edges, value, loop.else_start.?, i, i);
                     }
@@ -1589,8 +1642,8 @@ pub const AccessProducer = struct {
             const resolved: ?Ownership.Transfer = if (known_callable) |callable_| callable_.transfer else if (inferred == .value_dependent) known_transfer else null;
             const transfer = resolved orelse inferred;
             if (transfer == .unresolved or transfer == .value_dependent) return error.UnresolvedOwnership;
-            const place = self.places.items.len;
-            try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span, .resolved = resolved });
+            const place = known_record orelse self.places.items.len;
+            if (known_record == null) try self.places.append(allocator, .{ .ty = instruction.ty, .span = instruction.span, .resolved = resolved });
             if (known_callable) |callable_| try self.callables.put(allocator, place, callable_);
             if (functionElement(ir, instruction.ty) != null) try self.element_callables.put(allocator, place, known_elements);
             if (ownership.get(instruction.ty).clone_callables and known_callable == null)
@@ -2078,6 +2131,132 @@ test "callable ownership producer compatible branch and loop results transfer se
     try testOwnerBorrowSource("let main: (flag: bool) = {let items = [1]\nlet f = if flag {() -> []int {items}} else {() -> []int {[2]}}\n@println(f())}", null);
     try testOwnerBorrowSource("let main: (flag: bool) = {let items = [1]\nlet f = loop flag {break () -> []int {items}} else {() -> []int {[2]}}\n@println(f())}", null);
     try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet f = if flag {() -> []int {a}} else {() -> []int {b}}\nlet g = @clone(f)\n}", error.UnclonableClosure);
+}
+
+test "record callable result producer joins fields independently through branches and loops" {
+    const prefix = "let Job = struct {run: () -> []int, id: int,}\nlet main: (flag: bool) = {let data = [1]\nlet owned = Job.[run = () -> []int {data}, id = 1]\nlet copied = Job.[run = () -> []int {[2]}, id = 2]\n";
+    for ([_][]const u8{ "if flag {owned} else {copied}", "if flag {copied} else {owned}", "loop flag {break owned} else {copied}", "loop flag {break copied} else {owned}" }) |expression| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "let job = ", expression, "\n" });
+        defer std.testing.allocator.free(source);
+        const ok = try std.mem.concat(std.testing.allocator, u8, &.{ source, "let id = job.id\nlet run = job.run\n@println(id, job.id, run(), copied.run())}" });
+        defer std.testing.allocator.free(ok);
+        try testOwnerBorrowSource(ok, null);
+        const repeated = try std.mem.concat(std.testing.allocator, u8, &.{ source, "@println(job.run(), job.run())}" });
+        defer std.testing.allocator.free(repeated);
+        try testOwnerBorrowSource(repeated, .use_after_move);
+        const cloned = try std.mem.concat(std.testing.allocator, u8, &.{ source, "let copy = @clone(job)\n}" });
+        defer std.testing.allocator.free(cloned);
+        try testProducerError(std.testing.allocator, cloned, error.UnclonableClosure);
+        const moved_source = try std.mem.concat(std.testing.allocator, u8, &.{ source, "let moved = job\n@println(job.id)}" });
+        defer std.testing.allocator.free(moved_source);
+        try testOwnerBorrowSource(moved_source, .use_after_move);
+    }
+}
+
+test "record callable result producer preserves nested Copy fields and owning environment bounds" {
+    const types = "let Inner = struct {run: () -> []int,}\nlet Outer = struct {inner: Inner, copied: () -> int,}\n";
+    const prefix = types ++ "let main: (flag: bool) = {let data = [1]\nlet job = if flag {Outer.[inner = Inner.[run = () -> []int {data}], copied = () -> int {1}]} else {Outer.[inner = Inner.[run = () -> []int {[2]}], copied = () -> int {2}]}\n";
+    try testOwnerBorrowSource(prefix ++ "let copy = @clone(job.copied)\n@println(job.inner.run(), job.copied(), copy(), copy())}", null);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(job.inner)\n}", error.UnclonableClosure);
+    const reusable = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\nlet Job = struct {run: () -> uint, id: int,}\nlet main: (flag: bool) = {let job = if flag {Job.[run = make([1]), id = 1]} else {Job.[run = () -> uint {0}, id = 2]}\n";
+    try testOwnerBorrowSource(reusable ++ "@println(job.run(), job.run(), job.id)}", null);
+    try testProducerError(std.testing.allocator, reusable ++ "let copy = @clone(job.run)\n}", error.UnclonableClosure);
+    const pair = "let Pair = struct {left: () -> []int, right: () -> []int,}\nlet main: (flag: bool) = {let data = [1]\nlet pair = if flag {Pair.[left = () -> []int {data}, right = () -> []int {[2]}]} else {Pair.[left = () -> []int {[2]}, right = () -> []int {data}]}\n";
+    try testOwnerBorrowSource(pair ++ "@println(pair.left(), pair.right())}", null);
+    try testProducerError(std.testing.allocator, pair ++ "let copy = @clone(pair.right)\n}", error.UnclonableClosure);
+    const copied = "let Job = struct {run: () -> int, id: int,}\nlet main: (flag: bool) = {let job = if flag {Job.[run = () -> int {1}, id = 1]} else {Job.[run = () -> int {2}, id = 2]}\nlet alias = job\nlet copy = @clone(job)\n@println(job.run(), alias.run(), copy.run())}";
+    try testOwnerBorrowSource(copied, null);
+}
+
+test "record callable result producer preserves callable array fields and write bounds" {
+    const prefix = "let Job = struct {callbacks: []() -> []int, id: int,}\nlet main: (flag: bool) = {let data = [1]\nlet job = if flag {Job.[callbacks = [() -> []int {data}], id = 1]} else {Job.[callbacks = [() -> []int {[2]}], id = 2]}\n";
+    try testOwnerBorrowSource(prefix ++ "loop callback in job.callbacks {@println(callback())}\n@println(job.id)}", null);
+    try testOwnerBorrowSource(prefix ++ "loop callback in job.callbacks {@println(callback(), callback())}\n}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(job.callbacks)\n}", error.UnclonableClosure);
+    const fields = "let Job = struct {run: () -> []int, id: int,}\nlet main: (flag: bool) = {let data = [1]\nlet mut job = if flag {Job.[run = () -> []int {data}, id = 1]} else {Job.[run = () -> []int {[2]}, id = 2]}\njob.run = () -> []int {[3]}\n";
+    try testOwnerBorrowSource(fields ++ "@println(job.run(), job.id)}", null);
+    try testOwnerBorrowSource(fields ++ "@println(job.run(), job.run())}", .use_after_move);
+}
+
+test "record callable result producer ignores terminal arms and nested loop breaks" {
+    const types = "let Job = struct {run: () -> []int, id: int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: (flag: bool) = {let job = if flag {@panic(\"stop\")} else {Job.[run = () -> []int {[2]}, id = 2]}\nlet copy = @clone(job)\n@println(job.run(), copy.run())}", null);
+    try testOwnerBorrowSource(types ++ "let main: (flag: bool) = {let data = [1]\nlet job = loop {let inner = loop {break Job.[run = () -> []int {data}, id = 1]}\nif flag {break Job.[run = () -> []int {[2]}, id = 2]}\nbreak Job.[run = () -> []int {[3]}, id = 3]}\nlet copy = @clone(job)\n@println(job.run(), copy.run())}", null);
+}
+
+test "record callable result producer rejects borrowed fields and incompatible callbacks" {
+    const borrowed = "let Job = struct {run: () -> uint,}\nlet main: (flag: bool) = {let data = [1]\nlet job = if flag {Job.[run = () -> uint {@len(data)}]} else {Job.[run = () -> uint {0}]}\n@println(job.run())}";
+    try testProducerError(std.testing.allocator, borrowed, error.UnsupportedOwnershipOperation);
+    const helpers = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\nlet Job = struct {run: (f: () -> []int),}\n";
+    try testProducerError(std.testing.allocator, helpers ++ "let main: (flag: bool) = {let job = if flag {Job.[run = once]} else {Job.[run = twice]}\n}", error.UnresolvedOwnership);
+}
+
+fn testRecordCallableResultAllocation(allocator: std.mem.Allocator, looping: bool) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 62, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{ .{ .name = "run", .ty = t.callback, .span = span }, .{ .name = "flag", .ty = t.boolean, .span = span } });
+    const copied = try t.ir.addFunction("copied", t.callback, span);
+    try t.ir.publishFunctionBody(copied, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    var code: [19]Ir.Instruction = undefined;
+    code[0] = .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } };
+    code[1] = .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } };
+    code[2] = .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } };
+    code[3] = .{ .ty = t.callback, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(1)} } } };
+    const merge: usize = if (looping) 8 else 6;
+    const right: usize = if (looping) 7 else 5;
+    if (looping) {
+        code[4] = .{ .ty = t.boolean, .span = span, .op = .{ .unary = .{ .op = .bool_not, .operand = @fromBackingInt(0) } } };
+        code[5] = .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(2), @fromBackingInt(0) } } };
+        code[6] = .{ .ty = t.unit, .span = span, .op = .{ .loop_break = @fromBackingInt(5) } };
+        code[7] = .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(2), @fromBackingInt(0) } } };
+        code[8] = .{ .ty = record, .span = span, .op = .{ .loop = .{ .condition_start = 4, .body_start = 5, .condition = @fromBackingInt(4), .body = @fromBackingInt(6), .else_start = 7, .else_value = @fromBackingInt(7) } } };
+    } else {
+        code[4] = .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(2), @fromBackingInt(0) } } };
+        code[5] = .{ .ty = record, .span = span, .op = .{ .record_init = &.{ @fromBackingInt(2), @fromBackingInt(0) } } };
+        code[6] = .{ .ty = record, .span = span, .op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 4, .else_start = 5, .then_value = @fromBackingInt(4), .else_value = @fromBackingInt(5) } } };
+    }
+    code[merge + 1] = .{ .ty = record, .span = span, .op = .{ .local_slot = @fromBackingInt(@intCast(merge)) } };
+    code[merge + 2] = .{ .ty = record, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 1)) } };
+    code[merge + 3] = .{ .ty = t.callback, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(@intCast(merge + 2)), .index = 0 } } };
+    code[merge + 4] = .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(@intCast(merge + 3)) } };
+    code[merge + 5] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 4)) } };
+    code[merge + 6] = .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(@intCast(merge + 5)), .args = &.{} } } };
+    const first = [_]Ir.ValueId{@fromBackingInt(@intCast(merge + 6))};
+    code[merge + 7] = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &first, .newline = true } } };
+    code[merge + 8] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 4)) } };
+    code[merge + 9] = .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(@intCast(merge + 8)), .args = &.{} } } };
+    const second = [_]Ir.ValueId{@fromBackingInt(@intCast(merge + 9))};
+    code[merge + 10] = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &second, .newline = true } } };
+    try t.ir.publishFunctionBody(function, code[0 .. merge + 11], @fromBackingInt(@intCast(merge + 10)));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const values = @constCast(t.ir.getFunction(function).?.body.?.instructions[right].op.record_init);
+    values[0] = @fromBackingInt(3);
+    defer values[0] = @fromBackingInt(2);
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "record callable result producer publication reverification and OOM" {
+    for ([_]bool{ false, true }) |looping| {
+        try testRecordCallableResultAllocation(std.testing.allocator, looping);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testRecordCallableResultAllocation, .{looping});
+    }
 }
 
 test "mixed callable result producer joins ownership and one shot bounds in either order" {
