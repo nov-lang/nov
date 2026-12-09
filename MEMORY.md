@@ -1276,6 +1276,25 @@ build, formatting and diff checks pass. The focused capture/OOM group takes abou
 two seconds in Debug. Source semantics and runtime representation remain unchanged;
 no full frontend/backend or CLI-suite pass is claimed.
 
+Immutable inline struct captures now preserve callable-array element policies
+through nested fields. Capture analysis imports a synchronous snapshot of the
+creator's existing place facts; it does not retain pointers into the creator or
+introduce new runtime storage. Field-precise shared loans protect only the selected
+arrays, while consuming a captured array field transfers that field and makes the
+closure one-shot. Unrelated sibling owners remain usable. Clone restrictions and
+indexed environment rules survive the capture boundary. Assertion reverification
+also rebuilds policies for callable-containing aggregate captures.
+
+Four new source/IR tests cover nested iteration, closure clones and loan release,
+independent sibling moves, consuming captures, owning element cloning, mutable and
+opaque boundaries, stale assertion rejection, atomic replacement and exhaustive
+allocation failures. All 166 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR
+and 48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow
+(1), build, formatting and diff checks pass. The focused record-capture/OOM group
+runs in about one second in Debug. Direct callable fields, tagged/array-nested
+capture facts, mutable cells and opaque callable-array results remain conservative;
+source ownership activation is still pending.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

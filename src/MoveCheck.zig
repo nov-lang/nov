@@ -187,7 +187,12 @@ pub const AccessProducer = struct {
     };
 
     const ElementCallable = union(enum) { empty, known: KnownCallable, unknown };
-    const CaptureFact = union(enum) { callable: KnownCallable, elements: KnownCallable };
+    const CaptureFact = union(enum) {
+        callable: KnownCallable,
+        elements: KnownCallable,
+        // Only used synchronously while constructing the nested capture summary.
+        record_elements: struct { producer: *const AccessProducer, place: usize },
+    };
 
     fn functionElement(ir: *const Ir, ty: Ir.TypeId) ?Ir.TypeId {
         const child = switch (ir.getType(ty).?) {
@@ -346,30 +351,34 @@ pub const AccessProducer = struct {
     }
 
     fn seedFacts(self: *AccessProducer, ir: *const Ir, ownership: *const Ownership, source: usize, target: usize, depth: usize) ProducerError!void {
+        return self.seedFactsFrom(ir, ownership, self, source, target, depth);
+    }
+
+    fn seedFactsFrom(self: *AccessProducer, ir: *const Ir, ownership: *const Ownership, origin: *const AccessProducer, source: usize, target: usize, depth: usize) ProducerError!void {
         if (depth > Ir.max_record_depth) return error.RecordNestingLimit;
         // A projected array/union read can retain a broader owner identity.
         // Its cloning guarantee is usable, but its layout is not this value's.
         if (functionElement(ir, self.places.items[target].ty)) |child| {
-            if (functionElement(ir, self.places.items[source].ty) == child) {
-                const facts = self.element_callables.get(source) orelse .unknown;
+            if (functionElement(ir, origin.places.items[source].ty) == child) {
+                const facts = origin.element_callables.get(source) orelse .unknown;
                 // Literal emptiness is not a storage invariant across CFG
                 // backedges, replacement, or appending through another handle.
                 try self.element_callables.put(self.allocator, target, if (facts == .empty) .unknown else facts);
             }
         }
-        if (self.places.items[source].ty != self.places.items[target].ty) return;
-        self.places.items[target].resolved = self.places.items[source].resolved;
-        if (self.callables.get(source)) |facts| try self.callables.put(self.allocator, target, facts);
+        if (origin.places.items[source].ty != self.places.items[target].ty) return;
+        self.places.items[target].resolved = origin.places.items[source].resolved;
+        if (origin.callables.get(source)) |facts| try self.callables.put(self.allocator, target, facts);
         if (ownership.get(self.places.items[target].ty).clone_callables) {
-            try self.clone_policies.put(self.allocator, target, self.clonePolicyForPlace(ownership, source));
+            try self.clone_policies.put(self.allocator, target, origin.clonePolicyForPlace(ownership, source));
         }
-        const ty = ir.getType(self.places.items[source].ty).?;
+        const ty = ir.getType(origin.places.items[source].ty).?;
         if (ty != .record or ty.record.tagged) return;
         for (ty.record.fields, 0..) |_, i| {
             const field: u32 = @intCast(i);
-            const child = self.fields.get(.{ .parent = source, .field = field }) orelse continue;
+            const child = origin.fields.get(.{ .parent = source, .field = field }) orelse continue;
             const destination = try self.fieldPlace(ir, target, field, self.places.items[target].span);
-            try self.seedFacts(ir, ownership, child, destination, depth + 1);
+            try self.seedFactsFrom(ir, ownership, origin, child, destination, depth + 1);
         }
     }
 
@@ -1105,6 +1114,12 @@ pub const AccessProducer = struct {
                             try self.element_callables.put(allocator, place, .{ .known = facts });
                             try self.clone_policies.put(allocator, place, if (facts.cloneable) .allowed else .forbidden);
                         }
+                        if (context != null and context.? == .record_elements) {
+                            const facts = context.?.record_elements;
+                            const function = ir.getFunction(id orelse return error.UnsupportedOwnershipOperation) orelse return error.InvalidFunctionId;
+                            if (function.captures[capture].mutable or facts.producer.places.items[facts.place].ty != instruction.ty) return error.UnsupportedOwnershipOperation;
+                            try self.seedFactsFrom(ir, ownership, facts.producer, facts.place, place, 0);
+                        }
                         self.values[i] = place;
                         self.capture_places.items[capture] = place;
                         try self.event(at, place, .initialize);
@@ -1340,6 +1355,11 @@ pub const AccessProducer = struct {
                         } else if (!capture.mutable and functionElement(ir, capture.ty) != null) {
                             const facts = self.elementCallable(ir, value);
                             if (facts == .known) captured[index] = .{ .elements = facts.known };
+                        } else if (!capture.mutable) {
+                            const ty = ir.getType(capture.ty).?;
+                            const place = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
+                            if (ty == .record and !ty.record.tagged and self.hasElementFacts(place))
+                                captured[index] = .{ .record_elements = .{ .producer = &self, .place = place } };
                         }
                     }
                     var summary = try CaptureSummary.initModePath(allocator, ir, ownership, closure.function, escaping[i], captured, return_path);
@@ -1355,7 +1375,7 @@ pub const AccessProducer = struct {
                         var owner = self.values[@backingInt(value)] orelse return error.UnsupportedOwnershipOperation;
                         try self.requireWholeValue(value);
                         for (part.path) |field| owner = try self.fieldPlace(ir, owner, field, instruction.span);
-                        const element_context = captured[index] != null and captured[index].? == .elements and part.path.len == 0;
+                        const element_context = if (captured[index]) |facts| facts == .record_elements or (facts == .elements and part.path.len == 0) else false;
                         if ((part.mode == .shared or part.mode == .exclusive) and self.hasElementFacts(owner) and !element_context)
                             return error.UnsupportedOwnershipOperation;
                         try self.readSnapshot(if (part.mode == .owned) value else at, value);
@@ -5987,7 +6007,35 @@ test "callable array capture producer preserves indexed environment restrictions
 
 test "callable array capture producer keeps opaque forwarding and aggregate captures conservative" {
     try testProducerError(std.testing.allocator, "let inspect: (items: &[]() -> int) = {@println(@len(items.*))}\nlet main: () = {let callbacks = [() -> int {1}]\nlet run = () {inspect(&callbacks)}\nrun()}", error.UnsupportedOwnershipOperation);
-    try testProducerError(std.testing.allocator, "let R = struct {callbacks: []() -> int,}\nlet main: () = {let record = R.[callbacks = [() -> int {1}]]\nlet run = () {@println(@len(record.callbacks))}\nrun()}", error.UnsupportedOwnershipOperation);
+    try testOwnerBorrowSource("let R = struct {callbacks: []() -> int,}\nlet main: () = {let record = R.[callbacks = [() -> int {1}]]\nlet run = () {@println(@len(record.callbacks))}\nrun()}", null);
+}
+
+test "record callable array capture producer preserves field policies and independent loans" {
+    const types = "let Inner = struct {callbacks: []() -> int, other: []int,}\nlet Outer = struct {inner: Inner,}\n";
+    const prefix = types ++ "let main: () = {let record = Outer.[inner = Inner.[callbacks = [() -> int {1}], other = [2]]]\nlet run = () {loop callback in record.inner.callbacks[..] {@println(callback())}\n}\n";
+    try testOwnerBorrowSource(prefix ++ "run()\nrun()}", null);
+    try testOwnerBorrowSource(prefix ++ "let copy = @clone(run)\nrun()\nlet other = record.inner.other\n@println(other)\ncopy()}", null);
+    try testOwnerBorrowSource(prefix ++ "let callbacks = record.inner.callbacks\nrun()}", .borrowed);
+    try testOwnerBorrowSource(prefix ++ "run()\nlet moved = record\n@println(@len(moved.inner.callbacks))}", null);
+    try testOwnerBorrowSource(prefix ++ "let moved = record\nrun()}", .borrowed);
+}
+
+test "record callable array capture producer consumes selected fields and retains clone restrictions" {
+    const types = "let R = struct {callbacks: []() -> []int, other: []int,}\n";
+    const prefix = types ++ "let main: () = {let data = [1]\nlet record = R.[callbacks = [() -> []int {data}], other = [2]]\nlet run = () {loop callback in record.callbacks {@println(callback())}\n}\n";
+    try testOwnerBorrowSource(prefix ++ "let other = record.other\nrun()\n@println(other)}", null);
+    try testOwnerBorrowSource(prefix ++ "run()\nrun()}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "@println(@len(record.callbacks))\nrun()}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(run)\n}", error.UnclonableClosure);
+    const make = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\nlet R = struct {callbacks: []() -> uint,}\n";
+    try testOwnerBorrowSource(make ++ "let main: () = {let record = R.[callbacks = [make([1])]]\nlet run = () {@println(record.callbacks[0]())}\nrun()\nrun()}", null);
+    try testProducerError(std.testing.allocator, make ++ "let main: () = {let record = R.[callbacks = [make([1])]]\nlet run = () {let copy = @clone(record)\n}\nrun()}", error.UnclonableClosure);
+}
+
+test "record callable array capture producer keeps mutable cells and opaque forwarding conservative" {
+    try testProducerError(std.testing.allocator, "let R = struct {callbacks: []() -> int,}\nlet main: () = {let mut record = R.[callbacks = [() -> int {1}]]\nlet run = () {loop callback in record.callbacks[..] {@println(callback())}\n}\nrun()}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let R = struct {callbacks: []() -> int,}\nlet inspect: (record: &R) = {@println(@len(record.callbacks))}\nlet main: () = {let record = R.[callbacks = [() -> int {1}]]\nlet run = () {inspect(&record)}\nrun()}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let R = struct {callbacks: []() -> []int,}\nlet main: () = {let data = [1]\nlet record = R.[callbacks = [() -> []int {data}]]\nlet run = () {@println(record.callbacks[0]())}\nrun()}", error.MoveFromIndex);
 }
 
 test "callable array flow producer joins conditional results and ignores terminal arms" {
@@ -6089,6 +6137,66 @@ test "callable array capture producer publication reverification and OOM" {
         try testCallableArrayCaptureAllocation(std.testing.allocator, owning);
         try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testCallableArrayCaptureAllocation, .{owning});
     }
+}
+
+fn testRecordCallableArrayCaptureAllocation(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const callbacks = try t.ir.internType(.{ .array = .{ .child = t.callback } });
+    const record = try t.ir.internType(.{ .record = .{ .identity = 60, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{.{ .name = "items", .ty = callbacks, .span = span }});
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const copied = try t.ir.addFunction("copied", t.callback, span);
+    try t.ir.publishFunctionBody(copied, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const run = try t.ir.addFunction("run", signature, span);
+    t.ir.functions.items[@backingInt(run)].is_closure = true;
+    t.ir.functions.items[@backingInt(run)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = record, .mutable = false }});
+    try t.ir.publishFunctionBody(run, &.{
+        .{ .ty = record, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = callbacks, .span = span, .op = .{ .field_read = .{ .base = @fromBackingInt(0), .index = 0 } } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = t.callback, .span = span, .op = .{ .array_index = .{ .array = @fromBackingInt(1), .index = @fromBackingInt(2) } } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } },
+        .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(5), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(6)}, .newline = true } } },
+    }, @fromBackingInt(7));
+    const function = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } },
+        .{ .ty = t.callback, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(0)} } } },
+        .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(1)} } },
+        .{ .ty = record, .span = span, .op = .{ .record_init = &.{@fromBackingInt(3)} } },
+        .{ .ty = signature, .span = span, .op = .{ .closure_init = .{ .function = run, .captures = &.{@fromBackingInt(4)} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(5), .args = &.{} } } },
+    }, @fromBackingInt(6));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items, .closure_loans = produced.closure_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const values = @constCast(t.ir.getFunction(function).?.body.?.instructions[3].op.array_literal);
+    values[0] = @fromBackingInt(2);
+    defer values[0] = @fromBackingInt(1);
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "record callable array capture producer publication reverification and OOM" {
+    try testRecordCallableArrayCaptureAllocation(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testRecordCallableArrayCaptureAllocation, .{});
 }
 
 fn testCallableArrayFlowAllocation(allocator: std.mem.Allocator, looping: bool) !void {

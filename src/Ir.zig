@@ -745,8 +745,7 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
         if (instruction.op == .closure_init) {
             for (self.getFunction(instruction.op.closure_init.function).?.captures) |capture| {
-                const ty = self.getType(capture.ty).?;
-                if (ty == .array and self.getType(ty.array.child).? == .function) derived_policies = true;
+                if (ownership.get(capture.ty).clone_callables) derived_policies = true;
             }
         }
     }
