@@ -1295,6 +1295,24 @@ runs in about one second in Debug. Direct callable fields, tagged/array-nested
 capture facts, mutable cells and opaque callable-array results remain conservative;
 source ownership activation is still pending.
 
+Known direct callable fields now cross immutable struct capture boundaries too,
+including nested inline fields. Shared fact import preserves concrete transfer,
+one-shot and cloning policies. Copyable function fields are copied without loans
+on unrelated owned siblings; reusable owning fields are borrowed until last use,
+and consuming a one-shot field moves only that field into a one-shot environment.
+Escaping Copy-field captures do not accidentally become borrowed environments.
+Borrowed callable fields and opaque/mutable records still reject rather than lose
+loan provenance. This does not broaden callable policy joins or callable-return
+context inference.
+
+Four additional tests cover Copy-field escape and clones, independent sibling
+moves, repeatable owning environments, one-shot consumption, opaque/borrowed
+boundaries, stale-policy reverification, atomic assertion replacement and exhaustive
+allocation failures. All 170 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR
+and 48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow
+(1), build, formatting and diff checks pass. No source ownership activation or
+full frontend/backend/CLI-suite validation is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
