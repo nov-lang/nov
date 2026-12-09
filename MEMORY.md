@@ -1359,6 +1359,24 @@ and callback-inference (3), closure-flow (1), build, formatting and diff checks 
 The focused replacement/OOM group is bounded and passes in Debug. Source semantics
 and runtime layout remain unchanged; no full frontend/backend/CLI pass is claimed.
 
+Closure factory return inference now uses the approved common capability bound
+across separate explicit returns and the implicit final result. Mixed Copy/owning
+and reusable/one-shot alternatives no longer depend on whether source control flow
+uses an expression or an early return. Returned Copy closures remain clonable;
+returned owning environments retain move and clone restrictions. Existing escape,
+callback-target and recursive-inference restrictions remain intact; this does not
+resolve arbitrary factories or add capture-context-dependent result inference.
+
+Four source/IR tests cover return order, explicit/implicit returns, repeated calls,
+cloning, reusable ownership, Copy captures, incompatible callback requirements and
+escaping mutable captures. Function-valued call assertions automatically rebuild
+return policies; changing a factory return cannot retain stale Copy/repeatability
+permissions in its caller. Atomic assertion replacement and exhaustive allocation
+failures cover both return forms. All 184 MoveCheck tests pass in Debug/ReleaseSafe,
+all 137 IR and 48 borrow tests pass in ReleaseSafe, and callback-inference (3),
+closure-flow (1), build, formatting and diff checks pass. No source ownership
+activation or full frontend/backend/CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
