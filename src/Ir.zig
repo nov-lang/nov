@@ -748,6 +748,15 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
                 if (ownership.get(capture.ty).clone_callables) derived_policies = true;
             }
         }
+        const stored = switch (instruction.op) {
+            .local_store => |store| store.value,
+            .field_store => |store| store.value,
+            .borrow_store => |store| store.value,
+            else => null,
+        };
+        if (stored) |value| {
+            if (self.getType(body.instructions[@backingInt(value)].ty).? == .function) derived_policies = true;
+        }
     }
     if (assertions.callback_contracts or derived_policies) {
         var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {

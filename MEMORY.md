@@ -56,7 +56,9 @@ leaving implicit shared ownership active.
   as callable arrays. Any owning/one-shot alternative makes the result move-only/
   one-shot; cloning requires every alternative to permit it. Preserve borrow and
   exclusive-call requirements. Incompatible callback contracts and unresolved
-  factory results still reject; rebindings retain their existing stable policies.
+  factory results still reject. Callable replacements may fit a more conservative
+    established policy, but never upgrade that binding's capabilities or weaken its
+    promises. Incompatible callback targets and added borrow requirements reject.
   Revisit this inference with the trait/explicit-capture redesign.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
@@ -1338,6 +1340,24 @@ tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseS
 and callback-inference (3), closure-flow (1), build, formatting and diff checks pass.
 No runtime representation or source ownership activation changes are introduced;
 no full frontend/backend or CLI-suite pass is claimed.
+
+Callable replacements now accept more-capable values without changing the
+established destination policy. An owning one-shot binding may receive a Copy or
+reusable replacement, but remains move-only, one-shot and unclonable. The same
+bound check applies to known callable fields and recursive record writes whose
+whole-record transfer policy already agrees. It never learns a wider policy from
+the last lexical write, conditional replacement or a loop backedge. Reverse writes,
+new borrow/exclusive requirements and incompatible callback targets reject.
+
+Five source/IR tests cover consumed-owner restoration, Copy-source reuse, old
+owners, conditional/loop replacements, fields, exclusive environments, clone
+restrictions, incompatible writes and exhaustive allocation failures. Callable
+store assertions now automatically rebuild policies on publication/reverification;
+stale metadata cannot authorize an incompatible replacement. All 180 MoveCheck
+tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
+and callback-inference (3), closure-flow (1), build, formatting and diff checks pass.
+The focused replacement/OOM group is bounded and passes in Debug. Source semantics
+and runtime layout remain unchanged; no full frontend/backend/CLI pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

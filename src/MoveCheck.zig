@@ -384,17 +384,21 @@ pub const AccessProducer = struct {
 
     fn validateFacts(self: *const AccessProducer, ir: *const Ir, ownership: *const Ownership, source: usize, target: usize, depth: usize) ProducerError!void {
         if (depth > Ir.max_record_depth) return error.RecordNestingLimit;
-        if (try self.transferForPlace(ownership, source) != try self.transferForPlace(ownership, target)) return error.UnresolvedOwnership;
-        if (self.clone_policies.get(target) == .allowed and self.clonePolicyForPlace(ownership, source) != .allowed) return error.UnresolvedOwnership;
         const ty = ir.getType(self.places.items[target].ty).?;
-        if (functionElement(ir, self.places.items[target].ty) != null) {
-            try self.validateElements(target, self.element_callables.get(source) orelse .unknown);
-        }
         if (ty == .function) {
             const before = self.callables.get(target) orelse return error.UnresolvedOwnership;
             const after = self.callables.get(source) orelse return error.UnresolvedOwnership;
-            if (!self.sameCallablePolicy(before, after)) return error.UnresolvedOwnership;
-        } else if (ty == .record and !ty.record.tagged) {
+            const combined = self.commonCallablePolicy(before, after) orelse return error.UnresolvedOwnership;
+            // Retain the destination's bound across replacement and backedges.
+            if (!self.sameCallablePolicy(before, combined)) return error.UnresolvedOwnership;
+            return;
+        }
+        if (try self.transferForPlace(ownership, source) != try self.transferForPlace(ownership, target)) return error.UnresolvedOwnership;
+        if (self.clone_policies.get(target) == .allowed and self.clonePolicyForPlace(ownership, source) != .allowed) return error.UnresolvedOwnership;
+        if (functionElement(ir, self.places.items[target].ty) != null) {
+            try self.validateElements(target, self.element_callables.get(source) orelse .unknown);
+        }
+        if (ty == .record and !ty.record.tagged) {
             for (ty.record.fields, 0..) |field, i| {
                 if (!ownership.get(field.ty).clone_callables) continue;
                 const projected: Projection = .{ .parent = target, .field = @intCast(i) };
@@ -2127,8 +2131,105 @@ test "mixed callable result producer retains callback and stable storage restric
     const argument = helpers ++ "let main: (flag: bool) = {let data = [1]\nlet selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\n";
     try testOwnerBorrowSource(argument ++ "once(selected)}", null);
     try testProducerError(std.testing.allocator, argument ++ "twice(selected)}", error.IncompatibleCallback);
-    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let data = [1]\nlet mut selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\nselected = () -> []int {[3]}\n}", error.UnresolvedOwnership);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet mut selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\nselected = () -> []int {[3]}\n@println(selected())}", null);
     try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\nlet callbacks = [selected]\nloop callback in callbacks {@println(callback())}\n}", null);
+}
+
+test "narrow callable replacement producer retains destination move one shot and clone bounds" {
+    const prefix = "let main: () = {let data = [1]\nlet mut callback = () -> []int {data}\ncallback = () -> []int {[2]}\n";
+    try testOwnerBorrowSource(prefix ++ "@println(callback())}", null);
+    try testOwnerBorrowSource(prefix ++ "@println(callback(), callback())}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "let moved = callback\n@println(callback())}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(callback)\n}", error.UnclonableClosure);
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet mut callback = () -> []int {data}\n@println(callback())\nlet replacement = () -> []int {[2]}\ncallback = replacement\n@println(callback(), replacement())}", null);
+    const make = "let make: (items: []int) -> () -> []int = () -> []int {@clone(items)}\n";
+    try testOwnerBorrowSource(make ++ "let main: () = {let data = [1]\nlet mut callback = () -> []int {data}\ncallback = make([2])\n@println(callback(), callback())}", .use_after_move);
+}
+
+test "narrow callable replacement producer preserves bounds across conditional and loop writes" {
+    const prefix = "let main: (again: bool) = {let data = [1]\nlet mut callback = () -> []int {data}\n";
+    try testOwnerBorrowSource(prefix ++ "if again {callback = () -> []int {[2]}}\n@println(callback())}", null);
+    try testOwnerBorrowSource(prefix ++ "loop again {callback = () -> []int {[2]}\n@println(callback())}\n}", null);
+    try testOwnerBorrowSource(prefix ++ "loop again {if again {callback = () -> []int {[2]}}\n@println(callback())}\n}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "let old = callback\ncallback = () -> []int {[2]}\n@println(old(), callback())}", null);
+}
+
+test "narrow callable replacement producer retains field and exclusive permissions" {
+    const prefix = "let R = struct {callback: () -> []int, other: []int,}\nlet main: () = {let data = [1]\nlet mut record = R.[callback = () -> []int {data}, other = [2]]\nrecord.callback = () -> []int {[3]}\n";
+    try testOwnerBorrowSource(prefix ++ "@println(record.callback(), record.other)}", null);
+    try testOwnerBorrowSource(prefix ++ "@println(record.callback(), record.callback())}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(record.callback)\n}", error.UnclonableClosure);
+    const exclusive = "let main: () = {let mut n = 0\nlet mut callback = () -> int {n += 1\nn}\ncallback = () -> int {2}\n";
+    try testOwnerBorrowSource(exclusive ++ "@println(callback(), callback())}", null);
+    try testProducerError(std.testing.allocator, exclusive ++ "let copy = @clone(callback)\n}", error.UnclonableClosure);
+}
+
+test "narrow callable replacement producer rejects weaker and incompatible capabilities" {
+    try testProducerError(std.testing.allocator, "let main: () = {let data = [1]\nlet mut callback = () -> []int {[2]}\ncallback = () -> []int {data}\n}", error.UnresolvedOwnership);
+    const make = "let make: (items: []int) -> () -> []int = () -> []int {@clone(items)}\n";
+    try testProducerError(std.testing.allocator, make ++ "let main: () = {let data = [1]\nlet mut callback = make([2])\ncallback = () -> []int {data}\n}", error.UnresolvedOwnership);
+    try testProducerError(std.testing.allocator, "let main: () = {let data = [1]\nlet mut callback = () -> uint {0}\ncallback = () -> uint {@len(data)}\n}", error.UnresolvedOwnership);
+    const helpers = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\n";
+    try testProducerError(std.testing.allocator, helpers ++ "let main: () = {let mut callback = once\ncallback = twice\n}", error.UnresolvedOwnership);
+}
+
+fn testNarrowCallableReplacementAllocation(allocator: std.mem.Allocator, owning: bool) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const plain = try t.ir.addFunction("plain", t.callback, span);
+    try t.ir.publishFunctionBody(plain, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const borrowed = try t.ir.addFunction("borrowed", t.callback, span);
+    t.ir.functions.items[@backingInt(borrowed)].is_closure = true;
+    t.ir.functions.items[@backingInt(borrowed)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(borrowed, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(0)}, .newline = true } } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+    }, @fromBackingInt(2));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = if (owning) .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(0)} } } else .{ .function_ref = plain } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = .{ .function_ref = plain } },
+        .{ .ty = t.unit, .span = span, .op = .{ .local_store = .{ .slot = @fromBackingInt(2), .value = @fromBackingInt(4) } } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(6), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(7)}, .newline = true } } },
+    }, @fromBackingInt(8));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const facts = produced.callables.get(produced.values[2].?).?;
+    try std.testing.expectEqual(if (owning) Ownership.Transfer.move else .copy, facts.transfer);
+    try std.testing.expectEqual(owning, facts.one_shot);
+    try std.testing.expectEqual(!owning, facts.cloneable);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(t.ir.getFunction(function).?.body.?.instructions)[4];
+    const saved = instruction.op;
+    instruction.op = .{ .closure_init = .{ .function = borrowed, .captures = &.{@fromBackingInt(3)} } };
+    defer instruction.op = saved;
+    try expectOwnerAssertionError(error.UnresolvedOwnership, t.ir.verify());
+    try expectOwnerAssertionError(error.UnresolvedOwnership, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "narrow callable replacement producer publication reverification and OOM" {
+    for ([_]bool{ false, true }) |owning| {
+        try testNarrowCallableReplacementAllocation(std.testing.allocator, owning);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testNarrowCallableReplacementAllocation, .{owning});
+    }
 }
 
 fn testMixedCallableResultAllocation(allocator: std.mem.Allocator, looping: bool) !void {
@@ -3702,10 +3803,10 @@ test "callable field ownership producer moves one shot fields and restores compa
 test "callable field ownership producer rejects owning clones unknown fields and changing policies" {
     try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int,}\nlet main: () = {let a = [1]\nlet holder = Holder.[callback = () -> []int {a}]\nlet copy = @clone(holder)\n}", error.UnclonableClosure);
     try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int,}\nlet main: () = {let a = [1]\nlet holder = Holder.[callback = () -> []int {a}]\nlet copy = @clone(holder.callback)\n}", error.UnclonableClosure);
-    try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int,}\nlet main: () = {let a = [1]\nlet mut holder = Holder.[callback = () -> []int {a}]\nholder.callback = () -> []int {[2]}}", error.UnresolvedOwnership);
+    try testOwnerBorrowSource("let Holder = struct {callback: () -> []int,}\nlet main: () = {let a = [1]\nlet mut holder = Holder.[callback = () -> []int {a}]\nholder.callback = () -> []int {[2]}\n@println(holder.callback())}", null);
     try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int,}\nlet main: () = {let a = [1]\nlet mut holder = Holder.[callback = () -> []int {[2]}]\nholder = Holder.[callback = () -> []int {a}]}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> int, values: []int,}\nlet main: (holder: Holder) = {@println(holder.callback())}", error.UnresolvedOwnership);
-    try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int, values: []int,}\nlet main: () = {let a = [1]\nlet mut holder = Holder.[callback = () -> []int {a}, values = [2]]\nholder = Holder.[callback = () -> []int {[3]}, values = [4]]}", error.UnresolvedOwnership);
+    try testOwnerBorrowSource("let Holder = struct {callback: () -> []int, values: []int,}\nlet main: () = {let a = [1]\nlet mut holder = Holder.[callback = () -> []int {a}, values = [2]]\nholder = Holder.[callback = () -> []int {[3]}, values = [4]]\n@println(holder.callback(), holder.values)}", null);
     try testProducerError(std.testing.allocator, "let Holder = struct {callback: () -> []int, callbacks: []() -> []int,}\nlet main: () = {let a = [1]\nlet b = [2]\nlet mut holder = Holder.[callback = () -> []int {a}, callbacks = [() -> []int {[3]}]]\nholder.callbacks = [() -> []int {b}]}", error.UnresolvedOwnership);
 }
 
