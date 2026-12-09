@@ -65,6 +65,11 @@ leaving implicit shared ownership active.
   makes the containing struct move-only. Callable and callable-array fields keep
   their conservative common bounds. Borrowed callable result fields remain
   unsupported, and incompatible direct callback contracts still reject.
+  This fieldwise inference and the current shared function/closure type model are
+  provisional. Rework them with the trait/capture redesign, likely distinguishing
+  function/closure categories similarly to Rust's `Fn`/`FnMut`/`FnOnce`. Exact types,
+  constraints, conversions and capture syntax remain undecided; do not treat the
+  current inferred capabilities as permanent callable-type contracts.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1404,6 +1409,30 @@ closure-flow (1), build, formatting and diff checks pass. The combined validatio
 command timed out during ReleaseSafe compilation after the Debug pass; a separate
 ReleaseSafe rerun passed. Independent review found no concrete issues. No source
 ownership activation or full frontend/backend/CLI-suite pass is claimed.
+
+Known factory calls now preserve callable-bearing inline struct result policies.
+Bounded interprocedural inference joins explicit/implicit returns field by field,
+then copies the inferred place facts into independent caller metadata before the
+factory analysis is destroyed. Nested fields, callable-array elements, cloning
+bounds and Copy siblings survive forwarding through known helper functions.
+Ordinary owning arguments still transfer, reusable owning closures stay repeatable
+but unclonable, and one-shot fields remain single-use. This extends the same
+provisional trait-revisitable inference, not the public callable type system.
+
+Factory guards now include every callable-bearing result layout, including structs
+with callable-array fields. Distinct targets cannot select an arbitrary factory
+summary merely because their function signatures agree. Opaque callable-bearing
+parameters, recursive factories, borrowed result environments and capture-context-
+dependent inference remain conservative. Tagged payload/result support is not added.
+
+Five source/IR tests cover conditional/loop/early returns, nested Copy and owning
+fields, repeated calls, argument/field moves, cloning, callable-array results,
+independent result instances and known forwarding. Automatic assertion rebuilding
+catches late changes to factory field policies; atomic replacement and exhaustive
+allocation-failure sweeps cover explicit and implicit returns. All 195 MoveCheck
+tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
+and callback-inference (3), closure-flow (1), build, formatting and diff checks pass.
+No source ownership activation or full frontend/backend/CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
