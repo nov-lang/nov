@@ -52,6 +52,12 @@ leaving implicit shared ownership active.
   and non-copyable if any element requires a move. Borrowed callable storage remains
   unsupported. Revisit this inference with the trait/explicit-capture redesign;
   it does not introduce explicit callable modifiers or a permanent trait contract.
+- Ordinary closure-valued `if`/`loop` results infer the same common capabilities
+  as callable arrays. Any owning/one-shot alternative makes the result move-only/
+  one-shot; cloning requires every alternative to permit it. Preserve borrow and
+  exclusive-call requirements. Incompatible callback contracts and unresolved
+  factory results still reject; rebindings retain their existing stable policies.
+  Revisit this inference with the trait/explicit-capture redesign.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1312,6 +1318,26 @@ allocation failures. All 170 MoveCheck tests pass in Debug/ReleaseSafe, all 137 
 and 48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow
 (1), build, formatting and diff checks pass. No source ownership activation or
 full frontend/backend/CLI-suite validation is claimed.
+
+Approved common-capability inference now covers ordinary closure-valued `if` and
+`loop` results, not only callable arrays. Continuing yields join move/one-shot,
+cloning, borrowed and exclusive-call permissions conservatively; terminal arms
+and nested-loop breaks do not contaminate the result. Edge-specific transfers
+still move only the selected owning source and leave Copy alternatives reusable.
+Reusable owning alternatives remain repeatable but unclonable. Callback target
+requirements must remain compatible, distinct unresolved factories still reject,
+and existing binding/field reassignments do not acquire wider policies.
+
+Five source/IR tests cover both yield orders, repeated calls and moves, clone
+rejection, loop exhaustion/nested breaks, terminal arms, shared/exclusive loans,
+callback arguments, stable writes and callable-array insertion. Published IR
+assertions automatically rebuild function-valued branch/loop policies; mutation
+cannot preserve stale Copy/repeatability permissions. Atomic assertion replacement
+and exhaustive allocation failures cover both control-flow forms. All 175 MoveCheck
+tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseSafe,
+and callback-inference (3), closure-flow (1), build, formatting and diff checks pass.
+No runtime representation or source ownership activation changes are introduced;
+no full frontend/backend or CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

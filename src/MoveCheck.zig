@@ -213,10 +213,10 @@ pub const AccessProducer = struct {
         if (a == .unknown or b == .unknown) return .unknown;
         if (a == .empty) return b;
         if (b == .empty) return a;
-        return .{ .known = self.commonElementPolicy(a.known, b.known) orelse return .unknown };
+        return .{ .known = self.commonCallablePolicy(a.known, b.known) orelse return .unknown };
     }
 
-    fn commonElementPolicy(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) ?KnownCallable {
+    fn commonCallablePolicy(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) ?KnownCallable {
         if (!self.compatibleCallableTargets(a, b)) return null;
         if ((a.transfer != .copy and a.transfer != .move) or (b.transfer != .copy and b.transfer != .move)) return null;
         return .{
@@ -234,7 +234,7 @@ pub const AccessProducer = struct {
         const before = self.element_callables.get(target) orelse return;
         if (before == .known and incoming != .empty) {
             if (incoming != .known) return error.UnresolvedOwnership;
-            const combined = self.commonElementPolicy(before.known, incoming.known) orelse return error.UnresolvedOwnership;
+            const combined = self.commonCallablePolicy(before.known, incoming.known) orelse return error.UnresolvedOwnership;
             // Writes may fit the established bound, never weaken an earlier
             // invocation/copy/clone promise through a branch or loop backedge.
             if (!self.sameCallablePolicy(before.known, combined)) return error.UnresolvedOwnership;
@@ -407,12 +407,7 @@ pub const AccessProducer = struct {
 
     fn mergeCallable(self: *const AccessProducer, current: ?KnownCallable, value: Ir.ValueId) !KnownCallable {
         const incoming = try self.callable(value);
-        if (current) |previous| {
-            // A place has one availability policy. Mixing copyable and owning
-            // environments needs per-edge value-dependent ownership, not a
-            // blanket copy permission or an accidental lexical last-writer win.
-            if (!self.sameCallablePolicy(previous, incoming)) return error.UnresolvedOwnership;
-        }
+        if (current) |previous| return self.commonCallablePolicy(previous, incoming) orelse error.UnresolvedOwnership;
         return incoming;
     }
 
@@ -2079,9 +2074,126 @@ test "callable ownership producer compatible branch and loop results transfer se
         try testSource(std.testing.allocator, source, case.conflict);
     }
     try testSource(std.testing.allocator, "let main: (flag: bool) = {let n = 1\nlet f = if flag {() -> int {n}} else {() -> int {2}}\nlet g = @clone(f)\n@println(f(), f(), g())}", false);
-    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let items = [1]\nlet f = if flag {() -> []int {items}} else {() -> []int {[2]}}\n}", error.UnresolvedOwnership);
-    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let items = [1]\nlet f = loop flag {break () -> []int {items}} else {() -> []int {[2]}}\n}", error.UnresolvedOwnership);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let items = [1]\nlet f = if flag {() -> []int {items}} else {() -> []int {[2]}}\n@println(f())}", null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let items = [1]\nlet f = loop flag {break () -> []int {items}} else {() -> []int {[2]}}\n@println(f())}", null);
     try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let a = [1]\nlet b = [2]\nlet f = if flag {() -> []int {a}} else {() -> []int {b}}\nlet g = @clone(f)\n}", error.UnclonableClosure);
+}
+
+test "mixed callable result producer joins ownership and one shot bounds in either order" {
+    const prefix = "let main: (flag: bool) = {let data = [1]\nlet owned = () -> []int {data}\nlet copied = () -> []int {[2]}\n";
+    for ([_][]const u8{ "if flag {owned} else {copied}", "if flag {copied} else {owned}", "loop flag {break owned} else {copied}", "loop flag {break copied} else {owned}" }) |expression| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "let selected = ", expression, "\n" });
+        defer std.testing.allocator.free(source);
+        const ok = try std.mem.concat(std.testing.allocator, u8, &.{ source, "@println(selected(), copied())}" });
+        defer std.testing.allocator.free(ok);
+        try testOwnerBorrowSource(ok, null);
+        const repeated = try std.mem.concat(std.testing.allocator, u8, &.{ source, "@println(selected(), selected())}" });
+        defer std.testing.allocator.free(repeated);
+        try testOwnerBorrowSource(repeated, .use_after_move);
+        const cloned = try std.mem.concat(std.testing.allocator, u8, &.{ source, "let copy = @clone(selected)\n}" });
+        defer std.testing.allocator.free(cloned);
+        try testProducerError(std.testing.allocator, cloned, error.UnclonableClosure);
+    }
+    try testOwnerBorrowSource(prefix ++ "let selected = if flag {owned} else {copied}\nlet moved = selected\n@println(selected())}", .use_after_move);
+    try testOwnerBorrowSource(prefix ++ "let selected = if flag {owned} else {copied}\n@println(owned())}", .use_after_move);
+}
+
+test "mixed callable result producer preserves reusable owning and terminal result policies" {
+    const make = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\n";
+    const prefix = make ++ "let main: (flag: bool) = {let selected = if flag {make([1])} else {() -> uint {0}}\n";
+    try testOwnerBorrowSource(prefix ++ "@println(selected(), selected())}", null);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(selected)\n}", error.UnclonableClosure);
+    try testOwnerBorrowSource(prefix ++ "let moved = selected\n@println(selected())}", .use_after_move);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let selected = if flag {@panic(\"stop\")} else {() -> int {1}}\nlet copy = @clone(selected)\n@println(selected(), copy())}", null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet selected = loop {let inner = loop {break () -> []int {data}}\nif flag {break () -> []int {[2]}}\nbreak () -> []int {[3]}}\nlet copy = @clone(selected)\n@println(selected(), copy())}", null);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet selected = loop {if flag {break () -> []int {data}}\nbreak () -> []int {[2]}}\n@println(selected(), selected())}", .use_after_move);
+}
+
+test "mixed callable result producer retains borrowed and exclusive provenance" {
+    const prefix = "let main: (flag: bool) = {let data = [1]\nlet selected = if flag {() -> uint {@len(data)}} else {() -> uint {0}}\n";
+    try testOwnerBorrowSource(prefix ++ "let copy = @clone(selected)\nlet moved = data\n@println(copy())}", .borrowed);
+    try testOwnerBorrowSource(prefix ++ "@println(selected())\nlet moved = data\n@println(moved)}", null);
+    const make = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\n";
+    try testOwnerBorrowSource(make ++ "let main: (flag: bool) = {let data = [1]\nlet selected = if flag {make([2])} else {() -> uint {@len(data)}}\n@println(selected(), selected())\nlet moved = data\n@println(moved)}", null);
+    const exclusive = "let main: (flag: bool) = {let mut n = 0\nlet selected = if flag {() -> int {n += 1\nn}} else {() -> int {0}}\n";
+    try testOwnerBorrowSource(exclusive ++ "@println(selected(), selected())}", null);
+    try testOwnerBorrowSource(exclusive ++ "n = 2\n@println(selected())}", .borrowed);
+    try testProducerError(std.testing.allocator, exclusive ++ "let copy = @clone(selected)\n}", error.UnclonableClosure);
+}
+
+test "mixed callable result producer retains callback and stable storage restrictions" {
+    const helpers = "let once: (f: () -> []int) = {@println(f())}\nlet twice: (f: () -> []int) = {@println(f(), f())}\n";
+    try testProducerError(std.testing.allocator, helpers ++ "let main: (flag: bool) = {let selected = if flag {once} else {twice}\n}", error.UnresolvedOwnership);
+    const argument = helpers ++ "let main: (flag: bool) = {let data = [1]\nlet selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\n";
+    try testOwnerBorrowSource(argument ++ "once(selected)}", null);
+    try testProducerError(std.testing.allocator, argument ++ "twice(selected)}", error.IncompatibleCallback);
+    try testProducerError(std.testing.allocator, "let main: (flag: bool) = {let data = [1]\nlet mut selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\nselected = () -> []int {[3]}\n}", error.UnresolvedOwnership);
+    try testOwnerBorrowSource("let main: (flag: bool) = {let data = [1]\nlet selected = if flag {() -> []int {data}} else {() -> []int {[2]}}\nlet callbacks = [selected]\nloop callback in callbacks {@println(callback())}\n}", null);
+}
+
+fn testMixedCallableResultAllocation(allocator: std.mem.Allocator, looping: bool) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const copied = try t.ir.addFunction("copied", t.callback, span);
+    try t.ir.publishFunctionBody(copied, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    var code: [18]Ir.Instruction = undefined;
+    code[0] = .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } };
+    code[1] = .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } };
+    code[2] = .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } };
+    code[3] = .{ .ty = t.callback, .span = span, .op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(1)} } } };
+    code[4] = .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } };
+    code[5] = .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(3) } };
+    const merge: usize = if (looping) 10 else 8;
+    const right: usize = if (looping) 9 else 7;
+    if (looping) {
+        code[6] = .{ .ty = t.boolean, .span = span, .op = .{ .unary = .{ .op = .bool_not, .operand = @fromBackingInt(0) } } };
+        code[7] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } };
+        code[8] = .{ .ty = t.unit, .span = span, .op = .{ .loop_break = @fromBackingInt(7) } };
+        code[9] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } };
+        code[10] = .{ .ty = t.callback, .span = span, .op = .{ .loop = .{ .condition_start = 6, .body_start = 7, .condition = @fromBackingInt(6), .body = @fromBackingInt(8), .else_start = 9, .else_value = @fromBackingInt(9) } } };
+    } else {
+        code[6] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } };
+        code[7] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(4) } };
+        code[8] = .{ .ty = t.callback, .span = span, .op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 6, .else_start = 7, .then_value = @fromBackingInt(6), .else_value = @fromBackingInt(7) } } };
+    }
+    code[merge + 1] = .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(@intCast(merge)) } };
+    code[merge + 2] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 1)) } };
+    code[merge + 3] = .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(@intCast(merge + 2)), .args = &.{} } } };
+    const first = [_]Ir.ValueId{@fromBackingInt(@intCast(merge + 3))};
+    code[merge + 4] = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &first, .newline = true } } };
+    code[merge + 5] = .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(@intCast(merge + 1)) } };
+    code[merge + 6] = .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(@intCast(merge + 5)), .args = &.{} } } };
+    const second = [_]Ir.ValueId{@fromBackingInt(@intCast(merge + 6))};
+    code[merge + 7] = .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &second, .newline = true } } };
+    try t.ir.publishFunctionBody(function, code[0 .. merge + 8], @fromBackingInt(@intCast(merge + 7)));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(t.ir.getFunction(function).?.body.?.instructions)[right];
+    instruction.op.local_load = @fromBackingInt(5);
+    defer instruction.op.local_load = @fromBackingInt(4);
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+    try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "mixed callable result producer publication reverification and OOM" {
+    for ([_]bool{ false, true }) |looping| {
+        try testMixedCallableResultAllocation(std.testing.allocator, looping);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testMixedCallableResultAllocation, .{looping});
+    }
 }
 
 fn testProducerError(allocator: std.mem.Allocator, source: []const u8, expected: anyerror) !void {
@@ -5969,14 +6081,14 @@ test "mixed callable element producer joins capabilities conservatively and asso
         .{ .transfer = .move, .cloneable = true, .target = @fromBackingInt(3) },
     };
     for (policies) |a| for (policies) |b| {
-        const joined = producer.commonElementPolicy(a, b).?;
+        const joined = producer.commonCallablePolicy(a, b).?;
         try std.testing.expectEqual(if (a.transfer == .move or b.transfer == .move) Ownership.Transfer.move else .copy, joined.transfer);
         try std.testing.expectEqual(a.one_shot or b.one_shot, joined.one_shot);
         try std.testing.expectEqual(a.cloneable and b.cloneable, joined.cloneable);
-        try std.testing.expect(producer.sameCallablePolicy(joined, producer.commonElementPolicy(b, a).?));
+        try std.testing.expect(producer.sameCallablePolicy(joined, producer.commonCallablePolicy(b, a).?));
         for (policies) |c| {
-            const left = producer.commonElementPolicy(joined, c).?;
-            const right = producer.commonElementPolicy(a, producer.commonElementPolicy(b, c).?).?;
+            const left = producer.commonCallablePolicy(joined, c).?;
+            const right = producer.commonCallablePolicy(a, producer.commonCallablePolicy(b, c).?).?;
             try std.testing.expect(producer.sameCallablePolicy(left, right));
         }
     };
