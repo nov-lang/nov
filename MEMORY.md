@@ -1255,6 +1255,27 @@ closure-flow test, executable build, formatting and diff checks pass. The focuse
 source/IR/OOM group finishes in about one second in Debug; no full frontend/backend
 or CLI-suite pass is claimed.
 
+Immutable direct callable-array captures now carry concrete element policies into
+capture analysis. Readonly iteration/views and reusable indexed calls borrow their
+source array; closure copies/clones retain that loan until last use. Consuming
+iteration moves the entire captured array and makes the closure one-shot, even
+when all elements are Copy. Array ownership is independent of element transfer.
+Owning environments remain unclonable and one-shot elements cannot move through
+borrowed indexing. Mutable captured cells, aggregate/nested capture facts and
+opaque reference forwarding remain conservative. Returning callable factories
+that need array-capture context still require further integration.
+
+Five source/IR tests cover repeat calls, loan propagation/release, consuming captures,
+indexed owning environments, invalid inner repeated calls, unsupported boundaries,
+assertion publication/reverification and exhaustive allocation failures. Creator
+assertions automatically rebuild policies for direct callable-array captures,
+including owned captures without loans; late element changes cannot retain stale
+Copy permissions. All 162 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and
+48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow (1),
+build, formatting and diff checks pass. The focused capture/OOM group takes about
+two seconds in Debug. Source semantics and runtime representation remain unchanged;
+no full frontend/backend or CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

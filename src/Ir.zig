@@ -743,6 +743,12 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     for (body.instructions) |instruction| {
         if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
+        if (instruction.op == .closure_init) {
+            for (self.getFunction(instruction.op.closure_init.function).?.captures) |capture| {
+                const ty = self.getType(capture.ty).?;
+                if (ty == .array and self.getType(ty.array.child).? == .function) derived_policies = true;
+            }
+        }
     }
     if (assertions.callback_contracts or derived_policies) {
         var produced = MoveCheck.AccessProducer.initFunction(self.allocator, self, ownership, id) catch |err| switch (err) {
