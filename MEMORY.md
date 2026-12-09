@@ -47,6 +47,11 @@ leaving implicit shared ownership active.
   borrowed view). Non-copyable elements cannot move out of a view. Use `loop &item
   in items` for borrowed access, `loop item in @clone(items)` to consume an
   independent copy, or explicitly clone individual referenced elements as needed.
+- Callable arrays with the same function signature infer safe common capabilities:
+  one-shot if any element is one-shot, clonable only if all elements are clonable,
+  and non-copyable if any element requires a move. Borrowed callable storage remains
+  unsupported. Revisit this inference with the trait/explicit-capture redesign;
+  it does not introduce explicit callable modifiers or a permanent trait contract.
 - Keep GC for reclamation and precise roots. Ownership determines permitted
   access, not manual allocation/free. Stack promotion and capacity reuse remain
   deferred optimizations; `@move` and COW are not introduced by this approval.
@@ -1193,14 +1198,44 @@ and verification even without the caller's optional callback-contract flag. Five
 source/IR tests cover copyable/reusable/one-shot elements, views/clones, ordinary
 indexing, record fields, constructors/writes/concatenation, callback contracts,
 reference/capture boundaries, stale empty-state loops, publication/reverification
-and exhaustive allocation failures. Mixed-capability arrays, opaque callable-array
-parameters/results, nested callable-element layouts and generalized capability joins
-remain unresolved rather than acquiring guessed permissions. No new callable syntax,
+and exhaustive allocation failures. At this checkpoint, mixed-capability arrays,
+opaque callable-array parameters/results, nested callable-element layouts and
+generalized capability joins remained unresolved; the common-capability step below
+extends the array case. No new callable syntax,
 trait contract, implicit clone, runtime layout or source ownership switch is added.
 All 147 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
 pass in ReleaseSafe, and the 3 callback-inference tests, closure-flow test, executable
 build, formatting and diff checks pass. The new focused source/IR/OOM group finishes
 in about one second in Debug; no full frontend/backend or CLI-suite pass is claimed.
+
+Approved mixed callable-array inference is now implemented in the staged producer.
+Element joins preserve the safe common environment capabilities: move/one-shot and
+exclusive permission requirements combine conservatively, while clone permission
+requires every element to permit it. The join is independent of literal/concatenation
+order for supported concrete targets. Thus arrays may combine ordinary copyable
+functions, reusable owning closures and one-shot closures without implicit copies
+or guessed cloning permission. Common bounds apply to every selected element, not
+an optimistic guess based on a constant index or one observed runtime element.
+
+Writes may install a narrower-capability element while retaining the previously
+established bound. They cannot retroactively make an earlier repeatable/copyable/
+clonable promise invalid, nor upgrade a one-shot bound after replacement. Callback
+parameter requirements must still be compatible, and distinct factories with
+callable-dependent results remain unresolved: choosing an arbitrary representative
+would not prove the returned environment's policy. General CFG/slot capability joins,
+opaque array carriers and nested callable layouts remain separate work. The previous
+reference/capture and empty-storage guards remain unchanged.
+
+Five source/algebra tests cover both literal orders, concatenation, consuming versus
+borrowed iteration, repeated calls, explicit clone rejection, indexing, reusable
+owning captures, safe writes, forbidden widening, callback arguments and factory
+restrictions. This inference is explicitly revisitable with the trait/capture
+redesign; no new syntax, implicit clone, runtime layout or source switch is introduced.
+All 152 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and the 3 callback-inference tests, closure-flow test, executable
+build, formatting and diff checks pass. Focused mixed-policy tests and the existing
+callable-element publication/OOM group pass in Debug; no full frontend/backend or
+CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and

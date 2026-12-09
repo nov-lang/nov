@@ -207,13 +207,32 @@ pub const AccessProducer = struct {
         if (a == .unknown or b == .unknown) return .unknown;
         if (a == .empty) return b;
         if (b == .empty) return a;
-        return if (self.sameCallablePolicy(a.known, b.known)) a else .unknown;
+        return .{ .known = self.commonElementPolicy(a.known, b.known) orelse return .unknown };
+    }
+
+    fn commonElementPolicy(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) ?KnownCallable {
+        if (!self.compatibleCallableTargets(a, b)) return null;
+        if ((a.transfer != .copy and a.transfer != .move) or (b.transfer != .copy and b.transfer != .move)) return null;
+        return .{
+            .transfer = if (a.transfer == .move or b.transfer == .move) .move else .copy,
+            .one_shot = a.one_shot or b.one_shot,
+            .cloneable = a.cloneable and b.cloneable,
+            .target = a.target,
+            .returns_callable = a.returns_callable,
+            .borrowed = a.borrowed or b.borrowed,
+            .exclusive = a.exclusive or b.exclusive,
+        };
     }
 
     fn validateElements(self: *const AccessProducer, target: usize, incoming: ElementCallable) !void {
         const before = self.element_callables.get(target) orelse return;
-        if (before == .known and incoming != .empty and
-            (incoming != .known or !self.sameCallablePolicy(before.known, incoming.known))) return error.UnresolvedOwnership;
+        if (before == .known and incoming != .empty) {
+            if (incoming != .known) return error.UnresolvedOwnership;
+            const combined = self.commonElementPolicy(before.known, incoming.known) orelse return error.UnresolvedOwnership;
+            // Writes may fit the established bound, never weaken an earlier
+            // invocation/copy/clone promise through a branch or loop backedge.
+            if (!self.sameCallablePolicy(before.known, combined)) return error.UnresolvedOwnership;
+        }
     }
 
     fn invalidateEmptyElements(self: *AccessProducer, target: usize, incoming: ElementCallable) !void {
@@ -236,6 +255,11 @@ pub const AccessProducer = struct {
 
     fn sameCallablePolicy(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) bool {
         if (a.transfer != b.transfer or a.one_shot != b.one_shot or a.cloneable != b.cloneable or a.returns_callable != b.returns_callable or a.borrowed != b.borrowed or a.exclusive != b.exclusive) return false;
+        return self.compatibleCallableTargets(a, b);
+    }
+
+    fn compatibleCallableTargets(self: *const AccessProducer, a: KnownCallable, b: KnownCallable) bool {
+        if (a.returns_callable != b.returns_callable) return false;
         if (a.target == b.target) return true;
         // A representative target cannot stand in for factories whose returned
         // environments may have different ownership or callability policies.
@@ -5839,6 +5863,66 @@ test "callable element producer preserves compatible policies across writes and 
     try testProducerError(std.testing.allocator, functions ++ "let R = struct {callbacks: []mut (f: () -> []int),}\nlet main: () = {let mut r = R.[callbacks = []]\nr = R.[callbacks = [twice]]\nlet callbacks = r.callbacks + [once]\nloop callback in callbacks {}\n}", error.UnresolvedOwnership);
     try testProducerError(std.testing.allocator, "let replace: (items: &mut []mut () -> []int, callback: () -> []int) = {items.*[0] = callback}\nlet main: () = {let mut callbacks = [() -> []int {[1]}]\nlet items = [2]\nreplace(&callbacks, () -> []int {items})\nlet selected = callbacks[0]\n@println(selected(), selected())}", error.UnsupportedOwnershipOperation);
     try testProducerError(std.testing.allocator, "let main: () = {let mut callbacks = [() -> []int {[1]}]\nlet write = () {let items = [2]\ncallbacks[0] = () -> []int {items}}\nwrite()\nlet selected = callbacks[0]\n@println(selected(), selected())}", error.UnsupportedOwnershipOperation);
+}
+
+test "mixed callable element producer infers move one shot and clone bounds independent of order" {
+    const prefix = "let main: () = {let data = [1]\nlet callbacks = [() -> []int {[0]}, () -> []int {data}]\n";
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource(prefix ++ "loop callback in callbacks {@println(callback(), callback())}\n}", .use_after_move);
+    try testProducerError(std.testing.allocator, prefix ++ "loop callback in callbacks {let copy = @clone(callback)\n}\n}", error.UnclonableClosure);
+    try testProducerError(std.testing.allocator, prefix ++ "let copy = @clone(callbacks)\n}", error.UnclonableClosure);
+    try testProducerError(std.testing.allocator, prefix ++ "let selected = callbacks[0]\n}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, prefix ++ "@println(callbacks[0]())\n}", error.MoveFromIndex);
+    try testProducerError(std.testing.allocator, prefix ++ "loop callback in callbacks[..] {@println(callback())}\n}", error.MoveFromIndex);
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet callbacks = [() -> []int {data}, () -> []int {[0]}]\nloop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet a = [() -> []int {[0]}]\nlet b = [() -> []int {data}]\nlet callbacks = a + b\nloop callback in callbacks {@println(callback())}\n}", null);
+}
+
+test "mixed callable element producer keeps reusable owning environments repeatable but not copyable" {
+    const make = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\n";
+    try testOwnerBorrowSource(make ++ "let main: () = {let callbacks = [() -> uint {0}, make([1])]\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+    try testOwnerBorrowSource(make ++ "let main: () = {let callbacks = [make([1]), () -> uint {0}]\n@println(callbacks[0](), callbacks[0]())}", null);
+    try testOwnerBorrowSource(make ++ "let main: () = {let callbacks = [() -> uint {0}, make([1])]\nloop callback in callbacks {let moved = callback\n@println(callback())}\n}", .use_after_move);
+    try testProducerError(std.testing.allocator, make ++ "let main: () = {let callbacks = [() -> uint {0}, make([1])]\nloop callback in callbacks {let copy = @clone(callback)\n}\n}", error.UnclonableClosure);
+}
+
+test "mixed callable element producer permits narrower writes without upgrading earlier bounds" {
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet mut callbacks = [() -> []int {[0]}, () -> []int {data}]\ncallbacks[1] = () -> []int {[2]}\ncallbacks += [() -> []int {[3]}]\nloop callback in callbacks {@println(callback())}\n}", null);
+    try testOwnerBorrowSource("let main: () = {let data = [1]\nlet mut callbacks = [() -> []int {[0]}, () -> []int {data}]\ncallbacks = [() -> []int {[2]}]\nloop callback in callbacks {@println(callback(), callback())}\n}", .use_after_move);
+    try testProducerError(std.testing.allocator, "let main: () = {let data = [1]\nlet mut callbacks = [() -> []int {[0]}]\ncallbacks[0] = () -> []int {data}\n}", error.UnresolvedOwnership);
+    const make = "let make: (items: []int) -> () -> uint = () -> uint {@len(items)}\n";
+    try testOwnerBorrowSource(make ++ "let main: () = {let mut callbacks = [() -> uint {0}, make([1])]\ncallbacks[0] = () -> uint {2}\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+    try testProducerError(std.testing.allocator, make ++ "let consume: (items: []int) -> uint = @len(items)\nlet main: () = {let data = [2]\nlet mut callbacks = [() -> uint {0}, make([1])]\ncallbacks[0] = () -> uint {consume(data)}\n}", error.UnresolvedOwnership);
+}
+
+test "mixed callable element producer preserves concrete callback and factory requirements" {
+    const helpers = "let take: (items: []int) = {@println(items)}\nlet once: (f: () -> []int) = {@println(f())}\n";
+    try testOwnerBorrowSource(helpers ++ "let main: () = {let data = [1]\nlet callbacks = [once, (f: () -> []int) {@println(f())\ntake(data)}]\nloop callback in callbacks {let items = [2]\ncallback(() -> []int {items})}\n}", null);
+    const factories = "let first: () -> () -> []int = {let data = [1]\n() -> []int {data}}\nlet second: () -> () -> []int = () -> []int {[2]}\n";
+    try testProducerError(std.testing.allocator, factories ++ "let main: () = {let callbacks = [first, second]\nloop callback in callbacks {let inner = callback()\n@println(inner())}\n}", error.UnresolvedOwnership);
+}
+
+test "mixed callable element producer joins capabilities conservatively and associatively" {
+    var producer: AccessProducer = .{ .allocator = std.testing.allocator, .values = try std.testing.allocator.alloc(?usize, 0) };
+    defer producer.deinit();
+    const policies = [_]AccessProducer.KnownCallable{
+        .{ .transfer = .copy, .target = @fromBackingInt(0) },
+        .{ .transfer = .move, .cloneable = false, .target = @fromBackingInt(1) },
+        .{ .transfer = .move, .one_shot = true, .cloneable = false, .target = @fromBackingInt(2) },
+        .{ .transfer = .move, .cloneable = true, .target = @fromBackingInt(3) },
+    };
+    for (policies) |a| for (policies) |b| {
+        const joined = producer.commonElementPolicy(a, b).?;
+        try std.testing.expectEqual(if (a.transfer == .move or b.transfer == .move) Ownership.Transfer.move else .copy, joined.transfer);
+        try std.testing.expectEqual(a.one_shot or b.one_shot, joined.one_shot);
+        try std.testing.expectEqual(a.cloneable and b.cloneable, joined.cloneable);
+        try std.testing.expect(producer.sameCallablePolicy(joined, producer.commonElementPolicy(b, a).?));
+        for (policies) |c| {
+            const left = producer.commonElementPolicy(joined, c).?;
+            const right = producer.commonElementPolicy(a, producer.commonElementPolicy(b, c).?).?;
+            try std.testing.expect(producer.sameCallablePolicy(left, right));
+        }
+    };
 }
 
 fn testCallableElementAllocation(allocator: std.mem.Allocator, iterating: bool) !void {
