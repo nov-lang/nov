@@ -188,6 +188,7 @@ pub const AccessProducer = struct {
     };
 
     const ElementCallable = union(enum) { empty, known: KnownCallable, unknown };
+    const ElementResult = struct { elements: ElementCallable, clone: ClonePolicy };
     const CaptureFact = union(enum) {
         callable: KnownCallable,
         elements: KnownCallable,
@@ -920,6 +921,25 @@ pub const AccessProducer = struct {
         return result orelse error.UnresolvedOwnership;
     }
 
+    fn returnedElements(allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, target: Ir.FunctionId, path: []const Ir.FunctionId) ProducerError!ElementResult {
+        var producer = try returnedProducer(allocator, ir, ownership, target, path);
+        defer producer.deinit();
+        const body = ir.getFunction(target).?.body.?;
+        var result: ?ElementResult = null;
+        if (!Ir.terminates(body, body.result))
+            result = .{ .elements = producer.elementCallable(ir, body.result), .clone = producer.clonePolicy(ownership, body.result) };
+        for (body.instructions) |instruction| {
+            if (instruction.op != .return_value) continue;
+            const value = instruction.op.return_value orelse continue;
+            const elements = producer.elementCallable(ir, value);
+            const clone = producer.clonePolicy(ownership, value);
+            result = if (result) |previous| .{ .elements = producer.mergeElements(previous.elements, elements), .clone = ClonePolicy.merge(previous.clone, clone) } else .{ .elements = elements, .clone = clone };
+        }
+        const summary = result orelse return error.UnresolvedOwnership;
+        if (summary.elements == .known and summary.elements.known.borrowed) return error.UnsupportedOwnershipOperation;
+        return summary;
+    }
+
     fn returnedRecord(self: *AccessProducer, allocator: std.mem.Allocator, ir: *const Ir, ownership: *const Ownership, target: Ir.FunctionId, path: []const Ir.FunctionId, span: Ir.Span) ProducerError!usize {
         var producer = try returnedProducer(allocator, ir, ownership, target, path);
         defer producer.deinit();
@@ -1512,6 +1532,12 @@ pub const AccessProducer = struct {
                         known_record = try self.returnedRecord(allocator, ir, ownership, callee.target orelse return error.UnresolvedOwnership, return_path, instruction.span);
                         known_transfer = try self.transferForPlace(ownership, known_record.?);
                         known_clone = self.clonePolicyForPlace(ownership, known_record.?);
+                    } else if (result_type == .array and functionElement(ir, instruction.ty) != null) {
+                        self.returned_callables = true;
+                        if (summarizing) return error.UnsupportedOwnershipOperation;
+                        const summary = try returnedElements(allocator, ir, ownership, callee.target orelse return error.UnresolvedOwnership, return_path);
+                        known_elements = summary.elements;
+                        known_clone = summary.clone;
                     }
                 },
                 .function_ref => |function| {
@@ -3537,6 +3563,136 @@ test "returned callable ownership producer preserves owning reusable and one sho
     try testOwnerBorrowSource(factories ++ "let main: () = {let consume = take([1])\n@println(consume(), consume())}", .use_after_move);
     try testOwnerBorrowSource(factories ++ "let main: () = {let items = [1]\nlet get = make(items)\n@println(items, get())}", .use_after_move);
     try testProducerError(std.testing.allocator, factories ++ "let main: () = {let get = make([1])\nlet copy = @clone(get)\n}", error.UnclonableClosure);
+}
+
+test "returned callable array producer preserves Copy elements through indexing cloning and views" {
+    const factory = "let make: () -> []() -> int = [() -> int {1}, () -> int {2}]\n";
+    try testOwnerBorrowSource(factory ++ "let main: () = {let callbacks = make()\nlet selected = callbacks[0]\nlet copy = @clone(callbacks)\nloop callback in copy {@println(callback(), callback())}\nloop callback in callbacks[..] {@println(callback())}\nlet moved = callbacks\n@println(selected(), @len(moved))}", null);
+    try testOwnerBorrowSource(factory ++ "let main: () = {let callbacks = make()\nloop callback in callbacks {@println(callback())}\n@println(@len(callbacks))}", .use_after_move);
+    try testOwnerBorrowSource(factory ++ "let main: () = {let callbacks = make()\nlet view = callbacks[..]\nlet moved = callbacks\n@println(@len(view))}", .borrowed);
+}
+
+test "returned callable array producer joins one shot elements across return paths" {
+    const factories = [_][]const u8{
+        "let make: (data: []int, flag: bool) -> []() -> []int = if flag {[() -> []int {data}]} else {[() -> []int {[2]}]}\n",
+        "let make: (data: []int, flag: bool) -> []() -> []int = {if flag {return [() -> []int {data}]}\n[() -> []int {[2]}]}\n",
+        "let make: (data: []int, flag: bool) -> []() -> []int = {if flag {return [() -> []int {[2]}]}\nreturn [() -> []int {data}]}\n",
+        "let make: (data: []int, flag: bool) -> []() -> []int = loop flag {break [() -> []int {data}]} else {[() -> []int {[2]}]}\n",
+    };
+    for (factories) |factory| {
+        const prefix = try std.mem.concat(std.testing.allocator, u8, &.{ factory, "let main: () = {let callbacks = make([1], true)\n" });
+        defer std.testing.allocator.free(prefix);
+        const ok = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "loop callback in callbacks {@println(callback())}\n}" });
+        defer std.testing.allocator.free(ok);
+        try testOwnerBorrowSource(ok, null);
+        const repeated = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "loop callback in callbacks {@println(callback(), callback())}\n}" });
+        defer std.testing.allocator.free(repeated);
+        try testOwnerBorrowSource(repeated, .use_after_move);
+        const cloned = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "let copy = @clone(callbacks)\n}" });
+        defer std.testing.allocator.free(cloned);
+        try testProducerError(std.testing.allocator, cloned, error.UnclonableClosure);
+        const indexed = try std.mem.concat(std.testing.allocator, u8, &.{ prefix, "@println(callbacks[0]())}" });
+        defer std.testing.allocator.free(indexed);
+        try testProducerError(std.testing.allocator, indexed, error.MoveFromIndex);
+    }
+}
+
+test "returned callable array producer keeps reusable owning elements repeatable and unclonable" {
+    const factory = "let make: (data: []int) -> []() -> uint = [() -> uint {@len(data)}]\nlet forward: (data: []int) -> []() -> uint = make(data)\n";
+    try testOwnerBorrowSource(factory ++ "let main: () = {let callbacks = forward([1])\n@println(callbacks[0](), callbacks[0]())\nloop callback in callbacks {@println(callback(), callback())}\n}", null);
+    try testProducerError(std.testing.allocator, factory ++ "let main: () = {let callbacks = make([1])\nlet copy = @clone(callbacks[..])\n}", error.UnclonableClosure);
+    try testOwnerBorrowSource(factory ++ "let main: () = {let callbacks = make([1])\nloop callback in callbacks {let moved = callback\n@println(callback())}\n}", .use_after_move);
+    try testOwnerBorrowSource(factory ++ "let main: () = {let data = [1]\nlet callbacks = make(data)\n@println(data)}", .use_after_move);
+}
+
+test "returned callable array producer treats literal empty returns as neutral in either order" {
+    const factories = [_][]const u8{
+        "let make: (flag: bool) -> []() -> int = {if flag {return []}\n[() -> int {1}]}\n",
+        "let make: (flag: bool) -> []() -> int = {if flag {return [() -> int {1}]}\n[]}\n",
+    };
+    for (factories) |factory| {
+        const source = try std.mem.concat(std.testing.allocator, u8, &.{ factory, "let main: () = {let callbacks = make(true)\nlet copy = @clone(callbacks)\nloop callback in copy {@println(callback(), callback())}\n}" });
+        defer std.testing.allocator.free(source);
+        try testOwnerBorrowSource(source, null);
+    }
+}
+
+test "returned callable array producer keeps opaque recursive and competing factory results conservative" {
+    const opaque_array = "let identity: (items: []() -> int) -> []() -> int = items\n";
+    try testProducerError(std.testing.allocator, opaque_array ++ "let main: () = {let callbacks = identity([() -> int {1}])\nloop callback in callbacks {@println(callback())}\n}", error.UnresolvedOwnership);
+    const recursive = "let make: () -> []() -> int = make()\n";
+    try testProducerError(std.testing.allocator, recursive ++ "let main: () = {let callbacks = make()\n}", error.UnresolvedOwnership);
+    const factories = "let first: () -> []() -> int = [() -> int {1}]\nlet second: () -> []() -> int = [() -> int {2}]\n";
+    try testProducerError(std.testing.allocator, factories ++ "let main: (flag: bool) = {let make = if flag {first} else {second}\nlet callbacks = make()\n}", error.UnresolvedOwnership);
+    const borrowed = "let make: () -> []() -> uint = {let mut data = [1]\n[() -> uint {@len(data)}]}\n";
+    try testProducerError(std.testing.allocator, borrowed ++ "let main: () = {let callbacks = make()\n}", error.EscapingBorrowedCapture);
+}
+
+fn testReturnedCallableArrayAllocation(allocator: std.mem.Allocator, explicit_last: bool) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const callbacks = try t.ir.internType(.{ .array = .{ .child = t.callback } });
+    const integer = try t.ir.internType(.{ .integer = .{ .bits = Ir.native_pointer_bits, .signedness = .signed } });
+    const zero = try t.ir.internConstant(.{ .ty = integer, .value = .{ .signed_integer = 0 } });
+    const copied = try t.ir.addFunction("copied", t.callback, span);
+    try t.ir.publishFunctionBody(copied, &.{.{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } }}, @fromBackingInt(0));
+    const owned = try t.ir.addFunction("owned", t.callback, span);
+    t.ir.functions.items[@backingInt(owned)].is_closure = true;
+    t.ir.functions.items[@backingInt(owned)].captures = try allocator.dupe(Ir.Capture, &.{.{ .ty = t.array, .mutable = false }});
+    try t.ir.publishFunctionBody(owned, &.{.{ .ty = t.array, .span = span, .op = .{ .capture_value = 0 } }}, @fromBackingInt(0));
+    const factory_signature = try t.ir.internType(.{ .function = .{ .params = &.{t.boolean}, .result = callbacks } });
+    const factory = try t.ir.addFunction("factory", factory_signature, span);
+    const code = [_]Ir.Instruction{
+        .{ .ty = t.boolean, .span = span, .op = .{ .parameter = 0 } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } },
+        .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(2)} } },
+        .{ .ty = t.unit, .span = span, .op = .{ .return_value = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .constant = t.unit_value } },
+        .{ .ty = t.unit, .span = span, .op = .{ .branch = .{ .condition = @fromBackingInt(0), .then_start = 2, .else_start = 5, .then_value = @fromBackingInt(4), .else_value = @fromBackingInt(5) } } },
+        .{ .ty = t.callback, .span = span, .op = .{ .function_ref = copied } },
+        .{ .ty = callbacks, .span = span, .op = .{ .array_literal = &.{@fromBackingInt(7)} } },
+        .{ .ty = t.unit, .span = span, .op = .{ .return_value = @fromBackingInt(8) } },
+    };
+    try t.ir.publishFunctionBody(factory, code[0..if (explicit_last) @as(usize, 10) else 9], @fromBackingInt(if (explicit_last) 9 else 8));
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const function = try t.ir.addFunction("main", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = factory_signature, .span = span, .op = .{ .function_ref = factory } },
+        .{ .ty = t.boolean, .span = span, .op = .{ .constant = t.yes } },
+        .{ .ty = callbacks, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(0), .args = &.{@fromBackingInt(1)} } } },
+        .{ .ty = callbacks, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = callbacks, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = integer, .span = span, .op = .{ .constant = zero } },
+        .{ .ty = t.callback, .span = span, .op = .{ .array_index = .{ .array = @fromBackingInt(4), .index = @fromBackingInt(5) } } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_slot = @fromBackingInt(6) } },
+        .{ .ty = t.callback, .span = span, .op = .{ .local_load = @fromBackingInt(7) } },
+        .{ .ty = t.array, .span = span, .op = .{ .call = .{ .callee = @fromBackingInt(8), .args = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(9)}, .newline = true } } },
+    }, @fromBackingInt(10));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(t.ir.getFunction(factory).?.body.?.instructions)[2];
+    const saved = instruction.op;
+    instruction.op = .{ .closure_init = .{ .function = owned, .captures = &.{@fromBackingInt(1)} } };
+    defer instruction.op = saved;
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromIndex, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "returned callable array producer publication reverification and OOM" {
+    for ([_]bool{ false, true }) |explicit_last| {
+        try testReturnedCallableArrayAllocation(std.testing.allocator, explicit_last);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReturnedCallableArrayAllocation, .{explicit_last});
+    }
 }
 
 test "returned record producer preserves fieldwise move one shot and clone bounds" {

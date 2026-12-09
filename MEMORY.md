@@ -1434,6 +1434,25 @@ tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in ReleaseS
 and callback-inference (3), closure-flow (1), build, formatting and diff checks pass.
 No source ownership activation or full frontend/backend/CLI-suite pass is claimed.
 
+Known functions returning direct callable-element arrays now propagate concrete
+element and cloning bounds across the call boundary. Explicit/implicit returns
+join the approved common capabilities; literal empty returns are neutral regardless
+of return order. Normal storage boundaries still invalidate literal-empty facts,
+so replacement/backedges cannot retain a false emptiness guarantee. Borrowed
+callable storage, unknown inputs, recursive factories and competing factory targets
+remain conservative. Arrays still own storage even when every element is Copy;
+consuming iteration transfers each move-only environment exactly once.
+
+Six source/IR tests cover Copy indexing/views/clones, source moves and live loans,
+conditional/loop/early returns, one-shot calls, reusable owning environments,
+forwarding, empty-return order, opaque/borrowed boundaries, stale IR assertions
+and atomic replacement. Exhaustive allocation-failure sweeps cover explicit and
+implicit returns. All 201 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and
+48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow (1),
+build, formatting and diff checks pass. This remains provisional callable inference
+for the trait/capture redesign. No source ownership activation or full frontend/
+backend/CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
