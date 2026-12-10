@@ -748,6 +748,7 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
                 if (body.instructions[@backingInt(target.start)].op.borrow_start.path.len != 0) derived_policies = true;
             }
         }
+        if (instruction.op == .borrow_store and MoveCheck.localMoveTarget(body, instruction.op.borrow_store.borrow) != null and ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy) derived_policies = true;
         if ((instruction.op == .branch or instruction.op == .loop or instruction.op == .call) and ownership.get(instruction.ty).clone_callables) derived_policies = true;
         if (instruction.op == .closure_init) {
             for (self.getFunction(instruction.op.closure_init.function).?.captures) |capture| {

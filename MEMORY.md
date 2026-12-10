@@ -1507,6 +1507,25 @@ IR regression caught overly broad rebuilding of legacy whole-local assertions;
 the trigger is now limited to field references, and the affected suites pass.
 No source ownership activation or full frontend/backend/CLI-suite pass is claimed.
 
+Ordinary whole-pointee replacement through stable local mutable references now
+matches incoming-reference behavior: it does not require opening an ownership hole
+first. This includes nested field/subrecord references and normal branch/loop
+writes. Incoming values transfer, the selected owner is reinitialized, and retained
+owner snapshots are invalidated before replacement. Concrete callable bounds are
+preserved, not upgraded. The hole proof now applies only to actual temporary
+moves; unrelated stores while a hole is open still reject. Indexed, rebound,
+global/captured and shared local targets remain outside this path. Member-store
+paths through a parent reference remain a separate gap at this checkpoint.
+
+Five source/IR tests cover owner/field replacement, source moves, nested records,
+clone-before-replace, CFG writes, concrete callable bounds, unsupported targets
+and observable hole writes. Published local owning-store assertions automatically
+rebuild the producer; late stale-snapshot or consumed-RHS uses reject, with atomic
+replacement and exhaustive allocation failures for whole and field targets.
+All 215 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and callback/closure checks, build, formatting and diff checks
+pass. No source ownership activation or full frontend/backend/CLI pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place
