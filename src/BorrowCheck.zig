@@ -2264,14 +2264,17 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
             // this loan. Never exempt an ancestor, sibling, or extracted value.
             const through: ?Ir.ValueId = switch (body.instructions[at].op) {
                 .borrow_read => |borrow| if (access.kind == .consume) borrow else null,
-                .borrow_store => |store| if (access.kind == .initialize and store.path.len == 0) store.borrow else null,
+                .borrow_store => |store| if (access.kind == .initialize) store.borrow else null,
                 else => null,
             };
             if (through) |borrow| {
                 if (MoveCheck.localMoveTarget(body, borrow)) |target| {
                     if (@backingInt(target.reservation) == origin) {
                         const path = body.instructions[@backingInt(target.start)].op.borrow_start.path;
-                        if (referenceSelectedPlace(places, loan.owner, path) == access.place) continue;
+                        if (referenceSelectedPlace(places, loan.owner, path)) |base| {
+                            const member_path = if (body.instructions[at].op == .borrow_store) body.instructions[at].op.borrow_store.path else &.{};
+                            if (referenceSelectedPlace(places, base, member_path) == access.place) continue;
+                        }
                     }
                 }
             }

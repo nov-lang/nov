@@ -1526,6 +1526,27 @@ All 215 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow test
 pass in ReleaseSafe, and callback/closure checks, build, formatting and diff checks
 pass. No source ownership activation or full frontend/backend/CLI pass is claimed.
 
+Member writes through parent references now compose the reference selection path
+with the written member path, including nested fields and references to subrecords.
+Stable local references and supported incoming mutable struct references initialize
+the canonical selected field; owned RHS values transfer and retained owner snapshots
+are invalidated. Scalar writes also receive field events. Exact own-loan authorization
+uses both paths, never an ancestor or unrelated sibling. Concrete callable bounds
+remain conservative across writes; no abstract aggregate callback contract is added.
+
+Normal member writes work through CFG. An open whole-pointee ownership hole still
+requires exact whole-pointee restoration: member assignment cannot fill it, and
+unrelated scalar/member effects while a hole is open reject. Indexed and rebound
+owning targets remain unsupported. Existing legacy shared-array checks remain intact.
+
+Four source/IR tests cover nested/combined paths, scalar and owned fields, incoming
+pointees, CFG writes, RHS moves, callable bounds, whole-hole/indexed restrictions,
+ancestor protection, stale snapshot/RHS uses, assertion publication/reverification
+and atomic replacement. Exhaustive allocation failures cover parent-reference stores.
+All 219 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and callback/closure checks, build, formatting and diff checks
+pass. No source ownership activation or full frontend/backend/CLI pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

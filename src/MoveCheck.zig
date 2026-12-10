@@ -801,7 +801,7 @@ pub const AccessProducer = struct {
         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
     }
 
-    fn temporaryMovePlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, local: LocalTarget, span: Ir.Span) ProducerError!usize {
+    fn localReferencePlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, local: LocalTarget, span: Ir.Span) ProducerError!usize {
         var place = self.values[@backingInt(local.owner)] orelse return error.UnsupportedOwnershipOperation;
         for (body.instructions[@backingInt(local.start)].op.borrow_start.path) |field|
             place = try self.fieldPlace(ir, place, field, span);
@@ -1161,18 +1161,16 @@ pub const AccessProducer = struct {
                         try self.event(at, place, if (moving) .consume else .read);
                     } else if (ownership.get(instruction.ty).transfer() != .copy) {
                         const local = localMoveTarget(body, borrow) orelse return error.UnsupportedOwnershipOperation;
-                        const place = try self.temporaryMovePlace(ir, body, local, instruction.span);
+                        const place = try self.localReferencePlace(ir, body, local, instruction.span);
                         try self.invalidateSnapshots(at, place);
                         try self.event(at, place, .consume);
                     }
                 },
                 .borrow_store => |store| {
                     const local = localMoveTarget(body, store.borrow);
-                    if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter or
-                        (local != null and ownership.get(body.instructions[@backingInt(store.value)].ty).transfer() != .copy))
-                    {
-                        if (store.path.len != 0) return error.UnsupportedOwnershipOperation;
-                        const place = if (local) |l| try self.temporaryMovePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
+                    if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter or local != null) {
+                        var place = if (local) |l| try self.localReferencePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
+                        for (store.path) |field| place = try self.fieldPlace(ir, place, field, instruction.span);
                         try self.validateFacts(ir, ownership, self.values[@backingInt(store.value)].?, place, 0);
                         try self.validateCloneWrite(ownership, place, store.value);
                         try self.invalidateEmptyElements(place, self.elementCallable(ir, store.value));
@@ -4788,7 +4786,10 @@ test "local reference replacement retains indexed rebinding and open hole restri
     try testProducerError(std.testing.allocator, "let main: () = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet replacement = [3]\nlet p = &a\nlet q = &b\nlet old = p.*\nq.* = replacement\np.* = old\n}", error.UnsupportedOwnershipOperation);
 }
 
-fn testLocalReferenceReplacement(allocator: std.mem.Allocator, field: bool) !void {
+const LocalReferenceTarget = enum { whole, field, member };
+
+fn testLocalReferenceReplacement(allocator: std.mem.Allocator, mode: LocalReferenceTarget) !void {
+    const field = mode != .whole;
     var t = try Tests.init(allocator);
     defer t.deinit();
     const span: Ir.Span = .{ .start = 0, .end = 0 };
@@ -4806,11 +4807,11 @@ fn testLocalReferenceReplacement(allocator: std.mem.Allocator, field: bool) !voi
         .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(4) } },
         .{ .ty = container, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
         .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(3) } },
-        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = null, .mutable = true, .path = if (field) &.{0} else &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = null, .mutable = true, .path = if (mode == .field) &.{0} else &.{} } } },
         .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(8) } },
         .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(9) } },
         .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(5) } },
-        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(10), .value = @fromBackingInt(11), .path = &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(10), .value = @fromBackingInt(11), .path = if (mode == .member) &.{0} else &.{} } } },
         .{ .ty = container, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
         .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(13)}, .newline = true } } },
     }, @fromBackingInt(14));
@@ -4818,6 +4819,11 @@ fn testLocalReferenceReplacement(allocator: std.mem.Allocator, field: bool) !voi
     defer ownership.deinit();
     var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
     defer produced.deinit();
+    if (mode == .member) {
+        const body = t.ir.getFunction(function).?.body.?;
+        const ancestor = try BorrowCheck.checkOwnerTransfers(allocator, &t.ir, &ownership, body, produced.places.items, &.{.{ .at = @fromBackingInt(12), .place = produced.values[3].?, .kind = .initialize }}, produced.reference_loans.items);
+        try std.testing.expectEqual(ConflictKind.borrowed, ancestor.?.kind);
+    }
     const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
     try t.ir.setMoveAssertions(function, assertions);
     try t.ir.verify();
@@ -4835,9 +4841,38 @@ fn testLocalReferenceReplacement(allocator: std.mem.Allocator, field: bool) !voi
 
 test "local reference replacement publication stale snapshots and OOM" {
     for ([_]bool{ false, true }) |field| {
-        try testLocalReferenceReplacement(std.testing.allocator, field);
-        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLocalReferenceReplacement, .{field});
+        const mode: LocalReferenceTarget = if (field) .field else .whole;
+        try testLocalReferenceReplacement(std.testing.allocator, mode);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLocalReferenceReplacement, .{mode});
     }
+}
+
+test "reference member replacement composes local selection paths and preserves siblings" {
+    const types = "let Inner = struct {items: []int, other: []int,}\nlet Outer = struct {inner: Inner, id: int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: () = {let mut record = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet p = &record\np.inner.items = [4]\np.id = 5\n@println(record.inner.items, record.inner.other, record.id)}", null);
+    try testOwnerBorrowSource(types ++ "let main: () = {let mut record = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet p = &record.inner\np.items = [4]\n@println(record.inner.items, record.inner.other, record.id)}", null);
+    const fields = "let Job = struct {run: () -> []int, id: int,}\nlet main: () = {let data = [1]\nlet mut job = Job.[run = () -> []int {data}, id = 1]\nlet p = &job\np.run = () -> []int {[2]}\np.id = 2\n";
+    try testOwnerBorrowSource(fields ++ "@println(job.run(), job.id)}", null);
+    try testOwnerBorrowSource(fields ++ "@println(job.run(), job.run())}", .use_after_move);
+}
+
+test "reference member replacement handles incoming pointees and normal CFG writes" {
+    const types = "let Inner = struct {items: []int, id: int,}\nlet Outer = struct {inner: Inner, other: []int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: (p: &mut Outer, value: []int) = {p.inner.items = value\np.inner.id = 2\n}", null);
+    try testOwnerBorrowSource(types ++ "let main: (p: &mut Outer, value: []int) = {p.inner.items = value\n@println(value)}", .use_after_move);
+    try testOwnerBorrowSource(types ++ "let main: (again: bool) = {let mut record = Outer.[inner = Inner.[items = [1], id = 2], other = [3]]\nlet p = &record\nloop again {p.inner.items = [4]\np.inner.id = 5}\n@println(record.inner.items, record.other)}", null);
+}
+
+test "reference member replacement preserves whole pointee hole and indexed restrictions" {
+    const types = "let R = struct {items: []int, id: int,}\n";
+    try testProducerError(std.testing.allocator, types ++ "let main: () = {let mut record = R.[items = [1], id = 2]\nlet replacement = [3]\nlet p = &record\nlet old = p.*\np.items = replacement\n}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, types ++ "let main: () = {let mut rows = [R.[items = [1], id = 2]]\nlet p = &rows[0]\np.items = [3]\n}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, types ++ "let main: () = {let mut items: []int = [1]\nlet mut record = R.[items = [2], id = 3]\nlet p = &items\nlet q = &record\nlet old = p.*\nq.id = 4\np.* = old\n}", error.UnsupportedOwnershipOperation);
+}
+
+test "reference member replacement publication ancestor protection and OOM" {
+    try testLocalReferenceReplacement(std.testing.allocator, .member);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testLocalReferenceReplacement, .{LocalReferenceTarget.member});
 }
 
 test "temporary reference move local source replacement returns extracted value and observes owner" {
