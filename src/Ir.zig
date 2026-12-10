@@ -741,13 +741,17 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     const body = function.body orelse return error.MissingFunctionBody;
     var derived_policies = false;
     var rebound = false;
-    for (body.instructions) |instruction| if (instruction.op == .reference_rebind) {
-        rebound = true;
+    var has_regions = false;
+    for (body.instructions) |instruction| switch (instruction.op) {
+        .reference_rebind => rebound = true,
+        .branch, .loop, .short_circuit => has_regions = true,
+        else => {},
     };
     for (body.instructions) |instruction| {
         if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
         if (instruction.op == .borrow_read and ownership.get(instruction.ty).transfer() != .copy) {
+            if (has_regions) derived_policies = true;
             if (MoveCheck.localMoveTarget(body, instruction.op.borrow_read)) |target| {
                 if (body.instructions[@backingInt(target.start)].op.borrow_start.path.len != 0) derived_policies = true;
             }

@@ -1568,11 +1568,32 @@ tests pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build,
 formatting and diff checks pass. Independent static review found no concrete issues.
 No source ownership activation or full frontend/backend/CLI pass is claimed.
 
-Next temporary-move contract decision: should whole-function straight-line rejection
-be narrowed to block-local move/restore intervals inside CFG functions? A bounded
-extension would still prohibit an open hole crossing a branch/merge, backedge,
-return, panic or other observable operation. This extension is not implemented or
-approved yet; normal reference writes above do not relax temporary-move rules.
+Approved and implemented: restricted temporary move/restore intervals may occur
+inside CFG functions when each open hole remains within one basic block. The
+proof checks exact sole fallthrough while a hole remains open and forbids alternate
+incoming edges into the interval. Restoration may be the last instruction before
+a merge/backedge, because the hole closes before that edge. An open hole cannot
+cross a branch/merge, loop backedge, call, return, panic or observable operation.
+Availability analysis still rejects loop-carried reuse of a consumed replacement.
+
+This supports local/selected-field references and incoming mutable parameters in
+branches/loops, plus effects or returns after restoration. Existing exact-target,
+inert-transport, shared/indexed/snapshot/rebound-target, callable-pointee and global/
+capture/forwarding restrictions are unchanged. This is not a general path-sensitive
+hole proof: restoring on every branch after a move before the branch still rejects.
+
+Five new source/IR tests cover branch-local and loop-local intervals, nested fields,
+early return after restoration, fresh versus reused RHS owners, missing restoration,
+control-flow boundary escapes and observable/terminating effects. IR tests cover
+restoration at a block tail, forged incoming edges, late region mutations that skip
+restoration, automatic assertion rebuilding, atomic replacement and exhaustive
+allocation failures for branch/loop and tail/non-tail cases. Legacy whole-function
+CFG rejection fixtures now assert the approved block-local successes. All 228
+MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests pass in
+ReleaseSafe, and callback-inference (3), closure-flow (1), build, formatting and diff
+checks pass. Focused new tests/OOM sweeps run below one second in Debug. Independent
+static review found no concrete issues. No source ownership activation or full
+frontend/backend/CLI-suite pass is claimed.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
