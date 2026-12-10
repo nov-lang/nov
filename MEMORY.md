@@ -1624,6 +1624,33 @@ free IR ownership prerequisite remains implemented, but does not approve any of
 those source APIs. Revisit global borrowing with lifetime/escape and global-safe
 parameter contracts that preserve the no-global-move-out rule.
 
+Borrowed array length queries now use the same bounded non-owning read protocol
+as explicit adjacent clones. `@len(p.*)` reads the canonical pointee without moving
+it or opening a hole. The borrowed descriptor must have one user, immediately
+following the read in a single-entry fallthrough interval; only the Copy length
+escapes that interval. Local/incoming shared or mutable references, selected
+fields, freshly captured indexed references and proven borrowed-iteration elements
+are supported. Existing indexed snapshot/capture boundaries remain unchanged.
+
+This does not turn stored `let alias = p.*` values into borrowed descriptors, permit
+length queries through stale indexed captures, or allow observations during another
+open ownership hole. General formatting/calls/projection observation are not added.
+Global source borrowing and aggregate callable-parameter APIs remain deferred.
+
+Four source/IR tests cover owner reuse, move rejection, readonly/mutable/incoming
+references, fields, indexing, borrowed iteration, CFG, stored aliases, stale captures
+and open-hole restrictions. Shared borrowed-user classification lets assertion
+reverification reject both extra users and lost length-query adjacency; exhaustive
+allocation failures and atomic assertion replacement cover local and incoming
+queries. Revalidation is scoped to length users, preserving existing clone-only
+trigger behavior. All 234 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and
+48 borrow tests pass in ReleaseSafe, and callback-inference (3), closure-flow (1),
+build, formatting and diff checks pass. A combined validation command timed out
+during ReleaseSafe compilation after a passing Debug run; separate final runs pass.
+The focused new tests/OOM sweeps run below one second in Debug. Independent static
+review found no concrete issues. No source ownership activation or full frontend/
+backend/CLI-suite pass is claimed.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

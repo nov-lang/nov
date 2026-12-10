@@ -749,11 +749,11 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
         .global_slot => has_globals = true,
         else => {},
     };
-    for (body.instructions) |instruction| {
+    for (body.instructions, 0..) |instruction, i| {
         if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
         if (instruction.op == .borrow_read and ownership.get(instruction.ty).transfer() != .copy) {
-            if (has_regions or has_globals) derived_policies = true;
+            if (has_regions or has_globals or MoveCheck.AccessProducer.borrowReadUses(body, i).length) derived_policies = true;
             if (MoveCheck.localMoveTarget(body, instruction.op.borrow_read)) |target| {
                 if (body.instructions[@backingInt(target.start)].op.borrow_start.path.len != 0) derived_policies = true;
             }
