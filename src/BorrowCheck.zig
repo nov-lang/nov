@@ -2074,6 +2074,36 @@ const ReferenceFlow = struct {
         self.* = undefined;
     }
 
+    fn uniqueStarts(self: *const ReferenceFlow, allocator: std.mem.Allocator, body: Ir.Body) std.mem.Allocator.Error![]?Ir.ValueId {
+        const starts = try allocator.alloc(?Ir.ValueId, body.instructions.len);
+        @memset(starts, null);
+        for (body.instructions, 0..) |instruction, i| {
+            if (instruction.op != .reference_load or !self.reachable[i]) continue;
+            var origin: ?usize = null;
+            var ambiguous = false;
+            for (self.origin_ids, 0..) |id, candidate| {
+                if (id == body.instructions.len or !self.origins.row(i).has(id)) continue;
+                if (origin != null) {
+                    ambiguous = true;
+                    break;
+                }
+                origin = candidate;
+            }
+            if (ambiguous or origin == null) continue;
+            var start: ?Ir.ValueId = null;
+            for (body.instructions, 0..) |activation, candidate| {
+                if (activation.op != .borrow_start or @backingInt(activation.op.borrow_start.reservation) != origin.?) continue;
+                if (start != null) {
+                    ambiguous = true;
+                    break;
+                }
+                start = @fromBackingInt(@intCast(candidate));
+            }
+            if (!ambiguous) starts[i] = start;
+        }
+        return starts;
+    }
+
     fn liveAt(self: *const ReferenceFlow, body: Ir.Body, reservation: usize, instruction: usize) bool {
         if (!self.reachable[instruction]) return false;
         const loan = self.origin_ids[reservation];
@@ -2094,33 +2124,7 @@ const ReferenceFlow = struct {
 pub fn uniqueReferenceStarts(allocator: std.mem.Allocator, body: Ir.Body, edges: []const [2]usize) Ir.VerifyError![]?Ir.ValueId {
     var flow = try ReferenceFlow.init(allocator, body, edges);
     defer flow.deinit();
-    const starts = try allocator.alloc(?Ir.ValueId, body.instructions.len);
-    @memset(starts, null);
-    for (body.instructions, 0..) |instruction, i| {
-        if (instruction.op != .reference_load or !flow.reachable[i]) continue;
-        var origin: ?usize = null;
-        var ambiguous = false;
-        for (flow.origin_ids, 0..) |id, candidate| {
-            if (id == body.instructions.len or !flow.origins.row(i).has(id)) continue;
-            if (origin != null) {
-                ambiguous = true;
-                break;
-            }
-            origin = candidate;
-        }
-        if (ambiguous or origin == null) continue;
-        var start: ?Ir.ValueId = null;
-        for (body.instructions, 0..) |activation, candidate| {
-            if (activation.op != .borrow_start or @backingInt(activation.op.borrow_start.reservation) != origin.?) continue;
-            if (start != null) {
-                ambiguous = true;
-                break;
-            }
-            start = @fromBackingInt(@intCast(candidate));
-        }
-        if (!ambiguous) starts[i] = start;
-    }
-    return starts;
+    return flow.uniqueStarts(allocator, body);
 }
 
 fn testUniqueReferenceStarts(allocator: std.mem.Allocator) !void {
@@ -2232,6 +2236,12 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
     defer allocator.free(edges);
     var flow = try ReferenceFlow.init(allocator, body, edges);
     defer flow.deinit();
+    var rebound = false;
+    for (body.instructions) |instruction| if (instruction.op == .reference_rebind) {
+        rebound = true;
+    };
+    const starts = if (rebound) try flow.uniqueStarts(allocator, body) else null;
+    defer if (starts) |resolved| allocator.free(resolved);
     const active = try allocator.alloc(bool, n + 1);
     defer allocator.free(active);
     for (loans) |loan| {
@@ -2268,9 +2278,13 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
                 else => null,
             };
             if (through) |borrow| {
-                if (MoveCheck.localMoveTarget(body, borrow)) |target| {
-                    if (@backingInt(target.reservation) == origin) {
-                        const path = body.instructions[@backingInt(target.start)].op.borrow_start.path;
+                const target = if (body.instructions[at].op == .borrow_store)
+                    MoveCheck.localWriteTarget(body, borrow, starts)
+                else
+                    MoveCheck.localMoveTarget(body, borrow);
+                if (target) |selected| {
+                    if (@backingInt(selected.reservation) == origin) {
+                        const path = body.instructions[@backingInt(selected.start)].op.borrow_start.path;
                         if (referenceSelectedPlace(places, loan.owner, path)) |base| {
                             const member_path = if (body.instructions[at].op == .borrow_store) body.instructions[at].op.borrow_store.path else &.{};
                             if (referenceSelectedPlace(places, base, member_path) == access.place) continue;

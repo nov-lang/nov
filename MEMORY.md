@@ -1547,6 +1547,33 @@ All 219 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow test
 pass in ReleaseSafe, and callback/closure checks, build, formatting and diff checks
 pass. No source ownership activation or full frontend/backend/CLI pass is claimed.
 
+Normal owning writes now accept rebound local mutable references when the existing
+reaching-reference proof names one exact activation at the loaded capability's
+evaluation point. Definite branch/loop writes and later overriding rebinds resolve;
+ambiguous merged targets still reject. Previously loaded SSA capabilities retain
+their original target after a later slot rebind, including LHS capture before RHS
+rebinding. Canonical field paths, destination callable bounds, snapshot invalidation
+and RHS ownership follow the actual selected owner, never the lexical last target.
+Temporary moves continue using the stricter stable-reference resolver and still
+reject rebinding; indexed/snapshot/global/unknown owning targets remain unsupported.
+
+`ReferenceFlow` now exposes its unique-start table internally so owner-transfer
+checking reuses the already computed proof rather than running a second solver.
+Exact own-loan write authorization and assertion rebuilding use that provenance.
+Four source/IR tests cover CFG targets, captured SSA capabilities, nested members,
+wrong-owner exemptions, ambiguous/temporary restrictions, concrete policy bounds,
+stale snapshot/RHS uses, atomic assertion replacement and exhaustive allocation
+failures. All 223 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow
+tests pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build,
+formatting and diff checks pass. Independent static review found no concrete issues.
+No source ownership activation or full frontend/backend/CLI pass is claimed.
+
+Next temporary-move contract decision: should whole-function straight-line rejection
+be narrowed to block-local move/restore intervals inside CFG functions? A bounded
+extension would still prohibit an open hole crossing a branch/merge, backedge,
+return, panic or other observable operation. This extension is not implemented or
+approved yet; normal reference writes above do not relax temporary-move rules.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

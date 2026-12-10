@@ -58,13 +58,22 @@ pub fn traversalOwner(body: Ir.Body, source: Ir.ValueId) ?Ir.ValueId {
     return null;
 }
 /// Resolve only stable local whole-pointee references, including struct fields.
-/// Rebinding requires a
-/// program-point alias proof and is deliberately outside temporary moves.
+/// Rebinding requires a program-point alias proof and is outside temporary moves.
 pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
     return localTarget(body, value, true, null);
 }
 
 const LocalTarget = struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId };
+
+/// Ordinary local stores may use a proven reaching activation after rebinding.
+/// This does not authorize temporary move-out or indexed/snapshot targets.
+pub fn localWriteTarget(body: Ir.Body, value: Ir.ValueId, starts: ?[]const ?Ir.ValueId) ?LocalTarget {
+    const target = localTarget(body, value, false, starts) orelse return null;
+    const selected = body.instructions[@backingInt(target.start)].op.borrow_start;
+    if (!selected.mutable or selected.index != null or selected.array_snapshot != null or selected.iteration != null) return null;
+    if (body.instructions[@backingInt(target.owner)].op != .local_slot) return null;
+    return target;
+}
 
 // Non-consuming clones may resolve straight-line reference loads at their exact
 // definition point. Temporary moves still require a stable whole mutable pointee.
@@ -1167,7 +1176,7 @@ pub const AccessProducer = struct {
                     }
                 },
                 .borrow_store => |store| {
-                    const local = localMoveTarget(body, store.borrow);
+                    const local = localWriteTarget(body, store.borrow, starts);
                     if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter or local != null) {
                         var place = if (local) |l| try self.localReferencePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
                         for (store.path) |field| place = try self.fieldPlace(ir, place, field, instruction.span);
@@ -4780,10 +4789,104 @@ test "local reference replacement supports normal control flow without an owners
     try testOwnerBorrowSource(fields ++ "loop again {p.* = [3]}\n@println(record.items, record.other)}", null);
 }
 
-test "local reference replacement retains indexed rebinding and open hole restrictions" {
+test "local reference replacement retains indexed and open hole restrictions" {
     try testProducerError(std.testing.allocator, "let main: () = {let mut rows = [[1]]\nlet p = &rows[0]\np.* = [2]\n@println(rows)}", error.UnsupportedOwnershipOperation);
-    try testProducerError(std.testing.allocator, "let main: () = {let mut a = [1]\nlet mut b = [2]\nlet mut p = &a\np = &b\np.* = [3]\n}", error.UnsupportedOwnershipOperation);
+    try testOwnerBorrowSource("let main: () = {let mut a = [1]\nlet mut b = [2]\nlet mut p = &a\np = &b\np.* = [3]\n@println(a, b)}", null);
     try testProducerError(std.testing.allocator, "let main: () = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet replacement = [3]\nlet p = &a\nlet q = &b\nlet old = p.*\nq.* = replacement\np.* = old\n}", error.UnsupportedOwnershipOperation);
+}
+
+test "rebound reference write producer resolves definite branch and loop targets" {
+    const prefix = "let main: (again: bool) = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet mut p = &a\n";
+    try testOwnerBorrowSource(prefix ++ "if again {p = &b\np.* = [3]} else {p.* = [4]}\n@println(a, b)}", null);
+    try testOwnerBorrowSource(prefix ++ "loop again {p = &b\np.* = [3]}\n@println(a, b)}", null);
+    try testOwnerBorrowSource(prefix ++ "if again {p = &b}\np = &a\np.* = [3]\n@println(a, b)}", null);
+}
+
+test "rebound reference write producer preserves evaluated capabilities and field paths" {
+    try testOwnerBorrowSource("let main: () = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet mut p = &a\np.* = {p = &b\n[3]}\np.* = [4]\n@println(a, b)}", null);
+    const types = "let Inner = struct {items: []int, other: []int,}\nlet Outer = struct {inner: Inner, id: int,}\n";
+    try testOwnerBorrowSource(types ++ "let main: () = {let mut a = Outer.[inner = Inner.[items = [1], other = [2]], id = 3]\nlet mut b = Outer.[inner = Inner.[items = [4], other = [5]], id = 6]\nlet mut p = &a.inner\np = &b.inner\np.items = [7]\n@println(a.inner.items, b.inner.items, a.id, b.id)}", null);
+    const policies = "let Job = struct {run: () -> []int,}\nlet main: () = {let first = [1]\nlet incoming = [3]\nlet mut a = Job.[run = () -> []int {first}]\nlet mut b = Job.[run = () -> []int {[2]}]\nlet mut p = &a\np = &b\np.run = () -> []int {incoming}\n}";
+    try testProducerError(std.testing.allocator, policies, error.UnresolvedOwnership);
+}
+
+test "rebound reference write producer retains ambiguous and temporary move restrictions" {
+    const prefix = "let main: (again: bool) = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet mut p = &a\n";
+    try testProducerError(std.testing.allocator, prefix ++ "if again {p = &b}\np.* = [3]\n}", error.UnsupportedOwnershipOperation);
+    try testProducerError(std.testing.allocator, "let main: () = {let mut a: []int = [1]\nlet mut b: []int = [2]\nlet replacement = [3]\nlet mut p = &a\np = &b\nlet old = p.*\np.* = replacement\n}", error.UnsupportedOwnershipOperation);
+}
+
+fn testReboundReferenceWrite(allocator: std.mem.Allocator) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const function = try t.ir.addFunction("rebound_write", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(4) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(1) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(7), .index = null, .mutable = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(8) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(9) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(11), .index = null, .mutable = true } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_rebind = .{ .slot = @fromBackingInt(9), .borrow = @fromBackingInt(12) } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(9) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(10), .value = @fromBackingInt(15), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(14), .value = @fromBackingInt(17), .path = &.{} } } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(1) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{ @fromBackingInt(19), @fromBackingInt(20) }, .newline = true } } },
+    }, @fromBackingInt(21));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const a = produced.values[1].?;
+    const b = produced.values[3].?;
+    var first = false;
+    var second = false;
+    for (produced.accesses.items) |access| {
+        if (access.kind != .initialize) continue;
+        if (@backingInt(access.at) == 16) {
+            try std.testing.expect(access.place != b);
+            if (access.place == a) first = true;
+        }
+        if (@backingInt(access.at) == 18) {
+            try std.testing.expect(access.place != a);
+            if (access.place == b) second = true;
+        }
+    }
+    try std.testing.expect(first and second);
+    const body = t.ir.getFunction(function).?.body.?;
+    const wrong_owner = try BorrowCheck.checkOwnerTransfers(allocator, &t.ir, &ownership, body, produced.places.items, &.{.{ .at = @fromBackingInt(16), .place = b, .kind = .initialize }}, produced.reference_loans.items);
+    try std.testing.expectEqual(ConflictKind.borrowed, wrong_owner.?.kind);
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const instruction = &@constCast(body.instructions)[21];
+    const saved = instruction.op.print.args;
+    defer instruction.op.print.args = saved;
+    for ([_]Ir.ValueId{ @fromBackingInt(6), @fromBackingInt(15) }) |invalid| {
+        instruction.op.print.args = &.{invalid};
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+        try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+    }
+}
+
+test "rebound reference write producer publication target identity and OOM" {
+    try testReboundReferenceWrite(std.testing.allocator);
+    try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testReboundReferenceWrite, .{});
 }
 
 const LocalReferenceTarget = enum { whole, field, member };

@@ -740,6 +740,10 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     const function = self.getFunction(id) orelse return error.InvalidFunctionId;
     const body = function.body orelse return error.MissingFunctionBody;
     var derived_policies = false;
+    var rebound = false;
+    for (body.instructions) |instruction| if (instruction.op == .reference_rebind) {
+        rebound = true;
+    };
     for (body.instructions) |instruction| {
         if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
@@ -748,7 +752,7 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
                 if (body.instructions[@backingInt(target.start)].op.borrow_start.path.len != 0) derived_policies = true;
             }
         }
-        if (instruction.op == .borrow_store and MoveCheck.localMoveTarget(body, instruction.op.borrow_store.borrow) != null and (instruction.op.borrow_store.path.len != 0 or ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy)) derived_policies = true;
+        if (instruction.op == .borrow_store and (rebound or MoveCheck.localMoveTarget(body, instruction.op.borrow_store.borrow) != null) and (instruction.op.borrow_store.path.len != 0 or ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy)) derived_policies = true;
         if ((instruction.op == .branch or instruction.op == .loop or instruction.op == .call) and ownership.get(instruction.ty).clone_callables) derived_policies = true;
         if (instruction.op == .closure_init) {
             for (self.getFunction(instruction.op.closure_init.function).?.captures) |capture| {
