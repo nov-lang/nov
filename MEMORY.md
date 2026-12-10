@@ -1617,13 +1617,12 @@ and diff checks pass. The focused global tests/OOM sweeps run in about two secon
 in Debug. Independent static review found no concrete issues. No source ownership
 activation or full frontend/backend/CLI-suite pass is claimed.
 
-Next source contract decision: whether globals may be borrowed within the current
-function under existing shared/exclusive loan rules. A bounded first step could
-allow local direct mutation and explicit cloning, but keep returning/storing/
-forwarding global references deferred. Forwarding needs an explicit global-safe
-parameter contract so it cannot bypass the no-global-move-out rule through an
-abstract reference parameter. No source borrowing or escape rule is approved by
-the source-free IR work above.
+Approved deferral: source-level global borrowing remains unsupported, including
+function-local borrows. Preserve the frontend's `unsupported_borrow` guard; do not
+introduce global reference forwarding, storage, returns or escape rules. The source-
+free IR ownership prerequisite remains implemented, but does not approve any of
+those source APIs. Revisit global borrowing with lifetime/escape and global-safe
+parameter contracts that preserve the no-global-move-out rule.
 
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
@@ -2208,6 +2207,10 @@ implicit-copy semantics, while preserving explicit-clone independence coverage.
 
 ## Deferred work
 
+- Source-level global borrowing is deferred, including function-local borrows.
+  Keep `unsupported_borrow`; forwarding, storage, returns and escaping global
+  references require future lifetime/global-safe contracts. Existing source-free
+  IR replacement checks remain implemented without enabling these APIs.
 - Callable-array/struct parameter APIs requiring per-element/per-field callable
   contracts are deferred until distinct callable types and their trait/capture
   contracts are designed. No interim aggregate-parameter inference is approved.
