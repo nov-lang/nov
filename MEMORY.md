@@ -1595,6 +1595,36 @@ checks pass. Focused new tests/OOM sweeps run below one second in Debug. Indepen
 static review found no concrete issues. No source ownership activation or full
 frontend/backend/CLI-suite pass is claimed.
 
+Source-free IR prerequisite: ordinary writes through mutable references may now
+select canonical global storage, including selected fields and member paths. The
+shared write resolver still requires one exact reaching activation and rejects
+shared/indexed/snapshot/iteration targets; temporary move resolution remains local
+and never authorizes a global hole. Global writes initialize only their canonical
+selected place, consume incoming owners, invalidate retained snapshots and keep
+other loans live. Exact own-loan authorization never exempts a containing ancestor.
+No cross-call global move state or new callable contracts are inferred.
+
+The frontend still rejects global reference expressions with `unsupported_borrow`.
+That guard is deliberately preserved, not silently relaxed by the IR prerequisite.
+A source-boundary test covers whole/field/rebound/move-out attempts. Direct IR
+publication/reverification tests cover whole-global, selected-field and member
+writes, canonical repeated global IDs, no global consumes, ancestor protection,
+stale snapshot/RHS uses, global-RHS move rejection and global-hole rejection.
+Atomic replacement and exhaustive allocation failures cover all three forms.
+All 230 MoveCheck tests pass in Debug/ReleaseSafe, all 137 IR and 48 borrow tests
+pass in ReleaseSafe, and callback-inference (3), closure-flow (1), build, formatting
+and diff checks pass. The focused global tests/OOM sweeps run in about two seconds
+in Debug. Independent static review found no concrete issues. No source ownership
+activation or full frontend/backend/CLI-suite pass is claimed.
+
+Next source contract decision: whether globals may be borrowed within the current
+function under existing shared/exclusive loan rules. A bounded first step could
+allow local direct mutation and explicit cloning, but keep returning/storing/
+forwarding global references deferred. Forwarding needs an explicit global-safe
+parameter contract so it cannot bypass the no-global-move-out rule through an
+abstract reference parameter. No source borrowing or escape rule is approved by
+the source-free IR work above.
+
 This is not source-level move enforcement yet: lowering must emit ownership
 access events at the actual transfer/evaluation points, resolve captures and
 one-shot calls, and combine availability with borrow lifetimes. Partial-place

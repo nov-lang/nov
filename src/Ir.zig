@@ -742,21 +742,23 @@ fn checkMoveAssertionsWithFacts(self: *const Ir, id: FunctionId, assertions: Mov
     var derived_policies = false;
     var rebound = false;
     var has_regions = false;
+    var has_globals = false;
     for (body.instructions) |instruction| switch (instruction.op) {
         .reference_rebind => rebound = true,
         .branch, .loop, .short_circuit => has_regions = true,
+        .global_slot => has_globals = true,
         else => {},
     };
     for (body.instructions) |instruction| {
         if (instruction.op == .array_loan and instruction.op.array_loan.consuming) derived_policies = true;
         if (instruction.op == .array_index and self.getType(instruction.ty).? == .function) derived_policies = true;
         if (instruction.op == .borrow_read and ownership.get(instruction.ty).transfer() != .copy) {
-            if (has_regions) derived_policies = true;
+            if (has_regions or has_globals) derived_policies = true;
             if (MoveCheck.localMoveTarget(body, instruction.op.borrow_read)) |target| {
                 if (body.instructions[@backingInt(target.start)].op.borrow_start.path.len != 0) derived_policies = true;
             }
         }
-        if (instruction.op == .borrow_store and (rebound or MoveCheck.localMoveTarget(body, instruction.op.borrow_store.borrow) != null) and (instruction.op.borrow_store.path.len != 0 or ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy)) derived_policies = true;
+        if (instruction.op == .borrow_store and (rebound or MoveCheck.referenceWriteTarget(body, instruction.op.borrow_store.borrow, null) != null) and (instruction.op.borrow_store.path.len != 0 or ownership.get(body.instructions[@backingInt(instruction.op.borrow_store.value)].ty).transfer() != .copy)) derived_policies = true;
         if ((instruction.op == .branch or instruction.op == .loop or instruction.op == .call) and ownership.get(instruction.ty).clone_callables) derived_policies = true;
         if (instruction.op == .closure_init) {
             for (self.getFunction(instruction.op.closure_init.function).?.captures) |capture| {

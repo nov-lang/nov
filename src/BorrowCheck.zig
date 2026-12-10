@@ -2279,7 +2279,7 @@ pub fn checkOwnerTransfers(allocator: std.mem.Allocator, ir: *const Ir, ownershi
             };
             if (through) |borrow| {
                 const target = if (body.instructions[at].op == .borrow_store)
-                    MoveCheck.localWriteTarget(body, borrow, starts)
+                    MoveCheck.referenceWriteTarget(body, borrow, starts)
                 else
                     MoveCheck.localMoveTarget(body, borrow);
                 if (target) |selected| {

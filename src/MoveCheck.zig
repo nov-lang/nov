@@ -65,13 +65,12 @@ pub fn localMoveTarget(body: Ir.Body, value: Ir.ValueId) ?LocalTarget {
 
 const LocalTarget = struct { start: Ir.ValueId, reservation: Ir.ValueId, owner: Ir.ValueId };
 
-/// Ordinary local stores may use a proven reaching activation after rebinding.
+/// Ordinary stores may use a proven local or global target after rebinding.
 /// This does not authorize temporary move-out or indexed/snapshot targets.
-pub fn localWriteTarget(body: Ir.Body, value: Ir.ValueId, starts: ?[]const ?Ir.ValueId) ?LocalTarget {
+pub fn referenceWriteTarget(body: Ir.Body, value: Ir.ValueId, starts: ?[]const ?Ir.ValueId) ?LocalTarget {
     const target = localTarget(body, value, false, starts) orelse return null;
     const selected = body.instructions[@backingInt(target.start)].op.borrow_start;
     if (!selected.mutable or selected.index != null or selected.array_snapshot != null or selected.iteration != null) return null;
-    if (body.instructions[@backingInt(target.owner)].op != .local_slot) return null;
     return target;
 }
 
@@ -817,7 +816,7 @@ pub const AccessProducer = struct {
         if (hole_count != 0) return error.UnsupportedOwnershipOperation;
     }
 
-    fn localReferencePlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, local: LocalTarget, span: Ir.Span) ProducerError!usize {
+    fn referencePlace(self: *AccessProducer, ir: *const Ir, body: Ir.Body, local: LocalTarget, span: Ir.Span) ProducerError!usize {
         var place = self.values[@backingInt(local.owner)] orelse return error.UnsupportedOwnershipOperation;
         for (body.instructions[@backingInt(local.start)].op.borrow_start.path) |field|
             place = try self.fieldPlace(ir, place, field, span);
@@ -1177,15 +1176,15 @@ pub const AccessProducer = struct {
                         try self.event(at, place, if (moving) .consume else .read);
                     } else if (ownership.get(instruction.ty).transfer() != .copy) {
                         const local = localMoveTarget(body, borrow) orelse return error.UnsupportedOwnershipOperation;
-                        const place = try self.localReferencePlace(ir, body, local, instruction.span);
+                        const place = try self.referencePlace(ir, body, local, instruction.span);
                         try self.invalidateSnapshots(at, place);
                         try self.event(at, place, .consume);
                     }
                 },
                 .borrow_store => |store| {
-                    const local = localWriteTarget(body, store.borrow, starts);
+                    const local = referenceWriteTarget(body, store.borrow, starts);
                     if (body.instructions[@backingInt(store.borrow)].op == .reference_parameter or local != null) {
-                        var place = if (local) |l| try self.localReferencePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
+                        var place = if (local) |l| try self.referencePlace(ir, body, l, instruction.span) else self.values[@backingInt(store.borrow)].?;
                         for (store.path) |field| place = try self.fieldPlace(ir, place, field, instruction.span);
                         try self.validateFacts(ir, ownership, self.values[@backingInt(store.value)].?, place, 0);
                         try self.validateCloneWrite(ownership, place, store.value);
@@ -3171,6 +3170,116 @@ fn testGlobalOwnershipAllocation(allocator: std.mem.Allocator) !void {
     try std.testing.expect(cloned.values[3] != cloned.values[4]);
     try t.ir.setMoveAssertions(borrowed_clone, .{ .places = cloned.places.items, .accesses = cloned.accesses.items, .reference_loans = cloned.reference_loans.items, .callback_contracts = true });
     try t.ir.verify();
+}
+
+test "global reference source boundary remains unsupported pending lifetime contracts" {
+    for ([_][]const u8{
+        "let mut values: []int = [1]\nlet main: () = {let p = &values\np.* = [2]\n}",
+        "let R = struct {items: []int,}\nlet mut state = R.[items = [1]]\nlet main: () = {let p = &state\np.items = [2]\n}",
+        "let mut a: []int = [1]\nlet mut b: []int = [2]\nlet main: () = {let mut p = &a\np = &b\np.* = [3]\n}",
+        "let mut values: []int = [1]\nlet main: () = {let p = &values\nlet old = p.*\np.* = [2]\n}",
+    }) |source| {
+        var module = try Module.init(std.testing.allocator, "global-reference.nov", source);
+        defer module.deinit();
+        var sema = try Lowering.lower(&module);
+        defer sema.deinit();
+        try std.testing.expect(!sema.lowering_complete and module.hasErrors());
+        var rejected = false;
+        for (module.diagnostics.items) |diagnostic| if (diagnostic.tag == .unsupported_borrow) {
+            rejected = true;
+        };
+        try std.testing.expect(rejected);
+    }
+}
+
+const GlobalReferenceTarget = enum { whole, field, member };
+
+fn testGlobalReferenceReplacement(allocator: std.mem.Allocator, mode: GlobalReferenceTarget) !void {
+    var t = try Tests.init(allocator);
+    defer t.deinit();
+    const span: Ir.Span = .{ .start = 0, .end = 0 };
+    const record = try t.ir.internType(.{ .record = .{ .identity = 67, .fields = &.{} } });
+    try t.ir.setRecordFields(record, &.{ .{ .name = "items", .ty = t.array, .span = span }, .{ .name = "other", .ty = t.array, .span = span } });
+    const container = if (mode == .whole) t.array else record;
+    const init_signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = container } });
+    const initializer = try t.ir.addFunction("global_init", init_signature, span);
+    try t.ir.publishFunctionBody(initializer, &.{
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = container, .span = span, .op = if (mode == .whole) .{ .array_literal = &.{} } else .{ .record_init = &.{ @fromBackingInt(0), @fromBackingInt(1) } } },
+    }, @fromBackingInt(2));
+    const global = try t.ir.addGlobal("state", container, span, initializer);
+    const signature = try t.ir.internType(.{ .function = .{ .params = &.{}, .result = t.unit } });
+    const function = try t.ir.addFunction("replace_global", signature, span);
+    try t.ir.publishFunctionBody(function, &.{
+        .{ .ty = container, .span = span, .op = .{ .global_slot = global } },
+        .{ .ty = container, .span = span, .op = .{ .local_load = @fromBackingInt(0) } },
+        .{ .ty = t.array, .span = span, .op = .{ .array_literal = &.{} } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_slot = @fromBackingInt(2) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_reserve = @fromBackingInt(0) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_start = .{ .reservation = @fromBackingInt(4), .index = null, .mutable = true, .path = if (mode == .field) &.{0} else &.{} } } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_slot = @fromBackingInt(5) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .reference_load = @fromBackingInt(6) } },
+        .{ .ty = t.array, .span = span, .op = .{ .local_load = @fromBackingInt(3) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .borrow_store = .{ .borrow = @fromBackingInt(7), .value = @fromBackingInt(8), .path = if (mode == .member) &.{0} else &.{} } } },
+        .{ .ty = container, .span = span, .op = .{ .global_slot = global } },
+        .{ .ty = container, .span = span, .op = .{ .local_load = @fromBackingInt(10) } },
+        .{ .ty = t.unit, .span = span, .op = .{ .print = .{ .args = &.{@fromBackingInt(11)}, .newline = true } } },
+    }, @fromBackingInt(12));
+    var ownership = try Ownership.init(allocator, &t.ir);
+    defer ownership.deinit();
+    var produced = try AccessProducer.initFunction(allocator, &t.ir, &ownership, function);
+    defer produced.deinit();
+    const root = produced.values[0].?;
+    try std.testing.expectEqual(root, produced.values[10].?);
+    try std.testing.expectEqual(global, produced.places.items[root].global.?);
+    const target = if (mode == .whole) root else produced.fields.get(.{ .parent = root, .field = 0 }).?;
+    var initialized = false;
+    for (produced.accesses.items) |access| {
+        if (access.kind == .consume) try std.testing.expect(produced.rootPlace(access.place) != root);
+        if (@backingInt(access.at) == 9 and access.kind == .initialize and access.place == target) initialized = true;
+    }
+    try std.testing.expect(initialized);
+    const body = t.ir.getFunction(function).?.body.?;
+    if (mode != .whole) {
+        const ancestor = try BorrowCheck.checkOwnerTransfers(allocator, &t.ir, &ownership, body, produced.places.items, &.{.{ .at = @fromBackingInt(9), .place = root, .kind = .initialize }}, produced.reference_loans.items);
+        try std.testing.expectEqual(ConflictKind.borrowed, ancestor.?.kind);
+    }
+    const assertions: Ir.MoveAssertions = .{ .places = produced.places.items, .accesses = produced.accesses.items, .reference_loans = produced.reference_loans.items };
+    try t.ir.setMoveAssertions(function, assertions);
+    try t.ir.verify();
+    const retained = t.ir.getFunction(function).?.move_assertions.?;
+    const print = &@constCast(body.instructions)[12];
+    const saved_args = print.op.print.args;
+    defer print.op.print.args = saved_args;
+    for ([_]Ir.ValueId{ @fromBackingInt(1), @fromBackingInt(8) }) |invalid| {
+        print.op.print.args = &.{invalid};
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.verify());
+        try expectOwnerAssertionError(error.UseAfterMove, t.ir.setMoveAssertions(function, assertions));
+    }
+    print.op.print.args = saved_args;
+    const rhs = &@constCast(body.instructions)[8];
+    const saved_rhs = rhs.op;
+    defer rhs.op = saved_rhs;
+    rhs.op = if (mode == .whole) .{ .local_load = @fromBackingInt(0) } else .{ .field_read = .{ .base = @fromBackingInt(1), .index = 0 } };
+    try expectOwnerAssertionError(error.MoveFromGlobal, t.ir.verify());
+    try expectOwnerAssertionError(error.MoveFromGlobal, t.ir.setMoveAssertions(function, assertions));
+    rhs.op = saved_rhs;
+    const store = &@constCast(body.instructions)[9];
+    const saved_store = store.*;
+    store.* = .{ .ty = if (mode == .member) container else t.array, .span = span, .op = .{ .borrow_read = @fromBackingInt(7) } };
+    defer store.* = saved_store;
+    try t.ir.verifyBodyStructure(function, body);
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.verify());
+    try expectOwnerAssertionError(error.InvalidOwnershipAccess, t.ir.setMoveAssertions(function, assertions));
+    try std.testing.expectEqual(retained.places.ptr, t.ir.getFunction(function).?.move_assertions.?.places.ptr);
+}
+
+test "global reference replacement IR publication ownership guards and OOM" {
+    for ([_]GlobalReferenceTarget{ .whole, .field, .member }) |mode| {
+        try testGlobalReferenceReplacement(std.testing.allocator, mode);
+        try TestAllocations.checkAllAllocationFailures(std.testing.allocator, testGlobalReferenceReplacement, .{mode});
+    }
 }
 
 test "global ownership producer metadata publication reverification and OOM" {
